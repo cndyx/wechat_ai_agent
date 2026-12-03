@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
 import logging
 import os
-from pathlib import Path
 
 from .settings import load
-from .store import Store
+from .sessions import Sessions
 
 
 class InstanceLock:
@@ -41,7 +39,7 @@ class InstanceLock:
 def main():
     parser = argparse.ArgumentParser(description="Personal WeChat read-only -> Codex -> WeCom group")
     parser.add_argument("--config", default="config.wecom.yaml")
-    parser.add_argument("action", choices=["check", "run", "status"], default="check", nargs="?")
+    parser.add_argument("action", choices=["check", "run"], default="check", nargs="?")
     args = parser.parse_args()
     try:
         settings = load(args.config)
@@ -49,16 +47,6 @@ def main():
             print("Configuration valid. No WeChat access, model call, or message sent.")
             return 0
         settings.state_dir.mkdir(parents=True, exist_ok=True)
-        if args.action == "status":
-            # Read-only connection: must not run Store recovery against a live worker.
-            import sqlite3
-            path = settings.state_dir / "relay.db"
-            if not path.exists():
-                print("Relay has not started."); return 0
-            with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-                print(json.dumps({t: dict(db.execute(f"SELECT status,COUNT(*) FROM {t} GROUP BY status"))
-                                  for t in ("inbox", "outbox")}))
-            return 0
         with InstanceLock(settings.state_dir / "relay.lock"):
             from logging.handlers import RotatingFileHandler
             logger = logging.getLogger("agent_bridge.relay")
@@ -73,17 +61,14 @@ def main():
                 handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
                 logger.addHandler(handler)
             from .service import Service
-            store = Store(settings.state_dir / "relay.db")
-            try:
-                asyncio.run(Service(settings, store).run())
-            finally:
-                store.close()
+            sessions = Sessions(settings.state_dir / "sessions.json", settings.account)
+            asyncio.run(Service(settings, sessions).run())
         return 0
     except KeyboardInterrupt:
         return 0
     except Exception as exc:
         # Provider exceptions can include credentials or message content.
-        print(f"Relay stopped: {type(exc).__name__}. Check configuration and local status.")
+        print(f"Relay stopped: {type(exc).__name__}. Check configuration and local logs.")
         return 1
 
 

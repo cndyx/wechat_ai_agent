@@ -44,8 +44,6 @@ class WeComSender:
             with self.opener.open(request, timeout=15) as response:
                 result = json.loads(response.read(65536))
         except urllib.error.HTTPError as error:
-            if error.code == 429:
-                return "retry", "http_rate_limited"
             return ("unknown" if error.code >= 500 else "failed"), f"http_{error.code}"
         except Exception:
             # Timeout/malformed response may follow successful delivery. No blind retry.
@@ -55,6 +53,4 @@ class WeComSender:
         code = result["errcode"]
         if code == 0:
             return "sent", None
-        if code == 45009:
-            return "retry", f"wecom_{code}"
         return "failed", f"wecom_{code}"

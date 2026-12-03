@@ -13,7 +13,7 @@ from agent_bridge.models import NativeSession, ProviderRun
 from agent_bridge.relay import __main__ as entry
 from agent_bridge.relay.service import Service, accept, resolve_sources
 from agent_bridge.relay.settings import Settings, Source, load, webhook_url
-from agent_bridge.relay.store import Store
+from agent_bridge.relay.sessions import Sessions
 from agent_bridge.relay.wecom import NoRedirect, WeComSender, split_text
 
 URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=offline-test-only"
@@ -122,7 +122,7 @@ class Opener:
 
 
 @pytest.mark.parametrize("response,status", [(b'{"errcode":0}', "sent"),
-    (b'{"errcode":40014,"errmsg":"secret"}', "failed"), (b'{"errcode":45009}', "retry"),
+    (b'{"errcode":40014,"errmsg":"secret"}', "failed"), (b'{"errcode":45009}', "failed"),
     (b'{"errcode":false}', "unknown"), (b'[]', "unknown"), (b'invalid', "unknown"),
     (TimeoutError("secret"), "unknown")])
 def test_delivery_acknowledgment(config, response, status):
@@ -133,31 +133,22 @@ def test_delivery_acknowledgment(config, response, status):
     assert json.loads(opener.requests[0].data) == {"msgtype": "text", "text": {"content": "回复"}}
 
 
-@pytest.mark.parametrize("code,status", [(302, "failed"), (400, "failed"), (429, "retry"), (500, "unknown")])
+@pytest.mark.parametrize("code,status", [(302, "failed"), (400, "failed"), (429, "failed"), (500, "unknown")])
 def test_http_failures_and_no_redirect(config, code, status):
     error = urllib.error.HTTPError(URL, code, "secret", {}, None)
     assert WeComSender(Opener(error)).send("TEST_WEBHOOK", "hi")[0] == status
     assert NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example") is None
 
 
-def test_durable_recovery_dedup_and_unknown_delivery(tmp_path):
-    path = tmp_path / "queue.db"
-    store = Store(path)
-    store.enqueue("a", "source", {"content": "test"})
-    store.enqueue("a", "source", {"content": "duplicate"})
-    event = store.next_inbox()
-    store.bind("source", "native-id")
-    store.close()
-    store = Store(path)
-    assert store.native("source") == "native-id"
-    assert store.next_inbox()["id"] == "a"
-    store.finish(event, "TEST_WEBHOOK", ["reply"])
-    store.next_outbox()
-    store.close()
-    store = Store(path)
-    assert store.counts() == {"inbox": {"done": 1}, "outbox": {"unknown": 1}}
-    assert store.next_outbox() is None
-    store.close()
+def test_only_session_bindings_survive_restart(tmp_path):
+    path = tmp_path / "sessions.json"
+    sessions = Sessions(path, "test-account")
+    sessions.bind("wxid_test", "thread-id")
+    assert Sessions(path, "test-account").get("wxid_test") == "thread-id"
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "account": "test-account", "sessions": {"wxid_test": "thread-id"}}
+    with pytest.raises(ValueError):
+        Sessions(path, "another-account")
 
 
 class Adapter:
@@ -172,7 +163,7 @@ class Adapter:
         self.calls.append((native, request))
         if self.error:
             raise self.error
-        return ProviderRun((), SimpleNamespace(final_response="回答😀" * 1000), native.native_session_id)
+        return ProviderRun((), SimpleNamespace(final_response="回答"), native.native_session_id)
 
 
 class Sender:
@@ -187,85 +178,112 @@ class Sender:
 @pytest.fixture
 def service(config):
     settings = load(config[0])
-    store = Store(settings.state_dir / "relay.db")
-    service = Service(settings, store, Adapter(), Sender())
+    sessions = Sessions(settings.state_dir / "sessions.json", settings.account)
+    service = Service(settings, sessions, Adapter(), Sender())
     service.sources = {"wxid_test": settings.sources[0]}
     service.self_id = "wxid_self"
-    yield service
-    store.close()
+    return service
 
 
-async def test_text_to_wecom_and_resume_binding(service):
-    service.ingest(raw(), None)
-    service.ingest(raw(), None)
-    assert await service.process_one()
-    assert not await service.process_one()
+def event(service, **changes):
+    return accept(raw(**changes), service.sources, service.self_id, service.settings.account)
+
+
+async def test_direct_reply_and_persistent_session(service):
+    await service.handle(event(service))
     assert service.adapter.calls[0][1].prompt == "你好"
-    assert service.adapter.calls[0][1].input_attachments == ()
-    assert service.store.native("wxid_test") == "test-thread"
-    assert await service.deliver_one()
     assert service.sender.calls[0][0] == "TEST_WEBHOOK"
     assert service.sender.calls[0][1].startswith("来源：测试来源\n任务：")
-    assert all(len(row[0].encode()) <= 1800 for row in service.store.db.execute("SELECT text FROM outbox"))
-    assert not await service.deliver_one()  # Pacing across split messages.
-    service.ingest(raw(local_id=2, sort_seq=124), None)
-    await service.process_one()
-    assert service.adapter.created == ["wxid_test"]
-    assert service.adapter.calls[-1][0].native_session_id == "test-thread"
+    restored = Sessions(service.sessions.path, service.settings.account)
+    assert restored.get("wxid_test") == "test-thread"
+    restarted = Service(service.settings, restored, Adapter(), Sender())
+    restarted.sources = service.sources
+    await restarted.handle(event(service, local_id=2, sort_seq=124))
+    assert restarted.adapter.created == []
+    assert restarted.adapter.calls[0][0].native_session_id == "test-thread"
+    assert list(service.settings.state_dir.iterdir()) == [service.sessions.path]
+    assert restarted.pending.empty()
 
 
 @pytest.mark.parametrize("kind", ["图片", "文件", "视频", "语音"])
 async def test_media_never_faked_as_model_input(service, kind):
-    service.ingest(raw(type=kind), None)
-    await service.process_one()
-    await service.deliver_one()
+    await service.handle(event(service, type=kind))
     assert service.adapter.calls == []
     assert "未读取或解析" in service.sender.calls[0][1]
 
 
-async def test_agent_failure_is_sanitized(service, caplog):
-    service.adapter.error = RuntimeError("secret-token-and-private-body")
+@pytest.mark.parametrize("error", [RuntimeError("secret-token"), asyncio.TimeoutError()])
+async def test_agent_failure_only_logs_and_does_not_send(service, caplog, error):
+    service.adapter.error = error
+    await service.handle(event(service))
+    assert service.sender.calls == []
+    assert "Reply failed" in caplog.text and "secret-token" not in caplog.text
+
+
+@pytest.mark.parametrize("status", ["failed", "unknown"])
+async def test_no_retry_or_remaining_fragments_on_delivery_failure(service, caplog, status):
+    service.sender.status = status
+    async def long_reply(*args):
+        return ProviderRun((), SimpleNamespace(final_response="长回复" * 1000), "test-thread")
+    service.adapter.run = long_reply
+    with caplog.at_level("INFO"):
+        await service.handle(event(service))
+    assert len(service.sender.calls) == 1
+    assert f"status={status}" in caplog.text
+    assert len(service.sender.calls[0][1].encode()) <= 1800
+    assert not list(service.settings.state_dir.glob("*.db"))
+
+
+async def test_receive_handoff_is_memory_only(service):
+    service.loop = asyncio.get_running_loop()
     service.ingest(raw(), None)
-    await service.process_one()
-    await service.deliver_one()
-    assert "处理失败" in service.sender.calls[0][1]
-    assert "secret-token" not in caplog.text + service.sender.calls[0][1]
+    await asyncio.sleep(0)
+    assert service.pending.get_nowait() == event(service)
+    assert not service.settings.state_dir.exists()
 
 
-async def test_removed_source_and_route(service):
-    service.ingest(raw(), None)
-    service.sources.clear()
-    await service.process_one()
-    assert not service.adapter.calls
-    assert service.store.counts()["outbox"] == {}
-    service.store.enqueue("old", "wxid_test", {})
-    service.store.finish({"id": "old"}, "REMOVED", ["don't send"])
-    await service.deliver_one()
-    assert not service.sender.calls
-    assert service.store.counts()["outbox"] == {"failed": 1}
+async def test_listener_startup_handoff_and_shutdown(service, monkeypatch):
+    from agent_bridge.channels import wechat_database
+    from types import ModuleType
+    seen = []
+    handled = asyncio.Event()
+    db = SimpleNamespace(get_self_info=lambda: {"username": "wxid_self"})
+    monkeypatch.setattr(wechat_database, "open_wechat_database", lambda account: db)
 
+    class Listener:
+        def __init__(self, db, **kwargs):
+            assert kwargs["watermark_file"].endswith("listener-watermark.json")
 
-async def test_retry_is_bounded(service, monkeypatch):
-    service.sender.status = "retry"
-    service.store.enqueue("retry", "wxid_test", {})
-    service.store.finish({"id": "retry"}, "TEST_WEBHOOK", ["reply"])
-    now = [1000.0]
-    monkeypatch.setattr("agent_bridge.relay.store.time.time", lambda: now[0])
-    for _ in range(3):
-        assert await service.deliver_one()
-        now[0] += 61
-    assert service.store.counts()["outbox"] == {"failed": 1}
-    assert not await service.deliver_one()
-    assert len(service.sender.calls) == 3
+        def add_listener(self, source, callback):
+            seen.append(source)
+            self.callback = callback
 
+        def save_watermark(self, force):
+            assert force
 
-def test_persistence_error_halts_ingress(service, monkeypatch):
-    def fail(*args):
-        raise OSError("sensitive path")
-    monkeypatch.setattr(service.store, "enqueue", fail)
-    with pytest.raises(RuntimeError, match="persistence failed"):
-        service.ingest(raw(), None)
-    assert service.fatal.is_set()
+        def start(self):
+            self.callback(raw(), self)
+
+        def stop(self):
+            seen.append("stopped")
+
+    module = ModuleType("wechatauto.db")
+    module.Listener = Listener
+    monkeypatch.setitem(sys.modules, "wechatauto.db", module)
+    async def handle(received):
+        assert received == event(service)
+        handled.set()
+    async def close():
+        seen.append("closed")
+    service.handle, service.adapter.close = handle, close
+    task = asyncio.create_task(service.run())
+    try:
+        await asyncio.wait_for(handled.wait(), 2)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert seen == ["wxid_test", "stopped", "closed"]
 
 
 def test_instance_lock_excludes_second_process(tmp_path):
@@ -278,98 +296,31 @@ def test_instance_lock_excludes_second_process(tmp_path):
         pass
 
 
-def test_status_does_not_recover_live_sending(service, config, monkeypatch):
-    service.store.enqueue("inflight", "wxid_test", {})
-    service.store.finish({"id": "inflight"}, "TEST_WEBHOOK", ["reply"])
-    service.store.next_outbox()
-    monkeypatch.setattr(sys, "argv", ["relay", "--config", str(config[0]), "status"])
-    assert entry.main() == 0
-    assert service.store.counts()["outbox"] == {"sending": 1}
-
-
 def test_original_run_entry_disabled(monkeypatch, capsys):
     from agent_bridge import cli
     monkeypatch.setattr(cli, "load_config", lambda *_: SimpleNamespace())
-    monkeypatch.setattr(sys, "argv", ["agent-bridge", "run"])
-    assert cli.main() == 2
+    assert cli.main(["run"]) == 2
     assert "disables the personal WeChat sender" in capsys.readouterr().err
 
 
-def test_account_cannot_reuse_another_accounts_state(tmp_path):
-    store = Store(tmp_path / "relay.db")
-    try:
-        store.ensure_account("account-a")
-        store.ensure_account("account-a")
-        with pytest.raises(ValueError):
-            store.ensure_account("account-b")
-    finally:
-        store.close()
-
-
-def test_failed_ingress_cannot_advance_upstream_watermark(service):
-    from wechatauto.db import Listener
-    from agent_bridge.relay.service import durable_listener
-    listener = durable_listener(Listener, None, service.fatal, "")
-    listener._commit_watermark("source", 1)
-    assert listener.watermark["source"] == 1
-    service.fatal.set()
-    listener._commit_watermark("source", 2)
-    assert listener.watermark["source"] == 1
-
-
-async def test_startup_failure_monitor_stops_listener_and_adapter(service, monkeypatch):
-    from agent_bridge.channels import wechat_database
-    from types import ModuleType
-    seen = []
-    db = SimpleNamespace(get_self_info=lambda: {"username": "wxid_self"})
-    monkeypatch.setattr(wechat_database, "open_wechat_database", lambda account: db)
-
-    class Listener:
-        def __init__(self, db, **kwargs):
-            seen.append(kwargs["watermark_file"])
-
-        def add_listener(self, source, callback):
-            seen.append(source)
-
-        def save_watermark(self, force):
-            assert force
-
-        def start(self):
-            asyncio.get_running_loop().call_later(0.01, service.fatal.set)
-
-        def stop(self):
-            seen.append("stopped")
-
-    module = ModuleType("wechatauto.db")
-    module.Listener = Listener
-    monkeypatch.setitem(sys.modules, "wechatauto.db", module)
-
-    async def close():
-        seen.append("closed")
-    service.adapter.close = close
-    with pytest.raises(RuntimeError, match="persistence error"):
-        await asyncio.wait_for(service.run(), 2)
-    assert seen[1:] == ["wxid_test", "stopped", "closed"]
-
-
-def test_fresh_relay_import_never_loads_personal_sender_or_ui(tmp_path):
+def test_fresh_relay_never_loads_personal_sender_or_creates_message_store(tmp_path):
     import subprocess
-    code = '''
+    code = """
 import sys
 from pathlib import Path
 from agent_bridge.relay.service import Service
 from agent_bridge.relay.settings import Settings, Source
-from agent_bridge.relay.store import Store
-store = Store(Path(sys.argv[1]) / 'test.db')
-service = Service(Settings('test', Path(sys.argv[1]), Path(sys.argv[1]),
-    (Source('wxid_test', 'test', 'TEST_WEBHOOK'),)), store)
+from agent_bridge.relay.sessions import Sessions
+path = Path(sys.argv[1])
+sessions = Sessions(path / 'sessions.json', 'test')
+service = Service(Settings('test', path, path, (Source('wxid_test', 'test', 'TEST_WEBHOOK'),)), sessions)
 assert service.adapter._sdk_options()['sandbox'].value == 'read-only'
 assert service.adapter._sdk_options()['approval_mode'].value == 'deny_all'
 assert 'agent_bridge.channels.wechat' not in sys.modules
 assert 'agent_bridge.runtime.sender' not in sys.modules
 assert not any(n.startswith(('PySide6', 'uiautomation', 'wechatauto')) for n in sys.modules)
 assert service.adapter._client is None
-store.close()
-'''
+assert not list(path.iterdir())
+"""
     result = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
