@@ -1,5 +1,7 @@
 # Agent Session Bridge
 
+> **本开发分支：个人微信只读 → Codex → 企业微信群。** 使用新的 [企微回复版说明](README.WECOM.zh-CN.md) 和 `python -m agent_bridge.relay`。本分支禁用原版 `run`；以下是保留的上游说明，不适用于新版启动。首版仅处理文字，尚未完成真实企微群联调。
+
 一个面向渠道和 Agent 的双向适配层。Windows 微信消息读取采用 `wechat-chatlog-decrypt-export` 的只读密钥恢复方案，配合 `wechatauto-replica` 数据库解析和增量监听，将每个私聊或群聊映射为一个持久化 `UnifiedSession`。同一逻辑 session 可选择 Codex 或 Claude，底层原生 thread/session ID 和统一消息历史由 SQLite 保存。
 
 ## 管理面板演示

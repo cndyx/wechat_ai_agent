@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-session-bridge"
-version = "0.1.7"
+version = "0.1.8.dev0"
 description = "Bridge messaging channels to persistent Codex and Claude sessions"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,7 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 wechat = [
     "pywin32>=306; sys_platform == 'win32'",
-    "wechatauto-replica>=1.1.8,<2",
+    "wechatauto-replica>=1.3.0.3,<2",
     "pefile>=2023.2.7,<2025",
     "yara-python>=4.5,<5",
     "psutil>=5.9,<8",
@@ -27,7 +27,7 @@ codex = ["openai-codex>=0.147.0,<1"]
 claude = ["claude-agent-sdk>=0.2.145,<1"]
 all = [
     "pywin32>=306; sys_platform == 'win32'",
-    "wechatauto-replica>=1.1.8,<2",
+    "wechatauto-replica>=1.3.0.3,<2",
     "pefile>=2023.2.7,<2025",
     "yara-python>=4.5,<5",
     "psutil>=5.9,<8",
@@ -45,6 +45,7 @@ test = [
 [project.scripts]
 agent-bridge = "agent_bridge.cli:main"
 agent-bridge-manager = "agent_bridge.manager_main:main"
+agent-bridge-relay = "agent_bridge.relay.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_bridge*"]

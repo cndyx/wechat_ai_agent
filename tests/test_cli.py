@@ -175,7 +175,7 @@ def test_qt_unrelated_cancellation_is_not_swallowed(
     assert fake_app.last_instance.quit_called is True
 
 
-def test_main_reports_clean_keyboard_interrupt(
+def test_main_disables_original_personal_wechat_run(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(cli, "load_config", lambda _path: SimpleNamespace())
@@ -185,5 +185,5 @@ def test_main_reports_clean_keyboard_interrupt(
 
     monkeypatch.setattr(cli, "run_bridge_with_qt", interrupt)
 
-    assert cli.main(["--config", "unused.yaml", "run"]) == 0
-    assert capsys.readouterr().out.strip() == "Agent bridge stopped."
+    assert cli.main(["--config", "unused.yaml", "run"]) == 2
+    assert "disables the personal WeChat sender" in capsys.readouterr().err

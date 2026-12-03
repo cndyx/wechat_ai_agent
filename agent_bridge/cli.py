@@ -687,11 +687,10 @@ def main(argv: list[str] | None = None) -> int:
             list_sessions(config)
             return 0
         if args.command == "run":
-            try:
-                run_bridge_with_qt(config, args.config)
-            except KeyboardInterrupt:
-                print("Agent bridge stopped.")
-            return 0
+            raise RuntimeError(
+                "This fork disables the personal WeChat sender. "
+                "Use python -m agent_bridge.relay --config config.wecom.yaml run"
+            )
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

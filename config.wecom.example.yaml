@@ -1,0 +1,20 @@
+# Copy to config.wecom.yaml. This file intentionally contains no live account or credential.
+personal_wechat_send: false
+account: REPLACE_WITH_FULL_ACCOUNT_DIRECTORY
+state_dir: relay-data
+working_directory: agent-workspace
+model: null
+timeout: 600
+instructions: |
+  你通过个人微信接收任务，回复由程序发送至指定企业微信群。
+  使用简洁中文，区分事实与未完成事项。不要自行操作任何聊天窗口或调用消息发送工具。
+sources:
+  - conversation: REPLACE_WITH_CONTACT_WXID
+    label: 测试联系人
+    webhook_env: WECOM_NOTIFY_WEBHOOK
+    # Omit session_id to create and persist a dedicated Codex conversation.
+    # session_id: existing-codex-thread-id
+  # - conversation: '123456@chatroom'
+  #   label: 测试群
+  #   webhook_env: WECOM_NOTIFY_WEBHOOK
+  #   prefix: /ai

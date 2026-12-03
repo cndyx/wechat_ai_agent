@@ -140,7 +140,14 @@ def test_listener_keeps_initial_watermark_and_poll_deduplication():
     listener._poll_once()
     listener._poll_once()
     assert received == [("friend", 3), ("friend", 4), ("room@chatroom", 5)]
+    # Replica 1.3 acknowledges only after successful callback processing.
+    # The fake dispatch above records inflight rows, but does not run callbacks.
+    assert listener.watermark == {"friend": 10, "room@chatroom": 20}
+    listener._commit_watermark("friend", 12)
+    listener._commit_watermark("room@chatroom", 21)
     assert listener.watermark == {"friend": 12, "room@chatroom": 21}
+    listener._poll_once()
+    assert received == [("friend", 3), ("friend", 4), ("room@chatroom", 5)]
 
 
 def test_real_parser_derives_keys_without_creating_plaintext_cache(

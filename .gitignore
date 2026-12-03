@@ -10,6 +10,10 @@ venv/
 *.egg-info/
 .data/
 config.yaml
+config.wecom.yaml
+config.wecom.yaml.*
+relay-data/
+agent-workspace/
 *.db
 *.db-shm
 *.db-wal
