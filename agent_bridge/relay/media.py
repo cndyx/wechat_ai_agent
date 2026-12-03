@@ -1,0 +1,208 @@
+"""Read local WeChat media using existing downloader; never drive the WeChat UI."""
+from __future__ import annotations
+
+import logging
+import hashlib
+import io
+import re
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from agent_bridge.models import Attachment
+
+log = logging.getLogger(__name__)
+
+
+def xml_root(text):
+    if len(text) > 2_000_000 or '<!DOCTYPE' in text.upper() or '<!ENTITY' in text.upper():
+        raise ValueError('Unsupported XML size or declaration')
+    return ET.fromstring(text)
+
+
+def forward_text(app, image_reader=None):
+    """Flatten text and identify unsupported entries without treating summaries as bodies."""
+    record = app.findtext('recorditem')
+    if not record:
+        return '[合并转发：缺少记录正文，未读取]'
+    lines = ['合并转发：' + (app.findtext('title') or '聊天记录')]
+    count = 0
+    def walk(root, depth):
+        nonlocal count
+        for item in root.findall('./datalist/dataitem'):
+            if count >= 100:
+                lines.append('[超过100条，后续未展开]')
+                return
+            count += 1
+            kind = item.get('datatype', '')
+            who = item.findtext('sourcename') or item.findtext('dataitemsource/realchatname') or '未知发送者'
+            when = item.findtext('sourcetime') or ''
+            label = f'{who} {when}'.strip()
+            if kind == '1':
+                value = item.findtext('datadesc') or item.findtext('datatitle') or '[空文字]'
+                lines.append(f'{label}: {value[:10000]}' + ('[文字截断]' if len(value) > 10000 else ''))
+            elif kind == '2' and image_reader is not None:
+                lines.append(f'{label}: {image_reader(item, count)}')
+            elif kind == '17':
+                lines.append(f'{label}: [嵌套聊天记录]')
+                nested = item.find('recordinfo')
+                if nested is None:
+                    value = item.findtext('recorditem') or item.findtext('datadesc') or ''
+                    try:
+                        nested = xml_root(value)
+                    except (ET.ParseError, ValueError):
+                        pass
+                if depth < 3 and nested is not None:
+                    walk(nested, depth + 1)
+                else:
+                    lines.append('[嵌套记录未展开]')
+            else:
+                title = item.findtext('datatitle') or ''
+                kind_name = {'2': '图片', '3': '语音', '4': '视频', '8': '文件'}.get(kind, '附件/卡片')
+                lines.append(f'{label}: [{kind_name}：{title}；正文未读取]')
+    walk(xml_root(record), 0)
+    if count == 0:
+        lines.append('[未提取到记录项，不以摘要代替正文]')
+    return '\n'.join(lines)
+
+
+class MediaReader:
+    def __init__(self, db, root, downloader=None):
+        self.db, self.root = db, Path(root).resolve()
+        self.downloader = downloader
+        self.keys = None
+
+    def _downloader(self):
+        if self.downloader is None:
+            from wechatauto import MediaDownloader
+            self.downloader = MediaDownloader(self.db, save_dir=str(self.root), image_key_scan_timeout=0)
+        return self.downloader
+
+    def _keys(self):
+        if self.keys:
+            return self.keys
+        downloader = self._downloader()
+        derived = downloader._derive_cfg_key()
+        if derived:
+            self.keys = derived
+            return derived
+        # Read the small process configuration seed; do not enter a full memory scan.
+        from wechatauto.db import extract_image_key_seed
+        for pid in self.db._find_weixin_pids():
+            seed = extract_image_key_seed(pid)
+            if seed:
+                cfg, digest = seed
+                key = digest[:16] if digest else downloader.derive_image_keys(cfg, self.db.wxid)[0]
+                if downloader._validate_key(key):
+                    self.keys = (key, cfg & 0xff)
+                    return self.keys
+        cached = downloader._load_persisted_key()
+        if cached:
+            self.keys = (cached, None)
+            return self.keys
+        raise ValueError('Image key unavailable')
+
+    def _attachment(self, path, directory, kind, name=None):
+        path = Path(path).resolve()
+        if not path.is_relative_to(directory.resolve()) or not path.is_file():
+            raise ValueError('Media path outside cache')
+        if kind == 'image':
+            from PIL import Image
+            with Image.open(path) as image:
+                image.verify()
+        return Attachment(kind=kind, name=name or path.name, path=str(path))
+
+    def _forward_image(self, item, index, directory, cache_files):
+        """Match an existing local record image by digest; never fetch a CDN URL."""
+        from PIL import Image
+        hashes = [(item.findtext(tag) or '').lower() for tag in ('fullmd5', 'thumbfullmd5')]
+        hashes = [value if re.fullmatch(r'[0-9a-f]{32}', value) else '' for value in hashes]
+        for tier, expected in zip(('图片', '缩略图'), hashes):
+            if not expected:
+                continue
+            for path in cache_files:
+                try:
+                    # Plain record caches can have opaque names. Size narrows the lookup;
+                    # the content digest, not a filename or size alone, establishes identity.
+                    size = item.findtext('datasize' if tier == '图片' else 'thumbsize')
+                    named = expected in path.name.lower() or (
+                        bool(item.get('dataid')) and item.get('dataid') in path.name)
+                    if not named and (not size or path.stat().st_size != int(size)):
+                        continue
+                    data = path.read_bytes()
+                    if hashlib.md5(data).hexdigest() != expected:
+                        if not named:
+                            continue
+                        key, xor = self._keys()
+                        data = self._downloader().decrypt_image(str(path), key, xor)
+                    if hashlib.md5(data).hexdigest() != expected:
+                        continue
+                    with Image.open(io.BytesIO(data)) as image:
+                        image.load()
+                        output = directory / f'forward-image-{index}.png'
+                        image.save(output, format='PNG')
+                    return self._attachment(output, directory, 'image'), tier
+                except Exception as exc:
+                    log.debug('Forward image candidate unavailable: type=%s', type(exc).__name__)
+        return None, None
+
+    def prepare(self, event_id, user, data):
+        kind = data['kind']
+        directory = self.root / event_id
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            args = dict(save_dir=str(directory), shard=data.get('shard'))
+            if kind == '图片':
+                key, xor = self._keys()
+                path = self._downloader().download_image(user, data['local_id'],
+                    aes_key=key, xor_key=xor, tier='best', **args)
+                if not path:
+                    return '[图片：本地缓存不可用，未读取图片内容]', ()
+                attachment = self._attachment(path, directory, 'image')
+                return '[图片：已作为图片附件提供；使用本地最佳可用版本，可能是缩略图]', (attachment,)
+            app = xml_root(data['content']).find('appmsg')
+            if app is None:
+                return '[文件/卡片：缺少元数据，正文未读取]', ()
+            subtype = app.findtext('type')
+            title = (app.findtext('title') or '未命名')[:240]
+            if subtype == '19':
+                images = []
+                cache_files = None
+                def read_image(item, index):
+                    nonlocal cache_files
+                    if cache_files is None:
+                        base = Path(self.db.account_dir)
+                        cache_files = [p for sub in ('msg', 'cache', 'temp')
+                            for p in (base / sub).rglob('*') if p.is_file()]
+                    attachment, tier = self._forward_image(item, index, directory, cache_files)
+                    if attachment:
+                        images.append(attachment)
+                        return f'[图片附件：{attachment.name}；本地{tier}]'
+                    return '[图片：本地缓存缺失或校验未通过，内容未读取]'
+                text = forward_text(app, read_image)
+                path = directory / 'forward.txt'
+                path.write_text(text, encoding='utf-8')
+                attachments = [self._attachment(path, directory, 'file', '合并转发文字记录.txt'), *images]
+                notes = []
+                try:
+                    manifest = self._downloader().download_forward_files(user, data['local_id'], **args)
+                    for item in (manifest or {}).get('files', []):
+                        if item.get('md5_ok'):
+                            attachments.append(self._attachment(item['path'], directory, 'file', item.get('title')))
+                        else:
+                            notes.append('[记录内文件校验未通过，正文未读取]')
+                    if (manifest or {}).get('missing'):
+                        notes.append('[部分记录内文件未下载或校验失败，正文未读取]')
+                except Exception as exc:
+                    log.warning('Forward files unavailable: type=%s', type(exc).__name__)
+                    notes.append('[记录内文件导出失败，正文未读取]')
+                return '\n'.join(notes + [text[:800], '[转发文字较长时请读取随附forward.txt；不要以摘要冒充完整记录]']), tuple(attachments)
+            if subtype == '6':
+                path = self._downloader().download_file(user, data['local_id'], **args)
+                if not path:
+                    return f'[文件：{title}；本地未下载或校验未通过，正文未读取]', ()
+                attachment = self._attachment(path, directory, 'file', title)
+                return f'[文件：{title}；已接收，提供本地路径供按需读取，尚未解析正文]', (attachment,)
+            return f'[卡片：{title}；类型{subtype}，正文未解析]', ()
+        except Exception as exc:
+            log.warning('Media unavailable: id=%s type=%s', event_id[:12], type(exc).__name__)
+            return f'[{kind}：已收到，但读取失败，正文未提供]', ()

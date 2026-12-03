@@ -59,6 +59,9 @@ class CodexAdapter(AgentAdapter):
             "full-access": Sandbox.full_access,
         }.get(self.settings.sandbox)
         approval = {
+            # SDK names approval_policy=never "deny_all" (escalations only).
+            # With full-access there is no sandbox boundary to escalate across.
+            "never": ApprovalMode.deny_all,
             "deny_all": ApprovalMode.deny_all,
             "auto_review": ApprovalMode.auto_review,
         }.get(self.settings.approval_mode)

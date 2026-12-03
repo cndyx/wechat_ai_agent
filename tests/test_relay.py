@@ -91,7 +91,7 @@ def test_group_prefix_and_contact_resolution():
     group = Source("群名", "群", "TEST_WEBHOOK", prefix="/ai")
     db = SimpleNamespace(search_contact=lambda name: [dict(username="test@chatroom", nick_name=name)])
     sources = resolve_sources(db, (group,))
-    assert accept(raw(username="test@chatroom"), sources, "self", "a") is None
+    assert accept(raw(username="test@chatroom"), sources, "self", "a")[2]["context_only"]
     event = accept(raw(username="test@chatroom", content="wxid_test:\n/ai 你好"), sources, "self", "a")
     assert event[2]["content"] == "你好"
     with pytest.raises(ValueError):
@@ -205,7 +205,7 @@ async def test_direct_reply_and_persistent_session(service):
     assert restarted.pending.empty()
 
 
-@pytest.mark.parametrize("kind", ["图片", "文件", "视频", "语音"])
+@pytest.mark.parametrize("kind", ["视频", "语音"])
 async def test_media_never_faked_as_model_input(service, kind):
     await service.handle(event(service, type=kind))
     assert service.adapter.calls == []
@@ -218,6 +218,8 @@ async def test_agent_failure_only_logs_and_does_not_send(service, caplog, error)
     await service.handle(event(service))
     assert service.sender.calls == []
     assert "Reply failed" in caplog.text and "secret-token" not in caplog.text
+    assert service.sessions.get("wxid_test") is None
+    assert not service.sessions.path.exists()
 
 
 @pytest.mark.parametrize("status", ["failed", "unknown"])
@@ -238,7 +240,9 @@ async def test_receive_handoff_is_memory_only(service):
     service.loop = asyncio.get_running_loop()
     service.ingest(raw(), None)
     await asyncio.sleep(0)
-    assert service.pending.get_nowait() == event(service)
+    received = service.pending.get_nowait()
+    assert received[2].pop("received_at") > 0
+    assert received == event(service)
     assert not service.settings.state_dir.exists()
 
 
@@ -271,6 +275,7 @@ async def test_listener_startup_handoff_and_shutdown(service, monkeypatch):
     module.Listener = Listener
     monkeypatch.setitem(sys.modules, "wechatauto.db", module)
     async def handle(received):
+        received[2].pop("received_at")
         assert received == event(service)
         handled.set()
     async def close():
@@ -314,8 +319,10 @@ from agent_bridge.relay.sessions import Sessions
 path = Path(sys.argv[1])
 sessions = Sessions(path / 'sessions.json', 'test')
 service = Service(Settings('test', path, path, (Source('wxid_test', 'test', 'TEST_WEBHOOK'),)), sessions)
-assert service.adapter._sdk_options()['sandbox'].value == 'read-only'
-assert service.adapter._sdk_options()['approval_mode'].value == 'deny_all'
+assert service.adapter.settings.approval_mode == 'never'
+from openai_codex._approval_mode import _approval_mode_settings
+assert service.adapter._sdk_options()['sandbox'].value == 'full-access'
+assert _approval_mode_settings(service.adapter._sdk_options()['approval_mode'])[0].root.value == 'never'
 assert 'agent_bridge.channels.wechat' not in sys.modules
 assert 'agent_bridge.runtime.sender' not in sys.modules
 assert not any(n.startswith(('PySide6', 'uiautomation', 'wechatauto')) for n in sys.modules)

@@ -1,0 +1,133 @@
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from concurrent.futures import Future
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+import pytest
+from PySide6.QtWidgets import QApplication
+
+from agent_bridge.relay.panel import RelayPanel
+from agent_bridge.relay.panel_control import PanelControl
+from agent_bridge.relay.sessions import Sessions
+from tests.test_relay import config
+
+
+def test_invalid_save_keeps_configuration(config):
+    path, raw = config
+    control = PanelControl(path)
+    before = path.read_bytes()
+    with pytest.raises(ValueError): control.save({**raw, 'sources': []})
+    assert path.read_bytes() == before
+
+
+def test_running_save_and_reset_refused(config, monkeypatch):
+    path, raw = config; control = PanelControl(path)
+    monkeypatch.setattr(control, 'processes', lambda: [object()])
+    with pytest.raises(ValueError): control.save(raw)
+    with pytest.raises(ValueError): control.reset_session('wxid_test')
+
+
+def test_session_override_and_reset_preserve_others(config):
+    path, raw = config; control = PanelControl(path)
+    state = control.settings().state_dir
+    sessions = Sessions(state / 'sessions.json', 'test-account')
+    sessions.bind('wxid_test', 'old'); sessions.bind('other', 'keep')
+    raw['sources'][0]['session_id'] = 'replacement'
+    control.save(raw)
+    assert control.bindings() == {'wxid_test': 'replacement', 'other': 'keep'}
+    control.reset_session('wxid_test')
+    assert control.bindings() == {'other': 'keep'}
+    assert 'session_id' not in control.read()['sources'][0]
+
+
+def test_other_account_cannot_reuse_state(config):
+    path, raw = config; control = PanelControl(path)
+    Sessions(control.settings().state_dir / 'sessions.json', 'test-account').bind('u', 's')
+    with pytest.raises(ValueError): control.save({**raw, 'account': 'different'})
+
+
+def test_process_matching_is_config_scoped(config, monkeypatch):
+    path, _ = config; control = PanelControl(path)
+    def process(name, config_name):
+        return SimpleNamespace(info={'cmdline': ['python', '-m', name, '--config', str(config_name), 'run'], 'cwd': str(path.parent)})
+    ours = process('agent_bridge.relay', path)
+    others = [process('agent_bridge.relay', path.parent / 'other.yaml'), process('agent_bridge', path)]
+    monkeypatch.setattr('agent_bridge.relay.panel_control.psutil.process_iter', lambda *a: [ours, *others])
+    assert control.processes() == [ours]
+
+
+def test_old_ready_log_does_not_imply_current_ready(config, monkeypatch):
+    path, _ = config; control = PanelControl(path)
+    monkeypatch.setattr(control, 'processes', lambda: [SimpleNamespace(create_time=lambda: 1796299000)])
+    monkeypatch.setattr(control, 'tail', lambda: '2020-01-01 00:00:00 INFO Relay ready: old')
+    assert control.snapshot()['state'] == '启动中'
+
+
+def test_restart_validates_before_stopping(config, monkeypatch):
+    path, raw = config; control = PanelControl(path); calls = []
+    monkeypatch.setattr(control, 'stop', lambda: calls.append('stop'))
+    with pytest.raises(ValueError): control.save_restart({**raw, 'sources': []})
+    assert calls == []
+
+
+def test_panel_roundtrip_and_status_do_not_dirty_form(config, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    path, raw = config
+    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
+    window = RelayPanel(path)
+    try:
+        window.timer.stop()
+        value = window.form_data()
+        assert value['sources'][0]['webhook_env'] == 'TEST_WEBHOOK'
+        assert value['personal_wechat_send'] is False
+        window.show_status(dict(state='监听中', running=True, log='', view='', bindings={'wxid_test': 'session'}))
+        assert not window.dirty
+        assert window.sources.item(0, 5).text() == 'session'
+        assert not window.start_button.isEnabled() and window.stop_button.isEnabled()
+        window.mode.setCurrentIndex(0)
+        window.chat_id.setText('target')
+        value = window.form_data()
+        assert 'webhook_env' not in value['sources'][0]
+        assert value['aibot']['chat_id'] == 'target'
+        assert window.sources.isColumnHidden(3)
+        assert window.dirty
+        window.instructions.setPlainText('简短回复')
+        assert window.form_data()['instructions'] == '简短回复'
+    finally:
+        window.dirty = False; window.close(); app.processEvents()
+
+
+def test_status_poll_keeps_buttons_enabled_and_accepts_action(config, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    path, _ = config
+    refresh = RelayPanel.refresh
+    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
+    window = RelayPanel(path)
+    try:
+        window.timer.stop()
+        futures = []
+        def submit(fn):
+            future = Future(); futures.append(future); return future
+        monkeypatch.setattr(window.pool, 'submit', submit)
+        window.running = True; window.update_buttons()
+        for _ in range(3):
+            refresh(window)
+            assert window.restart_button.isEnabled() and window.stop_button.isEnabled()
+            assert window.future is None
+            futures[-1].set_result(dict(state='监听中', running=True, log='', view='', bindings={}))
+            window.poll()
+            assert window.restart_button.isEnabled() and window.stop_button.isEnabled()
+        refresh(window)
+        window.task(lambda: None)
+        assert window.future is not None  # Click during polling is queued, not rejected.
+        assert not window.restart_button.isEnabled()  # Actual operation still locks controls.
+        futures[-2].set_result(dict(state='监听中', running=True, log='', view='', bindings={}))
+        futures[-1].set_result(None)
+        window.poll()
+        assert window.restart_button.isEnabled()
+    finally:
+        window.future = window.status_future = None
+        window.dirty = False; window.close(); app.processEvents()

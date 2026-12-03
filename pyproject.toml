@@ -24,6 +24,7 @@ wechat = [
     "qasync>=0.27,<1",
 ]
 codex = ["openai-codex>=0.147.0,<1"]
+wecom = ["wecom-aibot-python-sdk==1.0.2"]
 claude = ["claude-agent-sdk>=0.2.145,<1"]
 all = [
     "pywin32>=306; sys_platform == 'win32'",
@@ -46,6 +47,7 @@ test = [
 agent-bridge = "agent_bridge.cli:main"
 agent-bridge-manager = "agent_bridge.manager_main:main"
 agent-bridge-relay = "agent_bridge.relay.__main__:main"
+agent-bridge-relay-panel = "agent_bridge.relay.panel:main"
 
 [tool.setuptools.packages.find]
 include = ["agent_bridge*"]
