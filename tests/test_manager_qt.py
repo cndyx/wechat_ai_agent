@@ -48,8 +48,8 @@ def make_window(tmp_path: Path) -> AgentBridgeManagerWindow:
     root = Path(__file__).resolve().parents[1]
     resources = tmp_path / "resources"
     resources.mkdir()
-    template = (root / "config.example.yaml").read_text(encoding="utf-8")
-    (resources / "config.example.yaml").write_text(template, encoding="utf-8")
+    template = (root / "config.legacy.example.yaml").read_text(encoding="utf-8")
+    (resources / "config.legacy.example.yaml").write_text(template, encoding="utf-8")
     paths = ApplicationPaths(resources, tmp_path / "user", False)
     paths.initialize_user_data()
     return AgentBridgeManagerWindow(

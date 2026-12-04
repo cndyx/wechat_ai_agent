@@ -28,7 +28,7 @@ channels:
 def test_wechat_hook_quote_is_disabled_by_default() -> None:
     root = Path(__file__).resolve().parents[1]
 
-    settings = load_config(root / "config.example.yaml").wechat.hook_quote
+    settings = load_config(root / "config.legacy.example.yaml").wechat.hook_quote
 
     assert settings.enabled is False
     assert settings.endpoint == "http://127.0.0.1:30001"

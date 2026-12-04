@@ -21,7 +21,7 @@ def test_manager_checks_report_invalid_config(tmp_path: Path) -> None:
 def test_manager_checks_accept_example_configuration() -> None:
     root = Path(__file__).resolve().parents[1]
 
-    checks = run_manager_checks(root / "config.example.yaml")
+    checks = run_manager_checks(root / "config.legacy.example.yaml")
 
     assert checks[0].ok is True
     assert any(check.name == "微信白名单" and check.ok for check in checks)
@@ -35,7 +35,7 @@ def test_checks_are_lazy_and_configuration_expands_remaining_tasks(monkeypatch) 
     monkeypatch.setattr(
         doctor.importlib.util, "find_spec", lambda module: calls.append(module)
     )
-    session = ManagerCheckSession(root / "config.example.yaml")
+    session = ManagerCheckSession(root / "config.legacy.example.yaml")
     assert [task.name for task in session.tasks] == ["配置文件"]
     assert session.tasks[0].run().ok
     assert len(session.tasks) > 1
@@ -70,7 +70,7 @@ def test_scanner_dependency_checks_do_not_read_wechat(monkeypatch):
     def forbidden(*args): raise AssertionError('preflight must not scan processes')
     monkeypatch.setattr(chatlog_keys, 'recover_master_key', forbidden)
     monkeypatch.setattr(doctor.importlib.util, 'find_spec', lambda _: None)
-    session = ManagerCheckSession(Path(__file__).resolve().parents[1] / 'config.example.yaml')
+    session = ManagerCheckSession(Path(__file__).resolve().parents[1] / 'config.legacy.example.yaml')
     assert session.tasks[0].run().ok
     tasks = [task for task in session.tasks if '只读扫描' in task.name or task.name == '微信进程检测']
     assert len(tasks) == 3
@@ -84,7 +84,7 @@ def test_cli_doctor_reports_missing_scanner_dependency(monkeypatch, capsys):
     from agent_bridge.config import load_config
     from agent_bridge.senders.uia_driver import SilentWeChatUiaDriver
 
-    config = load_config(Path(__file__).resolve().parents[1] / 'config.example.yaml')
+    config = load_config(Path(__file__).resolve().parents[1] / 'config.legacy.example.yaml')
     monkeypatch.setattr(cli, '_module_exists', lambda name: name != 'yara')
     monkeypatch.setattr(SilentWeChatUiaDriver, 'probe_capabilities', lambda _: (True, 'fake'))
     monkeypatch.setattr(availability, 'configured_availability', lambda _: {'codex': AgentAvailability(True, 'fake')})

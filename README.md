@@ -1,378 +1,228 @@
-# Agent Session Bridge
+# 微信 / 企业微信 ↔ Codex Bridge
 
-> **本开发分支：微信 / 企业微信 ↔ Codex Bridge。** 个人微信仅接收，回复通过企业微信；支持多账号 iLink 原会话回复、企微机器人私聊、每日简报、独立提示词及进度通知。使用 [新版使用说明](README.WECOM.zh-CN.md) 和 `python -m agent_bridge.relay`。本分支禁用原版 `run`；以下保留的上游说明和截图不适用于新版启动。
+基于 hcr707305003/wechat_ai_agent 0.1.7（568a1ea），当前开发版 `0.1.8.dev1`。保留上游代码和版权，尚无新版安装包。
 
-一个面向渠道和 Agent 的双向适配层。Windows 微信消息读取采用 `wechat-chatlog-decrypt-export` 的只读密钥恢复方案，配合 `wechatauto-replica` 数据库解析和增量监听，将每个私聊或群聊映射为一个持久化 `UnifiedSession`。同一逻辑 session 可选择 Codex 或 Claude，底层原生 thread/session ID 和统一消息历史由 SQLite 保存。
+新版入口 `python -m agent_bridge.relay` 读取白名单微信消息，交给对应 Codex 对话，生成后通过智能机器人 API 或普通群机器人 Webhook 回复到企业微信；iLink 和企微机器人私聊回复到原会话。它不创建个人微信发送器、不操作微信窗口，原版 `run` 入口禁用。原版管理面板不适用于新版，请使用下述新版面板。
 
-## 管理面板演示
+## 管理界面
 
-通过管理面板查看环境检查结果，配置微信会话、发送选项和 Agent，管理工作台及查看日志。
+### 在企业微信群追问
 
-![Agent Bridge 管理面板操作演示](assets/manager-demo.gif)
+在已配置的企业微信群，引用机器人带有“来源 / 任务”标题的回复，@机器人并输入新要求。程序用引用中的来源名称找到当前已绑定的 Codex 子对话，把引用当作背景、新文字当作明确要求；结果继续发到同一个企微群。支持引用此前版本的同格式回复。
 
-演示中的微信号、群 ID、本机路径和日志内容已遮盖；安装和配置说明见下文。
+只处理文字追问和文字引用。来源名称须唯一且仍在白名单、已有会话绑定；其他群、来源不明确或没有绑定的引用消息只记日志，不猜测目标。若重置过会话，则追问进入该来源当前绑定的会话，不恢复旧会话。不会消费正在积累的个人微信群背景。回调排重仅在内存保留最近 512 个 ID，重启后清空；不增加持久消息表或自动重试。
 
-## 微信消息读取
+启用每日简报后，目标企业微信群中**不引用消息的 @机器人文字请求**统一交给每日简报子对话，复用同一会话，回复仍由程序发回企微。普通对话不自动触发每日总结，也不改变总结截止点或当天定时执行记录；这些请求和回复纳入后续总结记录。未启用每日简报、只 @ 无正文或带有无法识别引用的消息不走此分流。
 
-默认接入 [wechat-chatlog-decrypt-export](https://github.com/anpingjing/wechat-chatlog-decrypt-export) 的静态 XOR 特征提取、只读内存候选扫描和数据库首页面 HMAC 校验方法（固定参考版本 `4ec68b7`），不运行该仓库的批量历史导出器或调试器。保留现有消息 ID、增量监听进度、历史分页、引用验证和 Webhook 处理。
+### 打开面板
 
-- 微信需要已登录；存在多个本地账号时，必须通过 `channels.wechat.account` 唯一指定账号，不能自动猜选最近使用者。
-- 密钥扫描放在独立子进程：90 秒扫描限时、120 秒硬限时，最多扫描 1 GiB 内存、128 个候选；只申请读取权限，不注入、不调试、不重启微信。超时只结束该扫描子进程。启动时先打开完整工作台，在聊天区域显示 loading、当前阶段和已等待时间；数据库与会话异步加载完成后原地显示，不再弹出独立加载窗。加载失败在原窗口提示，详情记录到日志。
-- 提取失败会阻止通道启动并记录原因，不自动切回旧密钥扫描或无限重试。主密钥使用 Windows 当前用户 DPAPI 加密，按账号目录隔离保存在 `%LOCALAPPDATA%/AgentBridge/cache/chatlog-keys`；每次复用前先校验当前联系人数据库首页 HMAC。缓存损坏、无法解密或校验失败时重新扫描；加密保存失败不阻止本次运行，也不会降级明文保存。日志不输出密钥，旧版本的明文密钥缓存不会自动删除。数据库解密快照仍由原读取器保存在本机临时目录，包含聊天数据，不应上传或公开。
-- 数据库消息记录可读不等于媒体文件一定可用。图片解密仍沿用既有图片密钥和本地缓存流程，未将数据库密钥当作图片密钥；视频、语音能力不因此自动扩展。
-- 源码运行请更新依赖：`python -m pip install -e ".[wechat]"`。打包配置已包含 `pefile`、`yara-python`、`psutil`、Windows 加密组件 `pywin32` 和上游许可证。管理面板只检查依赖，不提前扫描微信密钥。首次启动仍需扫描，后续启动才能利用已校验的缓存；日志会分开记录缓存命中、扫描和数据库派生耗时，避免混淆瓶颈。
+运行 `python -m agent_bridge.relay.panel --config config.wecom.yaml` 或 `scripts/start-relay-panel.ps1` 打开新版 Qt 面板（需要现有 wechat 可选依赖）。配置仍使用同一 YAML，面板关闭后 relay 继续运行。
 
-## 微信工作台预览
+- 运行概览：启动、停止、保存并重启，配置检查、当前监听状态、最近发送结果和目录入口。
+- 微信来源与会话：只读查找联系人/群、编辑白名单和触发前缀、指定或查看 Codex 会话、停止后重置绑定。会话 ID 请用查找功能选择。
+- 企业微信：智能机器人与普通 Webhook 配置、隐藏凭据、群绑定测试。凭据沿用 Windows 用户环境变量，不写入 YAML；群绑定需停止服务，按面板指引向目标群发送测试码，会发一条测试消息。
+- Codex 与附件：编辑公司私聊、群聊和通用助手三套提示词、模型、超时，查看当前附件能力。
+- 附加提示词：编辑各处理场景附加给模型的说明，留空可关闭对应说明。
+- 每日简报：设置业务技能仓库、北京时间、首次起点和其他 bridge 消息记录，手动生成，查看独立会话及总结截止时间。
+- 日志：查看现有运行日志。状态区分进程启动中、监听就绪和企微断开，进程未运行时不把历史就绪日志当作当前状态。
 
-工作台可贴靠微信窗口，展示会话消息、AI 回复和引用卡片，并按会话控制是否启用回复。
+保存普通配置需先停止服务；“保存并重启”先校验再执行。重启仍会丢弃内存中未处理消息。重置归档旧 Codex 对话并解除绑定；下一次请求建立新对话。
 
-![微信 Agent 工作台与微信窗口并排预览（已打码）](assets/workbench-wechat-preview.png)
+## 保留什么
 
-截图中的真实微信联系人、群名、头像、聊天内容以及工作台中的身份信息已遮盖，仅保留功能布局和测试对话示例。
+- YAML 配置：明确账号、白名单联系人／群、工作目录和企微目标。Webhook URL 只放在对应环境变量中。
+- `relay-data/sessions.json`：微信联系人与 Codex 会话 ID 的绑定，重启后接着同一对话。
+- `relay-data/listener-watermark.json`：沿用监听器的读取进度，首次启动从后续新消息开始。
+- `relay.log`：轮转日志，只记录错误类型和发送结果，不记录消息正文或 Webhook key。读取器仍会生成本地数据库解密缓存。
+- 启用每日简报时，`messages.jsonl` 保存实际接收的正文、附件读取结果、模型回复和发送结果；`briefings` 保存范围快照、简报及接续截止点。它们不用于重放处理或补发。
 
-## 环境要求
+## 每日简报
 
-- Windows 10/11
-- Python 3.10+
-- 微信 4.1.12+，已登录
-- Codex 或 Claude 已按其官方 SDK 要求完成本机认证
+在面板“每日简报”页启用，选择含 `skills/dx-project-overview/SKILL.md` 的业务仓库，保存并重启。基础提示词提供项目总览入口，模型按任务查阅其链接的相关技能。默认每天 **20:00（北京时间）**，时间可改，留空仅手动生成。首次起点留空从首次启用开始，也可在首次启用前指定带时区的 ISO 时间；初始化后保留该起点，成功总结后使用已保存截止点，修改首次起点不会重置既有进度。
 
-Codex、Claude 只需至少一个已启用且本地 SDK、运行程序可用。环境检查会将缺失或未启用的 Agent 标为“不可用（可选）”，管理面板的默认 Agent、会话绑定和聊天调试选项会置灰禁选；两个都不可用时才阻止启动（微信、Qt 等基础依赖仍需通过检查）。本地依赖检查不会发起模型请求，登录、网络和模型是否可用请通过“聊天调试”验证。
+简报复用现有 Codex 适配器、工作目录、模型和企微发送通道，使用独立会话，默认最长处理 1800 秒。每轮读取技能当前内容，按项目经理的每日总结和详细进度检查执行，涉及生产与采购时使用采购技能，不在程序中另写节点或子进度规则。结果发往现有智能机器人目标群；目前每日简报不接普通 Webhook 目标，也不参与来源群引用追问路由。
 
-如果配置的默认 Agent 不可用，新会话会使用另一个可用 Agent，不自动修改 `config.yaml`。已有会话和显式绑定的 session 不会跨 Agent 自动迁移；对应 Agent 不可用时，工作台标签和回复开关置灰，需恢复该 Agent 或明确重新选择会话配置。
+本 bridge 的所有白名单来源自动纳入：普通群消息完整记录，不受即时子对话的 50 条／1000 字限制；已路由企微追问、媒体读取结果与模型回复保留来源和关联 ID。记录时间用于区间划分，原消息时间可取得时另存。其他 bridge 可在面板逐行填写其同格式 `messages.jsonl` 路径；不会假定机器上其他程序的日志包含正文。未启用前消息、停机时未实际接收的消息、未接入来源以及不可读附件均不宣称覆盖。日志按原文留存；同一事件的多种记录不代表多项业务进展。
 
-## 安装
+每次先固定消息快照，再调用模型；生成期间的新消息留待下次。完成总结及详细检查后，保存截止时间和每个记录文件的字节位置。模型说明未完成、调用失败或输入记录读取失败时不推进区间；已知的历史缺失在报告中明确列出。简报产出与企微送达分开记录：发送失败仍保留已生成的简报和已总结范围，不重复执行业务检查或自动补发，可在面板打开简报文件查看。
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[all,test]"
-Copy-Item config.example.yaml config.yaml
-```
-
-编辑 `config.yaml`：
-
-- `default_working_directory`：Agent 默认工作目录。
-- `allowed_roots`：所有 session 工作目录必须位于这些目录下。
-- `allowed_private_ids`：允许接入的私聊。可填写内部 `wxid_...`、可见微信号、唯一昵称或唯一备注名；`filehelper` 表示文件传输助手。
-- `allowed_group_ids`：允许接入的群聊原始 ID，通常以 `@chatroom` 结尾。
-- `session_bindings`：按私聊或群聊固定 Agent 原生 session；`conversation_id` 可填写内部 ID、微信号、唯一昵称或群名，`conversation_type` 可选 `private` / `group`。
-- `group_controllers`：可在群内切换或绑定 Agent session 的成员 wxid。
-- `companion.mode`：`docked` 表示跟随微信，`independent` 表示独立窗口。
-- `companion.side`：跟随模式下可设为 `left`、`right`、`top` 或 `bottom`。
-- `companion.width` / `height`：伴随窗口的基础宽高。
-- `companion.follow_interval`：跟随微信位置的检测间隔，默认 `0.016` 秒（约 60 FPS）。
-- `companion.theme`：`system` 跟随 Windows，也可强制为 `light` 或 `dark`。
-- `sender.mode`：默认 `idle_uia`，只使用后台 UIA Pattern 发送文本；不会移动或点击鼠标。
-- `sender.idle_seconds`：连续无键鼠输入多久后开始发送，默认 `1.5` 秒。
-- `sender.max_queue_age_seconds`：回复最长排队时间，默认 `600` 秒，超时后不会补发旧回复。
-- `sender.mouse_fallback`：`idle_uia` 模式必须为 `false`，配置为 `true` 会直接拒绝启动。
-- `sender.foreground_fallback_default`：前台备用发送的首次默认值，默认 `false`；工作台中的账号级开关保存后优先使用保存值。
-- `sender.foreground_driver`：默认 `wechat_mcp`，前台授权后优先使用 WeChatMCP 已验证的 `Ctrl+F` 搜索与回车发送流程；`uia` 可强制使用旧驱动。
-- `sender.foreground_operation_timeout_seconds`：单次前台自动化的硬超时，默认 `8` 秒；超时会终止隔离子进程，并将本次结果标记为未知，避免重复发送。
-- `sender.foreground_quote_timeout_seconds`：引用发送的独立硬超时，默认 `30` 秒；普通前台发送仍使用上述 8 秒限制。
-- `sender.foreground_cooldown_seconds`：前台自动化超时后的熔断时间，默认 `60` 秒；熔断期间消息保留在队列中，不消耗重试次数。
-
-## Windows 安装包与管理面板
-
-从 [GitHub Releases](https://github.com/hcr707305003/wechat_ai_agent/releases) 下载 `AgentBridge-Setup-x64.exe`，校验同页 SHA-256 后运行安装。安装包未做代码签名，Windows 可能提示未知发布者；请确认下载来源和校验值后再决定是否安装。
-
-Windows 10/11 64 位最终用户使用 `AgentBridge-Setup-x64.exe` 安装，不需要另外安装 Python。安装目录默认是 `C:\Program Files\Agent Bridge`，安装时可以修改。
-
-双击安装目录中的 `AgentBridge.exe` 会打开管理面板。这个 EXE 依赖旁边的 `_internal` 目录，不能单独复制一个 EXE 运行；分发请使用安装包。首次使用仍需登录本机微信，并完成 Codex 或 Claude 的个人认证；安装包不包含作者的登录信息、个人配置或聊天记录。
-
-安装完成后从桌面或开始菜单打开“Agent Bridge 管理面板”。管理面板提供：
-
-- 工作台运行状态、启动、收起/打开和正常关闭。
-- 基础运行、微信白名单、群聊触发、发送、引用、Codex、Claude 和工作台外观配置。
-- 多个私聊或群聊的原生 Session 绑定表格。
-- 保留未知字段的高级 YAML 编辑。
-- 环境检查、工作台日志和系统托盘入口。
-
-源码环境可直接预览和使用同一个管理面板：
+服务运行到设定时间后自动尝试一次，串行忙碌时延后；当天设定时间后启动会尝试当天任务，不补跑多天。失败不会自动重试，可在 GUI 点击“立即生成简报”，或运行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m agent_bridge.manager_main
+python -m agent_bridge.relay --config config.wecom.yaml briefing
 ```
 
-源码运行时，管理面板默认读取并保存项目根目录的 `config.yaml`。安装版默认使用 `%LOCALAPPDATA%\AgentBridge\config.yaml`；需要覆盖路径时仍可传入 `--user-data-dir`。
+该命令仅向当前运行服务提出一次手动请求，不启动第二个机器人连接。消息记录和报告保存在本机忽略目录，无自动清理、持久化任务队列或恢复框架。停机或磁盘故障仍可能造成记录缺失，不提供逐条可靠交付保证。
 
-关闭管理面板窗口只会隐藏到系统托盘，不会中断正在运行的工作台。选择“退出管理程序”也不会强制关闭工作台；需要停止监听时，请先使用“关闭工作台”。管理面板不会启动、停止或强杀微信、PHP 或其他业务服务。
+没有持久化收件箱／发件箱、自动重试或任务恢复。接收与处理之间只做内存交接，依次处理。处理失败只记日志；企微发送每段只尝试一次，失败或结果不明则停止本次剩余分段，由人检查后重新触发。保留简单的发送间隔和文字分段。
 
-工作台显示时，面板和托盘菜单的按钮为“收起工作台”；收起或最小化后变为“打开工作台”。收起只隐藏窗口，监听和回复继续运行，状态仍为“已开启”。贴靠模式收起后保留悬浮入口；独立窗口模式可从管理面板或托盘恢复。首次使用此功能需重新打开管理面板，并在工作台下次启动时加载新的显示状态接口。
+**读取进度表示已接收，不表示已回复。** 进程崩溃可能丢失正在处理或内存中等待的消息；读取进度尚未落盘时也可能重复读取。不承诺消息可靠交付或绝不重复。这是当前个人测试版有意接受的取舍。
 
-在“Agent → 聊天调试”中可选择 Codex 或 Claude，点击“测试连接”发起一次真实回复请求，或输入消息连续聊天。回复以打字机效果流式显示，支持 Ctrl+Enter 发送、停止生成和新建对话。调试使用当前表单中的模型、权限和工作目录，校验但不保存配置；调试会话独立于微信会话，不向微信发送消息。切换 Agent、新建对话、取消或失败后不会继续使用原来的调试上下文。真实登录、模型可用性和网络问题会显示在调试结果中。
+接收文字、单独图片、普通文件和合并转发。图片通过现有解密器读取本地最佳缓存，作为图片输入交给 Codex；文件从本地缓存校验并导出，提供路径供模型按需读取（不保证所有格式可解析）。合并转发展开文字，较长正文保存在附件文本中，并导出已有缓存的内嵌文件；转发内嵌图片按记录中的 MD5 校验本地缓存，优先完整图片、其次缩略图，作为图片附件提交并在记录中标明对应文件名；支持既有的嵌套记录展开。没有缓存时需手动在微信打开记录中的图片，再重新转发或触发测试；程序不自动下载、不自动重试。视频和语音仍标为未读取。未下载的附件不驱动微信窗口下载、不伪装成已读。导出的媒体保留在 `relay-data/media`，不会自动清理；这只是附件缓存，不是任务队列。过滤自发、系统及发送者不明的消息；群聊以前缀触发明确请求，也支持下述静默巡检。按当前用户授权，relay 创建和恢复的 Codex 子对话使用完全访问（`danger-full-access`）及免审批（`approval_policy=never`），可执行本机命令和读写当前 Windows 身份能访问的文件。个人微信接入仍只读，不创建个人微信发送器；提示词仍禁止模型自行发送消息。
 
-日志页上翻时暂停刷新，手动回到底部后继续跟随新日志。“清空日志”会同时清空显示和当前 `workbench.log` 文件，不影响聊天记录、管理面板日志或轮转备份；清空后仍继续显示新日志，写入失败会提示错误。
+适配器使用 `full-access / never` 配置；SDK 0.173.0 将 `never` 映射为内部枚举 `ApprovalMode.deny_all`，这里是禁止发起提权审批，并非禁止完整权限内执行命令。未增加自动审批器，未修改机器全局配置或桌面环境变量。
 
-接收日志用 `[配置私聊: "YAML 中的微信号或名称"]`、`[配置群聊: "YAML 中的群名称或 ID"]` 标明白名单来源，并保留 `conversation`、`sender` 和 `message_id`。多个配置值解析到同一会话时会去重并一起显示；群消息按群配置标记，不按成员的私聊配置标记。标识不包含聊天正文。
+白名单群的普通消息及附件仅作背景：按群在内存中保留最近50条，每条最多1000字符。连续180秒没有新的有效群消息后，提交本轮背景到该群 Codex 会话作一次“静默巡检”；新消息会重新计时。模型返回 `[[NO_REPLY]]` 或巡检结果为空时，不向企微发送任何消息（包括来源标题）。有实际回复才发送。
 
-用户配置、聊天历史、日志和缓存保存在 `%LOCALAPPDATA%\AgentBridge`。升级和普通卸载默认保留这些数据；卸载时只有明确勾选数据删除选项才会一并删除。
+前缀请求立即进入现有串行处理流程，携带积累的背景，标为“明确请求”，并取消该批背景的静默巡检。没有新消息就不再次巡检；处理失败也不自动重试。其他任务正在处理时，巡检会延后到其完成，不承诺第180秒准时送达。私聊收到图片、文件、转发记录时随私聊批次提交模型；群附件随下一条前缀请求或静默巡检提交。自发、系统、发送者未知的消息不计入背景或静默计时。视频、语音只记录未解析占位。
 
-### 构建安装包
+背景只覆盖启用后的新消息，不补读过去被过滤的消息；尚未提交的背景和计时在重启或本次处理失败时可能丢失，不新增持久化队列。已提交背景留在原有 Codex 会话中，不保证完整群历史或准确的历史总条数。每轮静默巡检会消耗一次模型调用，即使最终不发消息。
 
-构建机需要项目完整开发环境、PyInstaller 和 Inno Setup 7（也兼容 Inno Setup 6）：
+## 配置和运行
+
+在固定源码目录安装依赖；配置、会话和附件目录应使用持久路径。智能机器人和 iLink 所需依赖可一起安装：
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
-.\scripts\build-installer.ps1
+python -m pip install -e ".[wechat,codex,wecom,ilink]"
+New-Item -ItemType Directory -Force agent-workspace
+Copy-Item config.example.yaml config.wecom.yaml
 ```
 
-脚本会依次执行测试、Python 编译检查、PyInstaller 冻结构建、冻结程序冒烟测试和 Inno Setup 编译。最终文件位于 `dist\installer`：
+示例默认使用企业微信智能机器人：填写账号目录、来源白名单和 `aibot.chat_id`，按下文配置 Bot ID / Secret 环境变量。项目总览路径改为自己的业务技能路径；非公司会话可设置 `<GPT>`。不要提交真实配置、会话绑定、缓存或密钥。
+
+普通群 Webhook 仍可用：删除顶层 `aibot`，每个个人微信来源添加 `webhook_env: WECOM_NOTIFY_WEBHOOK`，将真实 Webhook URL 存入该用户环境变量；关闭仅智能机器人支持的每日简报。无需另一套完整示例。
+
+```powershell
+python -m agent_bridge.relay --config config.wecom.yaml check
+python -m agent_bridge.relay --config config.wecom.yaml run
+```
+
+`check` 不读微信、不调用模型、不发消息。`run` 持续运行，Ctrl+C 停止；同一状态目录只允许一个实例。运行失败查看日志，已移除原来的队列 `status` 命令。旧 `relay.db` 不被读取、回放或自动迁移。
+
+切换前停止原版自动回复。用手机发测试文字，确认只有企微收到回复；断开 RDP 后应在重连前从手机确认送达。普通 Webhook 模式尚未实测；2026-12-03 已完成下述智能机器人模式的单联系人端到端测试，企业微信回执成功且用户确认收到了回复。RDP 断开测试尚未完成。
+
+需要长期运行时可用任务计划程序启动固定目录的上述命令、使用微信所属 Windows 用户；这不增加任务可靠交付保证，也不自动改变登录、锁屏或休眠设置。
+
+## 智能机器人 API 模式（Bot ID / Secret）
+
+支持通过官方 `wecom-aibot-python-sdk` 长连接向一个指定企业微信群直接发送 Codex 回复；支持上文的引用追问，将新要求交给来源当前绑定的子对话，不引入总对话或额外编排。普通群 Webhook 模式继续可用，两种目标不能混配。
+
+安装 `pip install -e ".[wechat,codex,wecom]"`。将 `WECOM_BOT_ID`、`WECOM_BOT_SECRET` 设置为当前进程可见的环境变量，不写进 YAML、源码或命令行参数。
+
+先确定群目标（该命令不读个人微信、不调用 Codex）：
+
+```powershell
+python -m agent_bridge.relay.aibot --code YOUR_UNIQUE_TEST_CODE
+```
+
+认证成功后，在指定企业微信群 @机器人 并发送同一个测试码。仅匹配群聊中的完整测试码；成功后保存 `relay-data/bot-target.json`，主动发送一条连接测试消息，随后退出。该文件仅保存群 ID 和发起者 ID，不保存聊天正文。不要与正式 relay 同时连接同一个机器人。
+
+复制 `config.example.yaml` 为已忽略的 `config.wecom.yaml`，将目标文件的 `chat_id` 填入 `aibot.chat_id`，填写微信账号及来源白名单，然后使用原有 `check` / `run` 命令。会话绑定、读取进度沿用上一版，凭据仍只取环境变量。
+
+机器人连接保留 SDK 心跳，但关闭 SDK 自动重连；断线需人工重启。消息每段只调用一次发送，等待平台回执；SDK 抛错或超时按“发送结果不明”记录，不自动补发。SDK 原始报文日志禁用，避免正文和凭据进入日志。
+
+## 离线测试（含机器人适配）
+
+```powershell
+$relayTests = (Get-ChildItem tests/test_relay*.py).FullName
+python -m pytest $relayTests tests/test_cli.py tests/test_real_sdk_contracts.py tests/test_parsers.py -q
+python -m pytest tests/test_wechat_database.py -q
+```
+
+2026-12-04 本次回归：上述 Bridge、CLI、SDK 契约和解析测试共 224 项通过、1 项跳过；数据库测试另有 8 项通过。
+
+测试使用模型和网络替身，验证会话恢复、直接发送、失败不重试、群背景与静默、引用追问路由、附件输入、面板操作及个人微信发送隔离。数据库测试独立运行，避免上游读取器重包装标准输出影响 pytest 捕获。离线测试不代表真实微信、Codex、企微连通性；2026-12-03 另已实测群文字、转发文字、单独图片导出及企微引用追问返回原子对话。内嵌图片完整实测仍受本地缓存缺失限制，自动下载开发已暂停。
+
+
+### 独立提示词与 `/new`
+
+“Codex 与附件”中的基础提示词是默认提示词。“微信来源与会话”选中来源后点“独立提示词”可单独设置；每日简报页也有独立提示词字段。留空使用默认，非空替换默认；`<DP>` 固定展开为公司私聊默认提示词，`<DPG>` 为群聊默认，`<GPT>` 为通用助手提示词，例如：
 
 ```text
-AgentBridge-Setup-x64.exe
-AgentBridge-Setup-x64.exe.sha256
+<DPG>
+重点关注这个群的采购进展，回复不超过三句话。
 ```
 
-如果 Inno Setup 未安装，可以显式传入编译器：
+配置对应来源或 `daily_briefing` 下的 `instructions` 字段；保存并重启后生效，包括继续已有对话时。
 
-```powershell
-.\scripts\build-installer.ps1 -InnoCompiler "D:\Tools\Inno Setup 6\ISCC.exe"
-```
+- 个人微信来源发送独立一条 `/new` 即重置该来源，群内无需 `/ai`，也支持 `/ai /new`。
+- 企业微信群引用来源回复并 `@机器人 /new`，重置该来源；不引用而 `@机器人 /new`，重置每日简报对话。
+- 重置会中断该对话正在生成的任务，清除其待处理消息与临时群背景，归档旧 Codex 对话。下一条请求自动创建新对话。
+- 面板重置、移除来源、替换指定会话时，也归档被弃用的旧对话；归档失败会报错，不静默丢失旧绑定。
+- 原始消息档案、项目/公司记忆和每日简报的统计截止点不因 `/new` 清空。
 
-不要把 API Key 或登录 Token 写入 YAML。SDK 使用环境变量或本机已有登录状态。
 
-多个会话可以分别绑定：
+### 私聊消息合并
 
-```yaml
-channels:
-  wechat:
-    session_bindings:
-      - conversation_id: example_friend
-        conversation_type: private
-        provider: codex
-        session_id: 00000000-0000-4000-8000-000000000001
-      - conversation_id: example_group@chatroom
-        conversation_type: group
-        provider: claude
-        session_id: 550e8400-e29b-41d4-a716-446655440000
-```
+个人微信私聊从最后一条消息起等待 5 秒，将这段时间收到的文字、图片和文件按顺序合并为一次请求。文字末尾是中文句号 `。`（忽略尾随空白）时立即提交当前批次。正在处理其他请求时，已提交批次仍按原有顺序排队。`/new` 立即执行，并丢弃该会话尚未提交的合并内容；群聊和企微追问保持原来的触发方式。
 
-同一个 Agent 原生 session 可以绑定多个微信会话；每个微信会话仍保留独立的逻辑历史和回复队列，但 Agent 看到的是共享的原生上下文。
 
-## 运行
+### 简短进度通知
 
-先进行不会启动微信监听、不会调用 Agent、不会操作鼠标的检查。微信已登录时，`doctor` 还会只读检查静默发送所需的 UIA Pattern：
+明确请求和每日简报会转发 Codex 已完成的对外进度说明（commentary），不转发推理文本、工具原始输出或尚未完成的答案。公开进度逐条立即发送，不限频、不合并、不截断，也不在最终回复前丢弃已生成的进度。静默巡检不发送进度。进度发送失败只记日志，不重试。iLink 请求超过 5 秒且尚无模型进度时发送一次“正在处理，请稍候”；模型未生成进度时不编造具体步骤。界面控制标记不转发。
 
-```powershell
-python -m agent_bridge --config config.yaml doctor
-```
+### iLink 微信
 
-确认微信客户端已由你自己启动并登录后，再运行桥接进程：
+在现有环境安装 `pip install -e ".[ilink]"`。在“微信来源与会话”页点击“接入 iLink”，弹窗扫码后自动加入来源表，再保存并重启。可重复扫码接入多个服务，无需单独的 iLink 页面。新增服务不会覆盖已有服务；重新登录同一服务更新其凭据，不重复新增来源。
 
-```powershell
-python -m agent_bridge --config config.yaml run
-```
+每个 iLink 服务独立保存登录、游标和附件；同一联系人通过不同服务聊天也使用不同 Codex 对话。来源 ID 为 `ilink:<账号标识>:<peer ID>`，来源配置中的 `ilink_account` 保存账号标识。提示词、`<DP>`、指定会话及重置都在同一来源表中设置。移除来源并保存重启后不再监听它；弃用的 Codex 对话沿用现有归档规则。
 
-正常启动后会出现 PySide6 实现的“微信 Agent 工作台”伴随窗口，并看到类似日志：
+支持文字、图片及文件接收（附件上限 30 MiB），回复和进度只回到原 iLink 会话；本机微信来源仍只接收并回复到企业微信。语音有平台转写时采用转写，其他附件明确提示未读取。私聊沿用 5 秒合并、末尾中文句号立即提交及 `/new` 归档重置。
 
-```text
-微信白名单监听已启动: account=... conversations=...
-Agent bridge is running. Close the companion window or press Ctrl+C to stop.
-```
+新服务的加密登录、读取游标和附件分别保存在 `state_dir/ilink/accounts/<账号标识>/` 中。已有单账号部署继续使用 `state_dir/ilink/` 和旧来源 ID，保留原 Codex 绑定，无需重新扫码。旧配置的 `ilink: true` 仍可读取；新增来源只需 `ilink_account`，不依赖全局开关。
 
-静默发送能力正常时，`doctor` 会包含：
+只有来源表中的 iLink 会话进入模型。某个服务凭据失效或断连不阻止其他服务监听；失败记日志，由人重新登录或重启，不自动重试消息。登录后请先从手机向机器人发送一条消息，提供回复需要的会话上下文。
 
-```text
-[OK] wechat_idle_uia: SetValue + Select + Invoke
-[OK] wechat_foreground_fallback: available; default=off
-```
+监听读取水位每次推进就保存，避免末条消息因保存节流而在正常面板重启后重复读取；仍不提供任务可靠交付或崩溃恢复队列。
 
-收到一条满足白名单和群聊触发规则的消息后，会看到：
 
-```text
-收到微信消息: conversation=... type=... sender=... message_id=...
-Agent 任务已提交: job=... session=... provider=... conversation=...
-Agent 任务开始执行: job=... session=... provider=...
-```
+### 三种默认提示词
 
-监听器只注册 `allowed_private_ids` 和 `allowed_group_ids` 中的会话，不会扫描全部微信会话。左侧只显示这些白名单会话。每个会话的“开启回复”默认关闭：关闭期间仍在窗口显示实时消息，但不调用 Agent，也不会发送确认或回复，因此不会切换 PC 微信当前会话。
+在「Codex 与附件」中编辑：
 
-启动时会把可见微信号、昵称或备注名解析为微信内部会话 ID，并输出 `微信白名单已解析: 配置值 -> wxid_...`。如果昵称匹配多人，为避免接错私聊不会自动选择，请改用日志或微信数据库中的内部 `wxid_...`。
-
-右侧“设置”可分别控制当前会话：
-
-- “开启回复”：开启后仅处理之后收到的新消息，状态会持久化。
-- “允许 Agent 发送图片”：默认关闭；开启后 Agent 可发送当前 Session 工作目录内的 PNG、JPEG、GIF、WebP 或 BMP 图片，每轮最多 3 张、单张最多 20 MiB。
-- “加载微信历史消息”：默认关闭；开启后可设置 `1–500` 条的加载上限，每页读取 20 条，只用于窗口展示，不进入 Agent 上下文。
-
-聊天记录首次仅展示最新 20 条并自动置底；向上滚动到顶部（或点击顶部加载提示）后，每次加载更早的 20 条，保持当前阅读位置。Agent 数据库历史采用分页查询，不会一次性读取全部记录，且不受上述微信历史上限影响。阅读历史时，新消息只显示提示；滑到底部或点击新消息提示后再跟随最新消息。引用的原消息不在当前页时会按需加载定位；记录已清空则提示无法定位。翻页不会删除历史记录，也不会触发 Agent 或 Webhook。
-
-文件传输助手适合用手机向 PC 发送测试消息。桥接自身发出的文件助手消息会被识别并阻止再次进入 Agent，避免回复循环。
-
-会话触发 Agent 后，工作台会在右侧同一张回复卡中显示 Codex 或 Claude 的真实流式文本；生成完成前不会向微信发送内容。最终文本完成后才进入 SQLite 发件箱。你持续使用键盘或鼠标时，卡片显示“等待你停止操作后自动发送”；空闲达到配置时间后，系统先通过 UIA `SetValue`、`Select` 和 `Invoke` 尝试后台发送。微信数据库验证成功后卡片标记“已发送”，并提供“再次发送”；失败或过期时提供“重新发送”。该主路径不调用 `SetCursorPos`、鼠标事件、坐标点击或 `SendKeys`。
-
-右上角齿轮设置中有一项“允许前台备用发送”，按当前微信账号保存且默认关闭。开启后，后台能力不可用时，系统可在再次确认目标、草稿和空闲状态后短暂激活微信，对已确认的输入框触发一次回车，并在微信数据库验证后恢复原前台窗口和置顶状态。目标歧义、用户草稿或发送结果未知时不会自动重发。排队任务可在消息卡片中取消，失败或过期任务可手动重新发送；超过最长排队时间的旧回复不会补发。
-
-图片发送需要同时开启当前会话的“允许 Agent 发送图片”和账号级“允许前台备用发送”。Agent 只会收到受控图片指令；桥接会解析并移除指令、校验真实路径仍位于 Session 工作目录内，再通过 Windows 文件剪贴板粘贴到已核验的目标会话。工作台显示图片预览与独立发送状态，微信图片回显会关联原卡片，不会生成重复回复卡片。URL、工作目录外路径、超限文件和不支持的格式都会被拒绝。
-
-本项目不会代为启动或重启微信、Codex、Claude 之外的业务服务。停止桥接进程使用 `Ctrl+C`。
-
-## 微信使用方式
-
-私聊白名单会话中的文本直接进入对应 `UnifiedSession`。群聊必须满足白名单，并通过以下方式触发：
-
-- `@机器人`；或
-- 消息按 `group_prefixes_rule` 匹配配置的群聊触发词（默认 `/ai` 仅匹配开头；可设为 `contains` 或 `suffix`）。
-
-控制命令：
-
-```text
-/agent codex
-/agent claude
-/ask codex <任务>
-/ask claude <任务>
-/session info
-/session new <agent>
-/session bind <agent> <session-id>
-/session history <agent>
-/cancel
-/help
-```
-
-每个渠道会话只有一个逻辑 session。切换 Agent 时逻辑 session 不变；系统保留各 Provider 的原生句柄，并通过统一摘要和最近消息为新 Provider 构造上下文。
-
-## 消息 Webhook 推送
-
-管理面板的「微信与会话 → 消息 Webhook 推送」可添加、删除和编辑多个地址；也可以在 `config.yaml` 中配置。默认 `webhooks: []`，不向任何地址推送。保存配置后重启工作台生效。
-
-每个地址独立设置会话类型、消息来源、消息类型和是否包含 AI 回复，**所有筛选条件同时满足**才会推送：
-
-```yaml
-channels:
-  wechat:
-    webhooks:
-      - name: 私聊接收服务
-        url: https://your-server.example/private-webhook
-        enabled: true
-        method: POST                # POST / PUT / PATCH，默认 POST
-        headers:                    # 默认 {}，每个地址独立配置
-          Authorization: "Bearer YOUR_TOKEN"
-          X-API-Key: "YOUR_API_KEY"
-        conversation_type: private  # all / private / group
-        sender: others             # all / self / others
-        content_types: [text]      # 仅文本；默认 [] 表示全部类型
-        include_ai_replies: false
-        timeout_seconds: 5         # 1–60 秒
-        max_attempts: 3            # 最多尝试次数，含首次；范围 1–10
-      - name: 群聊本人消息
-        url: https://your-server.example/group-webhook
-        enabled: true
-        conversation_type: group
-        sender: self
-        content_types: [text, image] # 可多选：文本或图片
-        include_ai_replies: true
-        timeout_seconds: 5
-        max_attempts: 3
-```
-
-将 `webhooks` 合并进现有的 `channels.wechat`，不要重复创建同名 YAML 节点。
-
-- `content_types` 支持 `text`（文本）、`image`（图片）、`file`（文件）、`voice`（语音）、`video`（视频）、`unknown`（未知）。不配置或 `[]` 表示不按类型过滤；管理面板未勾选任何类型也表示全部。按程序识别的消息类型筛选，不按正文是否包含 `[image]` 等字样判断。过滤的消息不会进入该地址的发送和重试队列。
-- `self` 指当前登录微信账号，`others` 指其他发送者，不是“白名单内的联系人”。AI / 本程序回复也属于本人，因此 `sender: others` 时即使允许 AI 回复也不会推送 AI 回复。
-- 仅转发白名单内实时监听到的新消息；不受“开启回复”、群聊触发词或 Agent 是否运行影响。不转发加载的历史，不补发启动前消息。AI 回复通过微信回显及本程序待发送记录识别，不依赖回复前缀。
-- 未配置上传接口时，图片、语音、视频的 `content` 分别为 `[图片]`、`[语音]`、`[视频]`；配置并上传成功后 `content` 为该接口返回的文件 ID。Webhook JSON 不包含附件字段、二进制、Base64、原始媒体 XML、媒体密钥或本地路径。文本继续发送原正文，请仅配置可信地址。
-- 每个地址各有后台队列，顺序发送，互不等待。最多 32 个地址，每个队列最多 200 条，满时丢弃新消息并记录警告；单条 JSON 超过 1 MiB 不推送。
-- 默认使用 HTTP POST，可改为 PUT / PATCH，正文始终是 UTF-8 JSON。HTTP 2xx 表示服务端接受请求（例如 202 不代表后续业务处理已完成）。网络异常、408 / 425 / 429 / 5xx 按配置重试，默认最多尝试 3 次，退避等待 1、2 秒；其他错误状态不重试。不跟随重定向，不使用环境代理，HTTPS 验证证书。
-- 队列只保存在内存，停止或重启后未完成的队列不补发；已发出的网络请求无法撤回。重试可能造成重复投递，接收端应按 `event_id` 去重；这不是保证必达的消息队列。
-
-默认 `payload_format: basic` 的推送正文严格只含以下 6 个字段（微信 ID 和正文均为演示值）。记忆服务可单独选择下文的 `memory` 格式：
-
-```json
-{
-  "source": "wechat",
-  "event_id": "稳定的消息标识，同一消息重试保持不变",
-  "sender": "wxid_demo_friend",
-  "conversation_id": "wxid_demo_friend",
-  "occurred_at": "2026-09-10T01:00:00+00:00",
-  "content": "你好"
-}
-```
-
-`source` 固定为 `wechat`，`sender` 使用原 `sender_id`，`occurred_at` 使用消息 `created_at`（带时区的 ISO 8601 时间），`event_id` 算法保持不变。本人/AI 标识及白名单标签不进入正文。
-
-请求头默认包含 `Content-Type: application/json; charset=utf-8` 和 `X-Agent-Bridge-Event-Id`，后者与正文 `event_id` 一致。推送日志使用地址序号（如 `webhook=#1`）与事件 ID 标识，不打印 URL、正文、自定义头值或服务端响应内容。
-
-面板中可逐行添加、修改和删除自定义头，头值直接明文显示，切换地址后仍显示明文。`Authorization` 的值应填写完整的 `Bearer 令牌`（是否加 Bearer 以接收端要求为准），`X-API-Key` 填对应密钥。这里只做通用静态请求头，不计算动态签名；正文采用上述固定六字段结构。
-
-请求头名称不区分大小写，不允许重复、空名称或换行；值须为可打印 ASCII 字符串，YAML 中数字样式的密钥请加引号。最多 32 个自定义头，总大小 16 KiB。`Host`、`Content-Length`、`Transfer-Encoding`、连接控制头及事件 ID 等由程序管理，不能覆盖；`Content-Type` 只能设置为 JSON 媒体类型。配置也接受 `headers: [{name: Authorization, value: "Bearer YOUR_TOKEN"}]` 的列表写法。
-
-头值在面板中明文显示，也会明文保存到 `config.yaml`、其 `.bak` 备份，并在高级 YAML 中显示；推送日志不输出头值。不要上传或分享含密钥的截图或配置文件。
-
-### 每个 Webhook 独立的媒体上传配置
-
-管理面板中选择一个 Webhook，在「媒体文件上传」区域设置；上传请求头与推送请求头互不继承，均为明文。以下配置放在对应 Webhook 项目下：
-
-```yaml
-upload:
-  url: ""                     # 留空，不上传；后续填写你的上传接口地址
-  method: POST                # 普通上传：multipart/form-data，支持 POST/PUT/PATCH
-  headers: {}                  # 例如 Authorization: "Bearer YOUR_UPLOAD_TOKEN"
-  file_field: file             # 文件表单字段名称
-  file_id_path: data->file_id   # 上传响应中的文件 ID 路径
-  chunk_threshold_mb: 10       # <= 阈值：普通上传；> 阈值：分片接入点（MiB）
-  chunk_size_mb: 5             # 分片适配器的块大小（MiB）
-  max_file_mb: 100             # 超过此上限不上传
-  timeout_seconds: 30          # HTTP 超时，1–120 秒
-```
-
-| 上传响应 | `file_id_path` | 得到的文件 ID |
+| 引用 | 配置字段 | 用途 |
 | --- | --- | --- |
-| `{"field":"app_id"}` | `field` | `app_id` |
-| `{"data":{"field":"app_id"}}` | `data->field` | `app_id` |
-| `{"data":[{"field":"app_id"}]}` | `data[0]->field` | `app_id` |
+| `<DP>` | `private_instructions` | 公司私聊助理，按项目总览查阅业务技能 |
+| `<DPG>` | `instructions` | 群聊助理，也是每日简报默认 |
+| `<GPT>` | `general_instructions` | 非公司业务通用助手，沿用此前私聊默认文字 |
 
-数组下标从 0 开始；字段不存在、下标越界、空值、对象或数组都视为提取失败，不会把整段 JSON 当作文件 ID。媒体 `content` 是提取出的 ID 字符串。文字消息不经过上传接口。
+独立提示词留空时，个人微信、iLink、企微机器人私聊使用 `<DP>`；群聊与每日简报使用 `<DPG>`。非公司会话填写 `<GPT>`，或通过支持管理指令的企微入口发送 `/prompt set <GPT>`。程序不自动判断业务类型。三种引用也可用于附加提示词，只展开一次，不递归。`<DF>` 不支持。
 
-普通上传以流式方式读取本地文件，自动生成 multipart 边界和文件类型；不要在上传请求头中手填 `Content-Type`。上传响应上限 64 KiB，不跟随重定向，也不使用环境代理。上传失败只记录安全错误，不发送伪造 ID 或悄悄改为占位；同一地址后续消息、其他 Webhook 仍可处理。上传暂只尝试一次（避免未知幂等协议导致重复文件）；Webhook 通知本身仍按 `max_attempts` 重试，重试时复用文件 ID。
+公司提示词中的项目总览路径应改为自己的技能仓库路径；相对路径以 Codex 工作目录为准。个人微信和 iLink 不追加明确请求后缀。
 
-**通用协议范围：** `protocol: multipart` 支持普通 multipart 上传；没有通用分片协议，超出阈值时明确报错，不整文件兜底。使用以下专用协议才能调用 Evolutionary 的原始文件和分片接口。
+### 企微私聊与公司账号表
 
-#### Evolutionary AI 文件与记忆接口
+智能机器人接收到 `single` 文字消息后，以 `wecom:<userid>` 自动新增来源和独立 Codex 对话，回复发回该用户；采用 5 秒合并，末尾 `。` 立即提交。当前企微私聊接入范围为文字。
 
-在对应 Webhook 项目下设置（地址及令牌替换为自己的值）：
+`accounts_file` 指向公司记忆引用的 YAML 账号表：
 
 ```yaml
-payload_format: memory
-upload:
-  protocol: evolutionary
-  url: http://your-server:8000/v1/files
-  chunk_url: http://your-server:8000/v1/uploads
-  method: POST
-  headers:
-    Authorization: "Bearer YOUR_UPLOAD_TOKEN"
-  file_id_path: file_id
-  chunk_threshold_mb: 10
-  chunk_size_mb: 4
-  max_file_mb: 100
-  timeout_seconds: 30
+people:
+  - name: 员工姓名
+    wechat_id: wxid_example
+    wecom_userid: example_userid
 ```
 
-- 小文件：`POST /v1/files` 原始二进制；查询参数包含种类、匿名文件名、大小、SHA-256 及完整会话范围。
-- 大文件：`POST /v1/uploads` 初始化，取顶层 `id`；从 0 开始 `PUT /v1/uploads/{id}/parts/{index}`；校验每片响应后 `POST /v1/uploads/{id}/complete`，提取顶层 `file_id`。分片大小以 MiB 配置，传给服务端时换算为字节。
-- 以 64 KiB 块读取文件，不将整个文件或整个分片载入内存。上传与合并后验证大小、状态和 SHA-256；上传期间文件变动、校验失败、取消、HTTP 错误都会停止，不继续通知。分片失败不会重新初始化或自动续传；服务器可能保留未完成会话，需通过服务端管理清理。
-- `memory` 格式在六字段基础上增加 `account_id`、`conversation_type` 和 `content_type`。文字为 `text`；已上传图片、语音、视频分别为 `image`、`audio`、`video`，`content` 是文件 ID。未配置上传时中文占位按 `text` 发送，避免把占位当作文件 ID。上传范围与通知中的账号、会话保持一致。
-- 管理面板可选择「上传协议」和「正文格式」，分别影响文件传输与消息 JSON；其他通用 Webhook 不会被自动切换。HTTP 鉴权头仍按各端点独立配置。已用生成的测试 PNG 验证真实接口的普通上传、分片合并及下载哈希，不涉及真实聊天或记忆写入。
+个人微信只接收。配置账号表后，私聊回复只发给映射的企微 userid；映射缺失时记录 `no_wecom_mapping`，不转发到公共群。微信侧 `@openim` 账号不是企微机器人 userid，可保存在 `wecom_wechat_id` 供核对，不用于发送。已知映射自动加入来源；员工可在机器人私聊发送 `/bind 姓名` 或 `/bind wxid_xxx` 绑定账号表内的本人身份。冲突不自动覆盖，可在「企业微信 → 编辑公司账号表」核对修改。自助绑定以目前可信使用者的部署约定为前提，没有额外身份认证流程。
 
-图片复用工作台已解密的本地缓存。上传器支持已经准备好的 MP3/WAV 和 MP4 附件，但微信语音/视频获取与转码链路、解码器随安装包分发尚未完成；原始 SILK 不会直接上传冒充可播放音频。本次不依赖外部存储服务，也不新增 Base64 推送。
+### 企微指令与新群发现
 
-## 安全默认值
+管理群中 @机器人发送 `/help` 查看指令；企微私聊直接输入指令。
 
-- Codex 默认 `workspace-write` + `deny_all`，不允许升级为整机权限。
-- Claude 默认通过 SDK 权限回调把读写限制在 session 工作目录，并禁用 Bash 与网络工具；可在配置中显式开启。
-- 微信白名单默认只包含文件传输助手。
-- 消息不能修改允许根目录、白名单或凭据。
-- 每个私聊或群聊各自使用独立的进程内 FIFO 回复队列；同一会话按顺序处理，不同会话可并行。
-- 工作台的“队列”按钮可查看并删除等待中的单条消息，或清空当前会话的等待队列；正在处理的任务不会被删除或清空。
-- 回复队列不持久化：重启后排队中或运行中的任务标记为 `interrupted`，未发送的出站回复标记为 `expired`，都不会自动重复执行；已接收消息仍保留在历史记录中。
+- `/sources`：已接入来源；`/groups`：已发现群；`/status`：状态；`/whoami`：企微身份和绑定。
+- 引用新群通知 + `/enable`：接入个人微信群。
+- 引用新群通知 + `/prompt set 内容`：接入并设置独立提示词；已接入来源可引用其回复设置。
+- `/prompt`：查看；`/prompt default`：恢复对应默认。
+- 引用来源回复 + `/new`：立即归档重置该来源；企微私聊直接 `/new` 重置自己的对话。管理群未引用的 `/new` 沿用每日简报对话重置。
 
-## 测试
+新群每 30 秒从本机微信联系人库发现一次；首次启用也通知尚未接入的现有群。通知只发送一次，不自动重试；可用 `/groups` 查询。配置 `discover_groups: false` 可关闭发现。发现本身不读取群消息，也不自动交给模型；接入后才启动监听。群清单只存 ID 和名称，不是消息队列。
 
-普通测试只使用 Fake Channel 和 Fake Agent，不连接真实微信、Codex 或 Claude：
+### 面板占用检查
 
-```powershell
-python -m pytest -q
-```
+先停止服务，再在来源页选择会话点「检查占用」；「解除占用」尝试归档并恢复原会话，不更换 ID。若锁由桌面端持有，外部 SDK 不能强制释放，面板明确提示到桌面端归档该 ID，再检查并启动。程序不会删除锁文件或终止整个桌面端。请求撞到写入占用时回一条简短错误提示，不自动重试。
 
-内部设计文档保留在本地，不随公开源码或安装包发布。
+来源和账号修改直接复用现有配置文件。企微指令改过配置时，正在编辑的旧面板不会静默覆盖新配置；重新打开面板再编辑。
+
+
+企微主动发送若返回 `846607`，表示企微接口拒绝了本次发送（发送频率限制）。程序记录失败，不自动重试，也不改投其他会话。账号绑定成功与消息发送成功是两个独立结果；请在运行日志查看实际发送回执。
+
+
+### 附加提示词设置
+
+管理面板“附加提示词”页集中编辑群聊明确请求、静默巡检、背景消息、企微引用追问、附件、转发记录、每日简报生成与问答的附加说明；保存并重启后生效。留空不附加该段文字。消息正文、引用记录、附件路径和简报范围清单属于运行数据，由程序继续填入。
+
+`<DP>` 始终引用公司私聊默认，`<DPG>` 始终引用群聊默认，`<GPT>` 始终引用通用助手，与当前会话类型无关；独立提示词、附加提示词均可使用，替换一次，不递归展开。独立提示词留空仍按会话类型选默认，每日简报使用群聊默认。每日简报的 `[[BRIEFING_COMPLETE]]` / `[[BRIEFING_INCOMPLETE]]` 与静默巡检的 `[[NO_REPLY]]` 由现有逻辑识别，修改相关文字时需保留所需标记。
+
+## 旧版资料
+
+[README.LEGACY.md](README.LEGACY.md) 仅保留上游说明、截图和旧版打包流程，配套 `config.legacy.example.yaml`。它们不适用于当前 relay；新版统一使用 `config.example.yaml` 和上述启动入口。上游源码及许可保留。

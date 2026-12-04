@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $packageRoot = (Resolve-Path -LiteralPath $PackageDirectory).Path
 $executable = Join-Path $packageRoot 'AgentBridge.exe'
-$template = Join-Path $packageRoot '_internal\config.example.yaml'
+$template = Join-Path $packageRoot '_internal\config.legacy.example.yaml'
 $codex = Join-Path $packageRoot '_internal\codex_cli_bin\bin\codex.exe'
 $claude = Join-Path $packageRoot '_internal\claude_agent_sdk\_bundled\claude.exe'
 $uia = Join-Path $packageRoot '_internal\uiautomation\bin\UIAutomationClient_VC140_X64.dll'

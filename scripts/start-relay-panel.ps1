@@ -7,6 +7,6 @@ if (-not (Test-Path -LiteralPath $python)) {
 }
 $configPath = [IO.Path]::GetFullPath((Join-Path $appDir $Config))
 if (-not (Test-Path -LiteralPath $configPath)) {
-    throw 'Create and configure config.wecom.yaml from an example before opening the panel.'
+    throw 'Create and configure config.wecom.yaml from config.example.yaml before opening the panel.'
 }
 Start-Process -FilePath $python -ArgumentList '-m','agent_bridge.relay.panel','--config',('"' + $configPath + '"') -WorkingDirectory $appDir -WindowStyle Normal

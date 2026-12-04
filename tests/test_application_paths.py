@@ -8,7 +8,7 @@ from agent_bridge.application_paths import ApplicationPaths
 def test_application_paths_create_user_directories_and_config(tmp_path: Path) -> None:
     resources = tmp_path / "resources"
     resources.mkdir()
-    (resources / "config.example.yaml").write_text("runtime: {}\n", encoding="utf-8")
+    (resources / "config.legacy.example.yaml").write_text("runtime: {}\n", encoding="utf-8")
     user_root = tmp_path / "local" / "AgentBridge"
 
     paths = ApplicationPaths.from_roots(resources, user_root)
@@ -25,7 +25,7 @@ def test_application_paths_create_user_directories_and_config(tmp_path: Path) ->
 def test_application_paths_do_not_overwrite_existing_config(tmp_path: Path) -> None:
     resources = tmp_path / "resources"
     resources.mkdir()
-    (resources / "config.example.yaml").write_text("runtime: {}\n", encoding="utf-8")
+    (resources / "config.legacy.example.yaml").write_text("runtime: {}\n", encoding="utf-8")
     user_root = tmp_path / "AgentBridge"
     user_root.mkdir()
     config = user_root / "config.yaml"

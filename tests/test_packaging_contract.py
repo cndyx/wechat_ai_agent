@@ -32,7 +32,7 @@ def test_readme_demo_assets_exist_and_are_not_ignored(asset, signatures):
     import subprocess
 
     root = Path(__file__).resolve().parents[1]
-    assert f"(assets/{asset})" in (root / "README.md").read_text(encoding="utf-8")
+    assert f"(assets/{asset})" in (root / "README.LEGACY.md").read_text(encoding="utf-8")
     with (root / "assets" / asset).open("rb") as handle:
         assert handle.read(len(signatures[0])) in signatures
     if (root / ".git").exists():
@@ -76,7 +76,7 @@ def test_git_ignores_local_data_and_binaries_but_not_source():
     )
     assert set(result.stdout.decode().rstrip("\0").split("\0")) == set(private_paths)
     source = subprocess.run(
-        ["git", "check-ignore", "--no-index", "config.example.yaml", "packaging/agent_bridge.spec",
+        ["git", "check-ignore", "--no-index", "config.legacy.example.yaml", "packaging/agent_bridge.spec",
          "agent_bridge/assets/manager-tray.png"],
         cwd=root, capture_output=True, text=True, check=False,
     )
@@ -98,7 +98,7 @@ def test_pyinstaller_spec_includes_template_but_not_user_data() -> None:
     root = Path(__file__).resolve().parents[1]
     text = (root / "packaging" / "agent_bridge.spec").read_text(encoding="utf-8")
 
-    assert "config.example.yaml" in text
+    assert "config.legacy.example.yaml" in text
     assert '"codex_cli_bin"' in text
     assert 'config.yaml"' not in text
     assert '".data"' not in text

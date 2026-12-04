@@ -50,7 +50,7 @@ class ApplicationPaths:
 
     @property
     def config_template(self) -> Path:
-        return self.resource_root / "config.example.yaml"
+        return self.resource_root / "config.legacy.example.yaml"
 
     @property
     def binary_root(self) -> Path:

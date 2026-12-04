@@ -16,7 +16,7 @@ from agent_bridge.sessions.resolver import SessionResolver
 
 
 def config():
-    return load_config(Path(__file__).resolve().parents[1] / "config.example.yaml")
+    return load_config(Path(__file__).resolve().parents[1] / "config.legacy.example.yaml")
 
 
 @pytest.mark.parametrize("installed", [(), ("codex",), ("claude",), ("codex", "claude")])
@@ -27,7 +27,7 @@ def test_one_agent_suffices_for_factory_and_manager(monkeypatch, installed):
     monkeypatch.setattr(availability, "probe_agent", probe)
     monkeypatch.setattr(doctor, "probe_agent", probe)
     cfg = config()
-    session = doctor.ManagerCheckSession(Path(__file__).resolve().parents[1] / "config.example.yaml")
+    session = doctor.ManagerCheckSession(Path(__file__).resolve().parents[1] / "config.legacy.example.yaml")
     session.config = cfg
     results = [session._check_agent(p) for p in availability.PROVIDERS]
     assert all(not r.required for r in results)

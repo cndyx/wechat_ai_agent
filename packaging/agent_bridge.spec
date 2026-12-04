@@ -6,7 +6,7 @@ from PyInstaller.utils.hooks import collect_all
 
 project_root = Path(SPECPATH).resolve().parent
 datas = [
-    (str(project_root / "config.example.yaml"), "."),
+    (str(project_root / "config.legacy.example.yaml"), "."),
     (str(project_root / "agent_bridge" / "assets" / "manager-tray.png"), "agent_bridge/assets"),
     (str(project_root / "agent_bridge" / "assets" / "chatlog-LICENSE.txt"), "agent_bridge/assets"),
 ]

@@ -43,7 +43,7 @@ class FakeAdapter:
 
 
 def debug_config():
-    return load_config(Path(__file__).resolve().parents[1] / "config.example.yaml")
+    return load_config(Path(__file__).resolve().parents[1] / "config.legacy.example.yaml")
 
 
 def collect_result(runner):

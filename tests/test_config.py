@@ -7,7 +7,7 @@ from agent_bridge.config import load_config
 
 def test_load_example_config() -> None:
     root = Path(__file__).resolve().parents[1]
-    config = load_config(root / "config.example.yaml")
+    config = load_config(root / "config.legacy.example.yaml")
 
     assert config.runtime.default_provider == "codex"
     assert set(config.agents) == {"codex", "claude"}

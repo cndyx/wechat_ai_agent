@@ -16,7 +16,7 @@ from agent_bridge.manager.process_controller import (
 def make_paths(tmp_path: Path, *, frozen: bool = False) -> ApplicationPaths:
     resources = tmp_path / "resources"
     resources.mkdir()
-    (resources / "config.example.yaml").write_text("runtime: {}\n", encoding="utf-8")
+    (resources / "config.legacy.example.yaml").write_text("runtime: {}\n", encoding="utf-8")
     return ApplicationPaths(resources, tmp_path / "user", frozen)
 
 
