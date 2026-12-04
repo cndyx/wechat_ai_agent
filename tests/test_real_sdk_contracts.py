@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_bridge.agents.claude import ClaudeAdapter
 from agent_bridge.agents.codex import CodexAdapter, CodexAdapterSettings
 from agent_bridge.models import (
     AgentContext,
@@ -24,18 +23,6 @@ def test_codex_sdk_exports_expected_security_options() -> None:
     assert options["approval_mode"].value == "deny_all"
 
 
-def test_claude_partial_text_accepts_only_text_delta() -> None:
-    StreamEvent = type("StreamEvent", (), {})
-    item = StreamEvent()
-    item.event = {
-        "type": "content_block_delta",
-        "delta": {"type": "text_delta", "text": "hello"},
-    }
-
-    assert ClaudeAdapter._partial_text(item) == "hello"
-
-    item.event["delta"] = {"type": "thinking_delta", "thinking": "hidden"}
-    assert ClaudeAdapter._partial_text(item) == ""
 
 
 @pytest.mark.asyncio
@@ -291,74 +278,3 @@ async def test_codex_passes_local_images_as_native_turn_inputs(tmp_path: Path) -
     assert isinstance(captured[0][0], TextInput)
     assert isinstance(captured[0][1], LocalImageInput)
     assert captured[0][1].path == str(image)
-
-
-@pytest.mark.asyncio
-async def test_claude_passes_images_as_base64_content_blocks(tmp_path: Path) -> None:
-    captured = []
-
-    class Options:
-        def __init__(self, **values):
-            self.values = values
-
-    class ResultMessage:
-        session_id = "claude-session"
-
-    class Client:
-        def __init__(self, _options):
-            pass
-
-        async def connect(self, prompt):
-            async for item in prompt:
-                captured.append(item)
-
-        async def receive_response(self):
-            yield ResultMessage()
-
-        async def disconnect(self):
-            pass
-
-    image = tmp_path / "incoming.png"
-    image.write_bytes(b"png-data")
-    incoming = UnifiedMessage(
-        "wechat",
-        "bot",
-        "friend",
-        ConversationType.PRIVATE,
-        "user",
-        "image-message",
-        "图片内容是什么",
-    )
-    request = AgentRequest(
-        "图片内容是什么",
-        AgentContext("", (), incoming),
-        "job-image",
-        input_attachments=(
-            Attachment("image", path=str(image), mime_type="image/png"),
-        ),
-    )
-    adapter = ClaudeAdapter()
-    adapter._load_sdk = lambda: (Options, Client)
-    native = NativeSession(
-        "native-image", "session-image", "claude", "claude-session", str(tmp_path)
-    )
-
-    await adapter.run(native, request)
-
-    content = captured[0]["message"]["content"]
-    assert content[0]["type"] == "text"
-    assert content[1]["type"] == "image"
-    assert content[1]["source"]["data"] == base64.b64encode(b"png-data").decode()
-
-@pytest.mark.asyncio
-async def test_claude_permission_guard_restricts_paths(tmp_path: Path) -> None:
-    pytest.importorskip("claude_agent_sdk")
-    guard = ClaudeAdapter()._permission_guard(str(tmp_path))
-
-    allowed = await guard("Read", {"file_path": str(tmp_path / "file.txt")}, None)
-    denied = await guard("Read", {"file_path": "C:/Windows/win.ini"}, None)
-    bash = await guard("Bash", {"command": "whoami"}, None)
-
-    assert type(allowed).__name__ == "PermissionResultAllow"
-    assert type(denied).__name__ == "PermissionResultDeny"
-    assert type(bash).__name__ == "PermissionResultDeny"

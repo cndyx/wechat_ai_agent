@@ -28,7 +28,7 @@ async def test_due_review_once_and_no_repeat_without_new_messages(service):
     review = await service.next_event()
     assert review[2]['silent_review']
     await service.handle(review)
-    assert len(service.adapter.calls) == len(service.sender.calls) == 1
+    assert len(service.adapter.calls) == len(service.bot.calls) == 1
     request = service.adapter.calls[0][1]
     assert '需要确认预算' in request.prompt
     assert '静默巡检' in request.transport_instructions
@@ -45,7 +45,7 @@ async def test_silent_review_does_not_send_even_header(service, reply):
     await service.handle(group_event(service, "哈哈"))
     service.group_deadlines['test@chatroom'] = 0
     await service.handle(await service.next_event())
-    assert service.sender.calls == []
+    assert service.bot.calls == []
     assert not service.group_context and not service.group_deadlines
     assert service.sessions.get('test@chatroom')
 
@@ -69,7 +69,7 @@ async def test_explicit_request_wakes_wait_and_cancels_review(service):
     request = service.adapter.calls[0][1]
     assert '明确请求' in request.transport_instructions and '背景' in request.prompt
     assert not service.group_deadlines and not service.group_context
-    assert len(service.sender.calls) == 1
+    assert len(service.bot.calls) == 1
 
 
 async def test_idle_wakeup_and_group_isolation(service):
@@ -89,4 +89,4 @@ async def test_review_failure_is_consumed_without_retry(service):
     service.group_deadlines['test@chatroom'] = 0
     await service.handle(await service.next_event())
     assert not service.group_context and not service.group_deadlines
-    assert not service.sender.calls
+    assert not service.bot.calls

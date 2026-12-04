@@ -4,14 +4,14 @@ from tests.test_relay import config, service, raw
 
 
 def group_event(service, content, group="test@chatroom"):
-    service.sources[group] = Source(group, group, "TEST_WEBHOOK", prefix="/ai")
+    service.sources[group] = Source(group, group, prefix="/ai")
     return accept(raw(username=group, content=content), service.sources, service.self_id, service.settings.account)
 
 
 async def test_ordinary_messages_wait_for_trigger_and_stay_in_own_group(service):
     await service.handle(group_event(service, "预算5000"))
     await service.handle(group_event(service, "其他群私有背景", "other@chatroom"))
-    assert not service.adapter.calls and not service.sender.calls
+    assert not service.adapter.calls and not service.bot.calls
     assert not service.sessions.path.exists()
     await service.handle(group_event(service, "/ai 预算是多少？"))
     prompt = service.adapter.calls[0][1].prompt

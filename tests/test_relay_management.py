@@ -117,8 +117,8 @@ async def test_discovery_announces_once_and_keeps_group_disabled(service, tmp_pa
 async def test_busy_reply_is_explicit_and_does_not_expose_raw_error(service):
     service.adapter.error = RuntimeError('thread secret already has an active writer')
     await service.handle(event(service))
-    assert len(service.sender.calls) == 1
-    text = service.sender.calls[0][1]
+    assert len(service.bot.calls) == 1
+    text = service.bot.calls[0][1]
     assert '占用' in text and 'secret' not in text
 
 

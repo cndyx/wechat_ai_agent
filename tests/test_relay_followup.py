@@ -71,7 +71,6 @@ async def test_quote_routes_same_session_once_and_returns_to_wecom(service):
     assert '此前的回复' in request.prompt and '请把结论压缩成一句话' in request.prompt
     assert '引用仅作背景' in request.prompt
     assert len(bot.client.calls) == 1 and bot.client.calls[0][0] == 'destination'
-    assert not service.sender.calls
 
 
 async def test_followup_keeps_waiting_group_context_and_deadline(service):

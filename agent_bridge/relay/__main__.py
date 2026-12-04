@@ -37,7 +37,7 @@ class InstanceLock:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Personal WeChat read-only -> Codex -> WeCom group")
+    parser = argparse.ArgumentParser(description="Read-only WeChat / WeCom bot / iLink -> Codex")
     parser.add_argument("--config", default="config.wecom.yaml")
     parser.add_argument("action", choices=["check", "run", "briefing"], default="check", nargs="?")
     args = parser.parse_args()

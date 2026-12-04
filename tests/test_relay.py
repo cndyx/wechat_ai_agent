@@ -1,9 +1,7 @@
 """Offline relay contracts: no WeChat access, no model or network calls."""
 import asyncio
-import io
 import json
 import sys
-import urllib.error
 from types import SimpleNamespace
 
 import pytest
@@ -12,18 +10,19 @@ import yaml
 from agent_bridge.models import NativeSession, ProviderRun
 from agent_bridge.relay import __main__ as entry
 from agent_bridge.relay.service import Service, accept, resolve_sources
-from agent_bridge.relay.settings import Settings, Source, load, webhook_url
+from agent_bridge.relay.settings import Settings, Source, BotSettings, load
 from agent_bridge.relay.sessions import Sessions
-from agent_bridge.relay.wecom import NoRedirect, WeComSender, split_text
+from agent_bridge.relay.text import split_text
 
-URL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=offline-test-only"
 
 
 @pytest.fixture
 def config(tmp_path, monkeypatch):
-    monkeypatch.setenv("TEST_WEBHOOK", URL)
+    monkeypatch.setenv("WECOM_BOT_ID", "test-id")
+    monkeypatch.setenv("WECOM_BOT_SECRET", "test-secret")
     data = dict(personal_wechat_send=False, account="test-account", working_directory=".",
-                sources=[dict(conversation="wxid_test", label="测试来源", webhook_env="TEST_WEBHOOK")])
+                aibot={"chat_id": "test-group"}, discover_groups=False,
+                sources=[dict(conversation="wxid_test", label="测试来源")])
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
     return path, data
@@ -64,18 +63,10 @@ def test_bad_source_rejected(config, patch):
         load(path)
 
 
-@pytest.mark.parametrize("url", ["", URL.replace("https:", "http:"),
-    URL.replace("qyapi.weixin.qq.com", "example.org"), URL + "&key=second", URL + "#secret", URL + "&other=",
-    URL.replace("/send?", "/upload_media?"), URL.replace("qyapi", "user:secret@qyapi")])
-def test_webhook_origin_and_secret_validation(monkeypatch, url):
-    monkeypatch.setenv("TEST_WEBHOOK", url)
-    with pytest.raises(ValueError) as error:
-        webhook_url("TEST_WEBHOOK")
-    assert "secret" not in str(error.value) and "offline-test-only" not in str(error.value)
 
 
 def test_allowlist_self_filter_and_stable_identity():
-    source = Source("wxid_test", "测试", "TEST_WEBHOOK")
+    source = Source("wxid_test", "测试")
     sources = {source.conversation: source}
     event = accept(raw(), sources, "wxid_self", "account")
     assert event == accept(raw(), sources, "wxid_self", "account")
@@ -88,16 +79,16 @@ def test_allowlist_self_filter_and_stable_identity():
 
 
 def test_group_prefix_and_contact_resolution():
-    group = Source("群名", "群", "TEST_WEBHOOK", prefix="/ai")
+    group = Source("群名", "群", prefix="/ai")
     db = SimpleNamespace(search_contact=lambda name: [dict(username="test@chatroom", nick_name=name)])
     sources = resolve_sources(db, (group,))
     assert accept(raw(username="test@chatroom"), sources, "self", "a")[2]["context_only"]
     event = accept(raw(username="test@chatroom", content="wxid_test:\n/ai 你好"), sources, "self", "a")
     assert event[2]["content"] == "你好"
     with pytest.raises(ValueError):
-        resolve_sources(db, (Source("群名", "群", "TEST_WEBHOOK"),))
+        resolve_sources(db, (Source("群名", "群"),))
     with pytest.raises(ValueError):
-        resolve_sources(db, (group, Source("test@chatroom", "群", "TEST_WEBHOOK", "/ai")))
+        resolve_sources(db, (group, Source("test@chatroom", "群", "/ai")))
     db.search_contact = lambda name: [dict(username="a", nick_name=name), dict(username="b", nick_name=name)]
     with pytest.raises(ValueError):
         resolve_sources(db, (group,))
@@ -110,34 +101,10 @@ def test_utf8_chunks_roundtrip():
     assert all(len(part.encode()) <= 1800 for part in parts)
 
 
-class Opener:
-    def __init__(self, response=b'{"errcode":0}'):
-        self.response, self.requests = response, []
-
-    def open(self, request, timeout):
-        self.requests.append(request)
-        if isinstance(self.response, Exception):
-            raise self.response
-        return io.BytesIO(self.response)
 
 
-@pytest.mark.parametrize("response,status", [(b'{"errcode":0}', "sent"),
-    (b'{"errcode":40014,"errmsg":"secret"}', "failed"), (b'{"errcode":45009}', "failed"),
-    (b'{"errcode":false}', "unknown"), (b'[]', "unknown"), (b'invalid', "unknown"),
-    (TimeoutError("secret"), "unknown")])
-def test_delivery_acknowledgment(config, response, status):
-    opener = Opener(response)
-    result = WeComSender(opener).send("TEST_WEBHOOK", "回复")
-    assert result[0] == status and "secret" not in str(result)
-    assert opener.requests[0].full_url == URL
-    assert json.loads(opener.requests[0].data) == {"msgtype": "text", "text": {"content": "回复"}}
 
 
-@pytest.mark.parametrize("code,status", [(302, "failed"), (400, "failed"), (429, "failed"), (500, "unknown")])
-def test_http_failures_and_no_redirect(config, code, status):
-    error = urllib.error.HTTPError(URL, code, "secret", {}, None)
-    assert WeComSender(Opener(error)).send("TEST_WEBHOOK", "hi")[0] == status
-    assert NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example") is None
 
 
 def test_only_session_bindings_survive_restart(tmp_path):
@@ -170,7 +137,13 @@ class Sender:
     def __init__(self, status="sent"):
         self.calls, self.status = [], status
 
-    def send(self, route, text):
+    async def start(self): pass
+
+    def on_text(self, callback): pass
+
+    def close(self): pass
+
+    async def send(self, text, route="test-group"):
         self.calls.append((route, text))
         return self.status, None
 
@@ -192,8 +165,8 @@ def event(service, **changes):
 async def test_direct_reply_and_persistent_session(service):
     await service.handle(event(service))
     assert service.adapter.calls[0][1].prompt == "你好"
-    assert service.sender.calls[0][0] == "TEST_WEBHOOK"
-    assert service.sender.calls[0][1].startswith("来源：测试来源\n任务：")
+    assert service.bot.calls[0][0] == "test-group"
+    assert service.bot.calls[0][1].startswith("来源：测试来源\n任务：")
     restored = Sessions(service.sessions.path, service.settings.account)
     assert restored.get("wxid_test") == "test-thread"
     restarted = Service(service.settings, restored, Adapter(), Sender())
@@ -209,14 +182,14 @@ async def test_direct_reply_and_persistent_session(service):
 async def test_media_never_faked_as_model_input(service, kind):
     await service.handle(event(service, type=kind))
     assert service.adapter.calls == []
-    assert "未读取或解析" in service.sender.calls[0][1]
+    assert "未读取或解析" in service.bot.calls[0][1]
 
 
 @pytest.mark.parametrize("error", [RuntimeError("secret-token"), asyncio.TimeoutError()])
 async def test_agent_failure_only_logs_and_does_not_send(service, caplog, error):
     service.adapter.error = error
     await service.handle(event(service))
-    assert service.sender.calls == []
+    assert service.bot.calls == []
     assert "Reply failed" in caplog.text and "secret-token" not in caplog.text
     assert service.sessions.get("wxid_test") is None
     assert not service.sessions.path.exists()
@@ -224,15 +197,15 @@ async def test_agent_failure_only_logs_and_does_not_send(service, caplog, error)
 
 @pytest.mark.parametrize("status", ["failed", "unknown"])
 async def test_no_retry_or_remaining_fragments_on_delivery_failure(service, caplog, status):
-    service.sender.status = status
+    service.bot.status = status
     async def long_reply(*args, **kwargs):
         return ProviderRun((), SimpleNamespace(final_response="长回复" * 1000), "test-thread")
     service.adapter.run = long_reply
     with caplog.at_level("INFO"):
         await service.handle(event(service))
-    assert len(service.sender.calls) == 1
+    assert len(service.bot.calls) == 1
     assert f"status={status}" in caplog.text
-    assert len(service.sender.calls[0][1].encode()) <= 1800
+    assert len(service.bot.calls[0][1].encode()) <= 1800
     assert not list(service.settings.state_dir.glob("*.db"))
 
 
@@ -306,11 +279,6 @@ def test_instance_lock_excludes_second_process(tmp_path):
         pass
 
 
-def test_original_run_entry_disabled(monkeypatch, capsys):
-    from agent_bridge import cli
-    monkeypatch.setattr(cli, "load_config", lambda *_: SimpleNamespace())
-    assert cli.main(["run"]) == 2
-    assert "disables the personal WeChat sender" in capsys.readouterr().err
 
 
 def test_fresh_relay_never_loads_personal_sender_or_creates_message_store(tmp_path):
@@ -319,11 +287,11 @@ def test_fresh_relay_never_loads_personal_sender_or_creates_message_store(tmp_pa
 import sys
 from pathlib import Path
 from agent_bridge.relay.service import Service
-from agent_bridge.relay.settings import Settings, Source
+from agent_bridge.relay.settings import Settings, Source, BotSettings
 from agent_bridge.relay.sessions import Sessions
 path = Path(sys.argv[1])
 sessions = Sessions(path / 'sessions.json', 'test')
-service = Service(Settings('test', path, path, (Source('wxid_test', 'test', 'TEST_WEBHOOK'),)), sessions)
+service = Service(Settings('test', path, path, (Source('wxid_test', 'test'),), aibot=BotSettings('test-group')), sessions)
 assert service.adapter.settings.approval_mode == 'never'
 from openai_codex._approval_mode import _approval_mode_settings
 assert service.adapter._sdk_options()['sandbox'].value == 'full-access'
@@ -336,3 +304,14 @@ assert not list(path.iterdir())
 """
     result = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_removed_webhook_configuration_is_rejected(config):
+    path, data = config
+    data['sources'][0]['webhook_env'] = 'OLD_WEBHOOK'
+    path.write_text(yaml.safe_dump(data), encoding='utf-8')
+    with pytest.raises(ValueError, match='Invalid source'): load(path)
+    del data['sources'][0]['webhook_env']
+    del data['aibot']
+    path.write_text(yaml.safe_dump(data), encoding='utf-8')
+    with pytest.raises(ValueError, match='aibot'): load(path)

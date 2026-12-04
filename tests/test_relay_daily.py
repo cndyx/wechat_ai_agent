@@ -201,7 +201,7 @@ def test_settings_and_panel_roundtrip(config, monkeypatch):
     for name in ('dx-project-overview',):
         skill = path.parent / 'skills' / name / 'SKILL.md'
         skill.parent.mkdir(parents=True); skill.write_text('rules', encoding='utf-8')
-    raw['sources'][0].pop('webhook_env')
+    raw['sources'][0].pop('webhook_env', None)
     raw['aibot'] = dict(chat_id='target')
     raw['daily_briefing'] = dict(skills_directory=str(path.parent), time='20:00', start_at='', timeout=1800, additional_histories=[])
     path.write_text(yaml.safe_dump(raw), encoding='utf-8')

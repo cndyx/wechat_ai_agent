@@ -116,8 +116,8 @@ class RelayPanel(QMainWindow):
         box = self.page('微信来源与会话')
         label = QLabel('仅接收下表中的联系人和群。群普通消息进入背景，/ai 立即处理，静默 3 分钟后自动判断是否回复。')
         label.setWordWrap(True); box.addWidget(label)
-        self.sources = QTableWidget(0, 7)
-        self.sources.setHorizontalHeaderLabels(['会话 ID', '显示名称', '触发前缀', 'Webhook 变量名', '指定 Codex 会话', '当前实际会话', '独立提示词'])
+        self.sources = QTableWidget(0, 6)
+        self.sources.setHorizontalHeaderLabels(['会话 ID', '显示名称', '触发前缀', '指定 Codex 会话', '当前实际会话', '独立提示词'])
         self.sources.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.sources.horizontalHeader().setStretchLastSection(True)
         self.sources.setColumnWidth(0, 210); self.sources.setColumnWidth(1, 130); self.sources.setColumnWidth(2, 85)
@@ -204,8 +204,6 @@ class RelayPanel(QMainWindow):
     def build_destination(self):
         box = self.page('企业微信')
         form = QFormLayout(); self.bot_form = form
-        self.mode = QComboBox(); self.mode.addItems(['智能机器人 API 模式', '普通群机器人 Webhook'])
-        self.mode.currentIndexChanged.connect(self.destination_mode); form.addRow('回复方式', self.mode)
         self.chat_id = self.field(form, '群聊回复 / 管理群 ID')
         self.accounts_file = self.field(form, '公司账号映射 YAML')
         form.addRow('', self.button('编辑公司账号表', self.edit_accounts))
@@ -225,12 +223,7 @@ class RelayPanel(QMainWindow):
         row = QHBoxLayout(); row.addWidget(self.bind_button); row.addWidget(self.cancel_bind); row.addStretch(); box.addLayout(row)
         self.binding_note = QLabel('绑定需要先停止服务。在目标群发送面板给出的测试码，机器人会发送一条连接测试消息。')
         self.binding_note.setWordWrap(True); self.binding_note.setTextInteractionFlags(Qt.TextSelectableByMouse); box.addWidget(self.binding_note)
-        self.webhook_env = QLineEdit(); self.webhook_env.setPlaceholderText('与来源表中的 Webhook 变量名一致')
-        self.webhook_value = QLineEdit(); self.webhook_value.setEchoMode(QLineEdit.Password); self.webhook_value.setPlaceholderText('完整 Webhook URL；不会写入配置文件')
-        self.webhook_box = QWidget(); webform = QFormLayout(self.webhook_box)
-        webform.addRow('Webhook 变量名', self.webhook_env); webform.addRow('Webhook URL', self.webhook_value)
-        webform.addRow(self.button('保存 Webhook 凭据', self.save_webhook)); box.addWidget(self.webhook_box)
-        help_text = QLabel('普通机器人按来源表选择 Webhook；智能机器人群聊回复到管理群，私聊按账号表发给对应企微用户。企微私聊会自动接入。\n引用带“来源 / 任务”标题的回复并 @机器人，新要求交给该来源当前绑定的 Codex 会话。来源名称须唯一。\n启用每日简报后，不引用消息的 @机器人请求交给每日简报子对话；普通问答不推进总结范围。')
+        help_text = QLabel('智能机器人群聊回复到管理群，私聊按账号表发给对应企微用户。企微私聊会自动接入。\n引用带“来源 / 任务”标题的回复并 @机器人，新要求交给该来源当前绑定的 Codex 会话。来源名称须唯一。\n启用每日简报后，不引用消息的 @机器人请求交给每日简报子对话；普通问答不推进总结范围。')
         help_text.setWordWrap(True); box.addWidget(help_text)
         box.addStretch()
 
@@ -338,28 +331,17 @@ class RelayPanel(QMainWindow):
         self.sources.setRowCount(0)
         for item in raw.get('sources', []): self.add_source(item)
         bot = raw.get('aibot', {})
-        self.mode.setCurrentIndex(0 if bot else 1)
         self.chat_id.setText(bot.get('chat_id', ''))
         self.bot_env.setText(bot.get('bot_id_env', 'WECOM_BOT_ID'))
         self.secret_env.setText(bot.get('secret_env', 'WECOM_BOT_SECRET'))
-        self.destination_mode(); self.credential_status()
+        self.credential_status()
         self.loading = False; self.dirty = False
-
-    def destination_mode(self, *args):
-        bot = self.mode.currentIndex() == 0
-        self.sources.setColumnHidden(3, bot)
-        for field in (self.chat_id, self.bot_env, self.secret_env, self.bot_value, self.secret_value):
-            field.setVisible(bot); self.bot_form.labelForField(field).setVisible(bot)
-        for widget in (self.credentials_status, self.credentials_button, self.bind_button, self.cancel_bind, self.binding_note):
-            widget.setVisible(bot)
-        self.webhook_box.setVisible(not bot)
-        self.changed()
 
     def add_source(self, source):
         row = self.sources.rowCount(); self.sources.insertRow(row)
-        for col, name in enumerate(('conversation', 'label', 'prefix', 'webhook_env', 'session_id', 'actual', 'instructions')):
+        for col, name in enumerate(('conversation', 'label', 'prefix', 'session_id', 'actual', 'instructions')):
             item = QTableWidgetItem(source.get(name) or '')
-            if col == 5: item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+            if col == 4: item.setFlags(item.flags() & ~Qt.ItemIsEditable)
             self.sources.setItem(row, col, item)
         self.sources.item(row, 0).setData(Qt.UserRole, source.get('ilink_account', ''))
         self.sources.selectRow(row); self.changed()
@@ -368,8 +350,8 @@ class RelayPanel(QMainWindow):
         row = self.sources.currentRow()
         if row < 0: return
         value, ok = QInputDialog.getMultiLineText(self, '独立提示词',
-            '留空按会话类型使用默认；<DP> 公司私聊，<DPG> 群聊，<GPT> 通用助手。', self.sources.item(row, 6).text())
-        if ok: self.sources.item(row, 6).setText(value)
+            '留空按会话类型使用默认；<DP> 公司私聊，<DPG> 群聊，<GPT> 通用助手。', self.sources.item(row, 5).text())
+        if ok: self.sources.item(row, 5).setText(value)
 
     def remove_source(self):
         if self.sources.currentRow() >= 0:
@@ -386,17 +368,14 @@ class RelayPanel(QMainWindow):
         raw['added_prompts'] = {name: editor.toPlainText() for name, editor in self.added_editors.items()}
         raw['sources'] = []
         for row in range(self.sources.rowCount()):
-            values = [self.sources.item(row, col).text().strip() for col in range(5)]
+            values = [self.sources.item(row, col).text().strip() for col in range(4)]
             source = dict(conversation=values[0], label=values[1], prefix=values[2])
             account = self.sources.item(row, 0).data(Qt.UserRole)
             if account: source['ilink_account'] = account
-            if self.mode.currentIndex() == 1 and not values[0].startswith(('ilink:', 'wecom:')): source['webhook_env'] = values[3]
-            if values[4]: source['session_id'] = values[4]
-            if self.sources.item(row, 6).text().strip(): source['instructions'] = self.sources.item(row, 6).text()
+            if values[3]: source['session_id'] = values[3]
+            if self.sources.item(row, 5).text().strip(): source['instructions'] = self.sources.item(row, 5).text()
             raw['sources'].append(source)
-        if self.mode.currentIndex() == 0:
-            raw['aibot'] = dict(chat_id=self.chat_id.text().strip(), bot_id_env=self.bot_env.text().strip(), secret_env=self.secret_env.text().strip())
-        else: raw.pop('aibot', None)
+        raw['aibot'] = dict(chat_id=self.chat_id.text().strip(), bot_id_env=self.bot_env.text().strip(), secret_env=self.secret_env.text().strip())
         if self.daily_enabled.isChecked():
             raw['daily_briefing'] = dict(skills_directory=self.daily_skills.text().strip(),
                 time=self.daily_time.text().strip(), start_at=self.daily_start.text().strip(),
@@ -445,7 +424,7 @@ class RelayPanel(QMainWindow):
         self.stop_button.setEnabled(free and self.running)
         self.save_button.setEnabled(free and not self.running)
         self.restart_button.setEnabled(free)
-        self.bind_button.setEnabled(free and not self.running and self.mode.currentIndex() == 0)
+        self.bind_button.setEnabled(free and not self.running)
         self.daily_button.setEnabled(free and self.running and self.daily_enabled.isChecked())
 
     def refresh(self):
@@ -487,7 +466,7 @@ class RelayPanel(QMainWindow):
         was = self.loading; self.loading = True
         for row in range(self.sources.rowCount()):
             user = self.sources.item(row, 0).text()
-            self.sources.item(row, 5).setText(snapshot['bindings'].get(user, '尚未创建'))
+            self.sources.item(row, 4).setText(snapshot['bindings'].get(user, '尚未创建'))
         self.loading = was; self.update_buttons()
 
     @staticmethod
@@ -599,16 +578,6 @@ class RelayPanel(QMainWindow):
                 if value: save_environment(name, value)
             self.bot_value.clear(); self.secret_value.clear(); self.credential_status()
             self.notice.setText('凭据已保存，重启服务后生效。')
-        except Exception as exc: self.notice.setText(str(exc))
-
-    def save_webhook(self):
-        try:
-            from urllib.parse import urlsplit, parse_qs
-            value = self.webhook_value.text().strip(); parts = urlsplit(value)
-            if parts.scheme != 'https' or parts.netloc != 'qyapi.weixin.qq.com' or parts.path != '/cgi-bin/webhook/send' or not parse_qs(parts.query).get('key'):
-                raise ValueError('请输入有效的企业微信群 Webhook URL')
-            save_environment(self.webhook_env.text().strip(), value)
-            self.webhook_value.clear(); self.notice.setText('Webhook 已保存；请在来源表填写对应变量名，保存并重启。')
         except Exception as exc: self.notice.setText(str(exc))
 
     def bind_group(self):

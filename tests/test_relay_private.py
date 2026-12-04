@@ -32,7 +32,7 @@ async def test_timeout_wakes_worker_and_calls_model_once(service, monkeypatch):
     assert service.adapter.calls[0][1].prompt == '第一条\n\n第二条'
     assert service.adapter.calls[0][1].transport_instructions == ""
     assert not service.private_buffers and not service.private_timers
-    assert len(service.sender.calls) == 1
+    assert len(service.bot.calls) == 1
 
 
 async def test_chinese_full_stop_flushes_existing_messages_immediately(service):
@@ -56,7 +56,7 @@ async def test_only_trailing_chinese_full_stop_flushes(service, text):
 
 
 async def test_private_contacts_have_independent_buffers(service):
-    service.sources['wxid_other'] = Source('wxid_other', '其他', 'TEST_WEBHOOK')
+    service.sources['wxid_other'] = Source('wxid_other', '其他')
     service.enqueue(event(service, content='第一个人的背景'))
     service.enqueue(event(service, username='wxid_other', content='第二个人。', local_id=2))
     batch = await service.next_event()

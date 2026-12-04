@@ -66,7 +66,7 @@ async def test_archive_failure_keeps_binding(service):
     service.adapter.archive_session = AsyncMock(side_effect=RuntimeError('offline'))
     await service.handle(event(service, content='/new'))
     assert service.sessions.get('wxid_test') == 'old'
-    assert '重置未完成' in service.sender.calls[-1][1]
+    assert '重置未完成' in service.bot.calls[-1][1]
 
 
 async def test_wecom_quoted_new_with_mention_resets_original_source(service):
@@ -94,14 +94,14 @@ def test_panel_roundtrip_independent_prompts(config, monkeypatch):
     monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
     window = RelayPanel(config[0])
     try:
-        window.sources.item(0, 6).setText('<default promot>\n来源专属')
+        window.sources.item(0, 5).setText('<default promot>\n来源专属')
         window.daily_enabled.setChecked(True)
         window.daily_instructions.setPlainText('简报专属')
         result = window.form_data()
         assert result['sources'][0]['instructions'] == '<default promot>\n来源专属'
         assert result['daily_briefing']['instructions'] == '简报专属'
         window.populate(result)
-        assert window.sources.item(0, 6).text() == '<default promot>\n来源专属'
+        assert window.sources.item(0, 5).text() == '<default promot>\n来源专属'
         assert window.daily_instructions.toPlainText() == '简报专属'
     finally:
         window.dirty = False; window.close()
@@ -125,7 +125,7 @@ async def test_new_interrupts_active_turn_and_drops_older_pending_messages(servi
     service.adapter.archive_session.assert_awaited_once_with('test-thread')
     assert service.pending.qsize() == 1
     assert service.pending.get_nowait()[1] == 'other'
-    assert len(service.sender.calls) == 1
+    assert len(service.bot.calls) == 1
 
 
 async def test_reset_does_not_wait_for_other_conversation(service):
@@ -153,7 +153,7 @@ async def test_daily_reset_keeps_summary_cursor_and_date(daily):
 
 def test_removing_source_archives_saved_and_pinned_threads(config, monkeypatch):
     path, data = config
-    data['sources'].append(dict(conversation='wxid_keep', label='保留', webhook_env='TEST_WEBHOOK'))
+    data['sources'].append(dict(conversation='wxid_keep', label='保留'))
     path.write_text(yaml.safe_dump(data), encoding='utf-8')
     control = PanelControl(path)
     from agent_bridge.relay.sessions import Sessions

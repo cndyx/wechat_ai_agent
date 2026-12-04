@@ -16,7 +16,7 @@ from agent_bridge.parsers.codex import CodexParser
 
 from .settings import Settings, Source
 from .sessions import Sessions
-from .wecom import WeComSender, split_text
+from .text import split_text
 from .history import MessageHistory
 
 log = logging.getLogger(__name__)
@@ -96,7 +96,6 @@ class Service:
         if settings.aibot:
             from .aibot import BotSender
             self.bot = BotSender(settings.aibot) if sender is None else sender
-        self.sender = sender or self.bot or WeComSender()
         self.sources: dict[str, Source] = {}
         self.self_id = ""
         self.loop = None
@@ -479,7 +478,7 @@ class Service:
                     log.warning('Private reply withheld: id=%s reason=no_wecom_mapping', event_id[:12])
                     self.record('delivery', event_id=event_id, conversation=user, status='blocked', reason='no_wecom_mapping')
                     return 'blocked'
-            return await self.deliver(text, header, event_id, source.webhook_env if source else '',
+            return await self.deliver(text, header, event_id,
                                       record_kind='progress' if progress else 'delivery', target=target)
         source = self.sources.get(user)
         account = (source.ilink_account or 'default') if source else 'default'
@@ -498,22 +497,19 @@ class Service:
                 if status != 'sent': break
         return status
 
-    async def deliver(self, text, header, event_id, webhook_env='', record_kind='delivery', target=''):
+    async def deliver(self, text, header, event_id, record_kind='delivery', target=''):
         async with self.send_lock:
-            return await self._deliver(text, header, event_id, webhook_env, record_kind, target)
+            return await self._deliver(text, header, event_id, record_kind, target)
 
-    async def _deliver(self, text, header, event_id, webhook_env, record_kind, target):
+    async def _deliver(self, text, header, event_id, record_kind, target):
         status = 'unknown'
         for part in split_text(text, 1800 - len(header.encode('utf-8'))):
             loop = asyncio.get_running_loop()
             if self.last_send is not None:
                 await asyncio.sleep(max(0, 3.2 - (loop.time() - self.last_send)))
             self.last_send = loop.time()
-            if self.bot:
-                status, error = await self.bot.send(header + part, target) if target else await self.bot.send(header + part)
-            else:
-                status, error = await asyncio.to_thread(self.sender.send, webhook_env, header + part)
-            self.record(record_kind, event_id=event_id, content=header + part, status=status, target=target or (self.settings.aibot.chat_id if self.settings.aibot else webhook_env))
+            status, error = await self.bot.send(header + part, target) if target else await self.bot.send(header + part)
+            self.record(record_kind, event_id=event_id, content=header + part, status=status, target=target or self.settings.aibot.chat_id)
             log.info('WeCom delivery: id=%s status=%s code=%s', event_id[:12], status, error)
             if status != 'sent':
                 break

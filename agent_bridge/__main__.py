@@ -1,6 +1,6 @@
 import multiprocessing
 
-from agent_bridge.cli import main
+from agent_bridge.relay.__main__ import main
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()

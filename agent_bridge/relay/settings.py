@@ -5,7 +5,6 @@ from datetime import datetime
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -14,7 +13,6 @@ import yaml
 class Source:
     conversation: str
     label: str
-    webhook_env: str = ""
     prefix: str = ""
     session_id: str | None = None
     instructions: str = ""
@@ -129,17 +127,6 @@ def effective_instructions(default: str, override: str, private=None, group=None
                                default if group is None else group, default, general) if override.strip() else default
 
 
-def webhook_url(env: str) -> str:
-    value = os.environ.get(env, "").strip()
-    parts = urlsplit(value)
-    query = parse_qs(parts.query, keep_blank_values=True)
-    if (parts.scheme != "https" or parts.netloc != "qyapi.weixin.qq.com"
-            or parts.path != "/cgi-bin/webhook/send" or parts.fragment
-            or set(query) != {"key"} or len(query["key"]) != 1 or not query["key"][0]):
-        raise ValueError(f"Environment variable {env} must contain a valid WeCom group webhook")
-    return value
-
-
 def load(path: str | Path, *, validate_credentials: bool = True) -> Settings:
     path = Path(path).resolve()
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -170,6 +157,8 @@ def load(path: str | Path, *, validate_credentials: bool = True) -> Settings:
             raise ValueError("Bot chat_id and credential environment names are required")
         if validate_credentials:
             bot.credentials()
+    if bot is None:
+        raise ValueError("aibot configuration is required")
     account = str(raw.get("account", "")).strip()
     if not account or account.startswith("REPLACE"):
         raise ValueError("An explicit WeChat account directory is required")
@@ -200,19 +189,11 @@ def load(path: str | Path, *, validate_credentials: bool = True) -> Settings:
             if not source.conversation.startswith(expected) or not source.conversation[len(expected):]:
                 raise ValueError("iLink conversation must include its account ID")
         if source.conversation.startswith("ilink:"):
-            if not source.conversation[6:] or source.prefix or source.webhook_env:
-                raise ValueError("iLink source needs a peer ID and no prefix or webhook")
+            if not source.conversation[6:] or source.prefix:
+                raise ValueError("iLink source needs a peer ID and no prefix")
         elif source.conversation.startswith('wecom:'):
-            if not bot or not source.conversation[6:] or source.prefix or source.webhook_env:
-                raise ValueError('WeCom private source requires a bot, userid and no prefix/webhook')
-        elif bot:
-            if source.webhook_env:
-                raise ValueError("Do not mix aibot and webhook destinations")
-        else:
-            if not isinstance(source.webhook_env, str) or not source.webhook_env.strip():
-                raise ValueError("Source webhook_env is required")
-            if validate_credentials:
-                webhook_url(source.webhook_env)
+            if not bot or not source.conversation[6:] or source.prefix:
+                raise ValueError('WeCom private source requires a bot, userid and no prefix')
         if not isinstance(source.instructions, str):
             raise ValueError("Source instructions must be text")
         sources.append(source)

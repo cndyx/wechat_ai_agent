@@ -36,10 +36,6 @@ def test_bot_config_without_webhook(config, monkeypatch):
     monkeypatch.setenv('WECOM_BOT_SECRET', 'test-secret')
     data['aibot'] = {'chat_id': 'test-group'}
     path.write_text(yaml.safe_dump(data), encoding='utf-8')
-    with pytest.raises(ValueError, match='mix'):
-        load(path)
-    del data['sources'][0]['webhook_env']
-    path.write_text(yaml.safe_dump(data), encoding='utf-8')
     assert load(path).aibot.chat_id == 'test-group'
     monkeypatch.delenv('WECOM_BOT_SECRET')
     with pytest.raises(ValueError, match='credentials'):
@@ -87,7 +83,6 @@ async def test_service_sends_model_result_through_bot(service):
     await service.handle(event(service))
     assert len(bot.client.calls) == 1
     assert '回答' in bot.client.calls[0][1]['markdown']['content']
-    assert service.sender.calls == []
     bot.close()
 
 

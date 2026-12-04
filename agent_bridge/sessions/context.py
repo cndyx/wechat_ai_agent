@@ -1,23 +1,6 @@
 from __future__ import annotations
 
-from agent_bridge.models import (
-    AgentContext,
-    AgentRequest,
-    UnifiedMessage,
-    UnifiedSession,
-)
-from agent_bridge.sessions.repository import SQLiteRepository
-
-
-class ContextBuilder:
-    def __init__(self, repository: SQLiteRepository, recent_limit: int = 40) -> None:
-        self.repository = repository
-        self.recent_limit = recent_limit
-
-    def build(self, session: UnifiedSession, incoming: UnifiedMessage) -> AgentContext:
-        summary = self.repository.rollup_summary(session.id, retain=self.recent_limit)
-        recent = self.repository.recent_messages(session.id, limit=self.recent_limit)
-        return AgentContext(summary, tuple(recent), incoming)
+from agent_bridge.models import AgentRequest
 
 
 def render_request_prompt(request: AgentRequest) -> str:

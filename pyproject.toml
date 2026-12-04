@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agent-session-bridge"
 version = "0.1.8.dev1"
-description = "Bridge messaging channels to persistent Codex and Claude sessions"
+description = "Read-only WeChat, WeCom bot and iLink bridge to Codex"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,34 +19,18 @@ wechat = [
     "pefile>=2023.2.7,<2025",
     "yara-python>=4.5,<5",
     "psutil>=5.9,<8",
-    "uiautomation>=2.0.0,<3",
     "PySide6>=6.8,<6.9",
-    "qasync>=0.27,<1",
 ]
 codex = ["openai-codex>=0.147.0,<1"]
 ilink = ["httpx>=0.27,<1", "qrcode[pil]>=7.4,<9", "cryptography>=42", "pywin32>=306; sys_platform == 'win32'"]
 wecom = ["wecom-aibot-python-sdk==1.0.2"]
-claude = ["claude-agent-sdk>=0.2.145,<1"]
-all = [
-    "pywin32>=306; sys_platform == 'win32'",
-    "wechatauto-replica>=1.3.0.3,<2",
-    "pefile>=2023.2.7,<2025",
-    "yara-python>=4.5,<5",
-    "psutil>=5.9,<8",
-    "uiautomation>=2.0.0,<3",
-    "PySide6>=6.8,<6.9",
-    "qasync>=0.27,<1",
-    "openai-codex>=0.147.0,<1",
-    "claude-agent-sdk>=0.2.145,<1",
-]
 test = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
 ]
 
 [project.scripts]
-agent-bridge = "agent_bridge.cli:main"
-agent-bridge-manager = "agent_bridge.manager_main:main"
+agent-bridge = "agent_bridge.relay.__main__:main"
 agent-bridge-relay = "agent_bridge.relay.__main__:main"
 agent-bridge-relay-panel = "agent_bridge.relay.panel:main"
 

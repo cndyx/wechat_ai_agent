@@ -57,7 +57,7 @@ async def test_ilink_merge_routes_only_back_to_ilink_and_redacts_context(service
         service.enqueue((ident, 'ilink:peer', dict(kind='文本', content=text,
             sender='peer', origin='ilink', context_token=token)))
     await service.handle(await service.next_event())
-    assert service.sender.calls == []
+    assert service.bot.calls == []
     service.ilinks['default'].send.assert_awaited_once_with('peer', '回答', 'new-context')
     assert service.adapter.calls[0][1].prompt == '背景\n\n回答。'
     assert service.adapter.calls[0][1].transport_instructions == ""
@@ -70,7 +70,7 @@ async def test_ilink_merge_routes_only_back_to_ilink_and_redacts_context(service
     service.adapter.archive_session.assert_awaited_once_with('test-thread')
     assert service.sessions.get('ilink:peer') is None
     assert service.ilinks['default'].send.call_args.args[0] == 'peer'
-    assert service.sender.calls == []
+    assert service.bot.calls == []
 
 
 async def test_file_decrypt_preserves_display_name_without_path_traversal(tmp_path):
@@ -127,7 +127,7 @@ async def test_same_peer_on_two_accounts_has_independent_buffer_context_and_repl
         service.ilinks[account].send.assert_awaited_once_with('peer', '回答', account + '-context')
     assert [request.prompt for _, request in service.adapter.calls] == ['first', 'second']
     assert service.adapter.created == ['ilink:first:peer', 'ilink:second:peer']
-    assert service.sender.calls == []
+    assert service.bot.calls == []
 
 
 async def test_one_account_failure_does_not_stop_other_accounts(service, monkeypatch):

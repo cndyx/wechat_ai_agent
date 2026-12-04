@@ -59,7 +59,7 @@ async def test_relay_explicit_has_progress_but_silent_review_does_not(service):
     service.adapter.run = run
     await service.handle(event(service))
     assert callbacks[-1] is not None
-    assert len(service.sender.calls) == 2  # Even short turns forward completed commentary.
+    assert len(service.bot.calls) == 2  # Even short turns forward completed commentary.
     await service.handle(group_event(service, '群内背景'))
     service.group_deadlines['test@chatroom'] = 0
     await service.handle(await service.next_event())

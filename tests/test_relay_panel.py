@@ -46,7 +46,7 @@ def test_add_two_ilink_accounts_and_relogin_does_not_duplicate_source(config, mo
         before = window.sources.rowCount()
         window.accept_ilink_login('first', 'peer')
         window.accept_ilink_login('second', 'peer')
-        window.sources.item(before, 6).setText('独立提示词')
+        window.sources.item(before, 5).setText('独立提示词')
         window.accept_ilink_login('first', 'peer')
         assert window.sources.rowCount() == before + 2
         saved = window.form_data()
@@ -135,7 +135,7 @@ def test_process_matching_is_config_scoped(config, monkeypatch):
     def process(name, config_name):
         return SimpleNamespace(info={'cmdline': ['python', '-m', name, '--config', str(config_name), 'run'], 'cwd': str(path.parent)})
     ours = process('agent_bridge.relay', path)
-    others = [process('agent_bridge.relay', path.parent / 'other.yaml'), process('agent_bridge', path)]
+    others = [process('agent_bridge.relay', path.parent / 'other.yaml'), process('unrelated_module', path)]
     monkeypatch.setattr('agent_bridge.relay.panel_control.psutil.process_iter', lambda *a: [ours, *others])
     assert control.processes() == [ours]
 
@@ -162,18 +162,17 @@ def test_panel_roundtrip_and_status_do_not_dirty_form(config, monkeypatch):
     try:
         window.timer.stop()
         value = window.form_data()
-        assert value['sources'][0]['webhook_env'] == 'TEST_WEBHOOK'
+        assert value['aibot']['chat_id'] == 'test-group'
         assert value['personal_wechat_send'] is False
         window.show_status(dict(state='监听中', running=True, log='', view='', bindings={'wxid_test': 'session'}))
         assert not window.dirty
-        assert window.sources.item(0, 5).text() == 'session'
+        assert window.sources.item(0, 4).text() == 'session'
         assert not window.start_button.isEnabled() and window.stop_button.isEnabled()
-        window.mode.setCurrentIndex(0)
         window.chat_id.setText('target')
         value = window.form_data()
         assert 'webhook_env' not in value['sources'][0]
         assert value['aibot']['chat_id'] == 'target'
-        assert window.sources.isColumnHidden(3)
+        assert window.sources.columnCount() == 6
         assert window.dirty
         window.instructions.setPlainText('简短回复')
         assert window.form_data()['instructions'] == '简短回复'

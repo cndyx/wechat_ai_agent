@@ -56,9 +56,8 @@ class PanelControl:
 
     def environment(self, raw=None):
         raw = raw or self.read()
-        names = [s.get('webhook_env', '') for s in raw.get('sources', [])]
         bot = raw.get('aibot', {})
-        names += [bot.get('bot_id_env', 'WECOM_BOT_ID'), bot.get('secret_env', 'WECOM_BOT_SECRET')]
+        names = [bot.get('bot_id_env', 'WECOM_BOT_ID'), bot.get('secret_env', 'WECOM_BOT_SECRET')]
         env = dict(os.environ, PYTHONIOENCODING='utf-8')
         for name in names:
             if name:
@@ -133,7 +132,11 @@ class PanelControl:
         for process in psutil.process_iter(['cmdline', 'cwd', 'create_time']):
             try:
                 args = process.info['cmdline'] or []
-                if '-m' not in args or args[args.index('-m') + 1] != 'agent_bridge.relay' or 'run' not in args:
+                module = args[args.index('-m') + 1] if '-m' in args else ''
+                executable = Path(args[0]).stem if args else ''
+                if module not in {'agent_bridge.relay', 'agent_bridge'} and executable not in {'agent-bridge', 'agent-bridge-relay'}:
+                    continue
+                if 'check' in args or 'briefing' in args:
                     continue
                 name = args[args.index('--config') + 1] if '--config' in args else 'config.wecom.yaml'
                 path = Path(process.info['cwd'] or '.') / name
@@ -244,7 +247,6 @@ class PanelControl:
         raw = self.read()
         bot = raw.get('aibot', {})
         names = [bot.get('bot_id_env', 'WECOM_BOT_ID'), bot.get('secret_env', 'WECOM_BOT_SECRET')]
-        names += [s.get('webhook_env', '') for s in raw.get('sources', [])]
         for name in names:
             value = user_environment(name) if name else ''
             if value:
