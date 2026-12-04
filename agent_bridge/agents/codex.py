@@ -94,6 +94,26 @@ class CodexAdapter(AgentAdapter):
             model=model or self.settings.model,
         )
 
+    async def archive_session(self, native_id: str) -> None:
+        client = await self._get_client()
+        try:
+            await client.thread_archive(native_id)
+        except Exception as exc:
+            # Codex reports an already archived thread as a missing active rollout.
+            # Confirm it is actually archived; never swallow an unknown/missing ID.
+            if 'no rollout found' not in str(exc).lower():
+                raise
+            cursor = None
+            while True:
+                page = await client.thread_list(archived=True, limit=100, cursor=cursor)
+                if any(thread.id == native_id for thread in page.data):
+                    break
+                cursor = page.next_cursor
+                if not cursor:
+                    raise exc
+        self._threads.pop(native_id, None)
+        self._thread_models.pop(native_id, None)
+
     async def resume_session(self, native: NativeSession) -> None:
         if native.native_session_id in self._threads:
             return
@@ -134,6 +154,7 @@ class CodexAdapter(AgentAdapter):
         native: NativeSession,
         request: AgentRequest,
         on_text_delta: TextDeltaCallback | None = None,
+        on_progress: TextDeltaCallback | None = None,
     ) -> ProviderRun:
         await self.resume_session(native)
         thread = self._threads[native.native_session_id]
@@ -157,10 +178,10 @@ class CodexAdapter(AgentAdapter):
             try:
                 turn = await thread.turn(turn_input, model=model)
                 self._turns[request.job_id] = turn
-                if on_text_delta is None:
+                if on_text_delta is None and on_progress is None:
                     result = await turn.run()
                 else:
-                    result = await self._run_stream(turn, on_text_delta)
+                    result = await self._run_stream(turn, on_text_delta, on_progress)
             except asyncio.CancelledError:
                 if turn is not None:
                     with suppress(Exception):
@@ -211,19 +232,25 @@ class CodexAdapter(AgentAdapter):
         return "session" in message and "archived" in message
 
     @staticmethod
-    async def _run_stream(turn: Any, on_text_delta: TextDeltaCallback) -> Any:
+    async def _run_stream(turn: Any, on_text_delta: TextDeltaCallback | None, on_progress: TextDeltaCallback | None = None) -> Any:
         from openai_codex._run import _collect_async_turn_result
-        from openai_codex.generated.v2_all import AgentMessageDeltaNotification
+        from openai_codex.generated.v2_all import AgentMessageDeltaNotification, ItemCompletedNotification, MessagePhase
 
         async def observed_stream():
             async for event in turn.stream():
                 payload = event.payload
                 if (
-                    isinstance(payload, AgentMessageDeltaNotification)
+                    on_text_delta is not None
+                    and isinstance(payload, AgentMessageDeltaNotification)
                     and payload.turn_id == turn.id
                     and payload.delta
                 ):
                     await on_text_delta(payload.delta)
+                if (on_progress is not None and isinstance(payload, ItemCompletedNotification)
+                        and payload.turn_id == turn.id):
+                    item = payload.item.root
+                    if item.type == 'agentMessage' and item.phase == MessagePhase.commentary:
+                        await on_progress(item.text)
                 yield event
 
         return await _collect_async_turn_result(observed_stream(), turn_id=turn.id)

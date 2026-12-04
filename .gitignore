@@ -55,3 +55,7 @@ artifacts/
 *.zip
 *.7z
 *.dmp
+
+# Local test output and machine-specific environment snapshot.
+/full-test-result.txt
+/requirements-deployed.txt

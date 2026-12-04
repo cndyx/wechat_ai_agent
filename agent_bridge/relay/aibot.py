@@ -61,14 +61,17 @@ class BotSender:
                 self.auth.exception()
             raise
 
-    async def send(self, text):
+    async def send(self, text, chat_id=None):
         if not self.ready:
             return "failed", "bot_disconnected"
         try:
-            result = await asyncio.wait_for(self.client.send_message(self.settings.chat_id,
+            result = await asyncio.wait_for(self.client.send_message(chat_id or self.settings.chat_id,
                 {"msgtype": "markdown", "markdown": {"content": text}}), 15)
-        except Exception:
-            # SDK raises on a negative ACK too; conservatively don't claim delivery.
+        except Exception as exc:
+            # The SDK turns negative server ACKs into RuntimeError; keep only the code.
+            match = re.search(r"Reply ack error: errcode=(-?\d+),", str(exc))
+            if match and int(match[1]) != 0:
+                return "failed", f"wecom_{match[1]}"
             return "unknown", "bot_delivery_unconfirmed"
         code = result.get("errcode") if isinstance(result, dict) else None
         if type(code) is not int:
@@ -104,6 +107,23 @@ def quoted_instruction(frame, chat_id):
         return None
     return dict(label=header[1].strip(), quoted_task=header[2], quoted=quoted,
                 content=content.strip(), sender=sender, msgid=msgid)
+
+
+def unquoted_instruction(frame, chat_id):
+    """Unquoted group mentions go to the briefing chat, never to a guessed source."""
+    body = frame.get('body')
+    if not isinstance(body, dict) or body.get('chattype') != 'group' or body.get('chatid') != chat_id:
+        return None
+    if body.get('msgtype') != 'text' or body.get('quote'):
+        return None
+    content = (body.get('text') or {}).get('content', '')
+    sender = (body.get('from') or {}).get('userid', '')
+    msgid = body.get('msgid', '')
+    if not all(isinstance(v, str) and v.strip() for v in (content, sender, msgid)):
+        return None
+    if not re.search(r'(?:^|\s)@\S+', content) or re.fullmatch(r'(?:@\S+\s*)+', content.strip()):
+        return None
+    return dict(content=content.strip(), sender=sender, msgid=msgid)
 
 
 def binding_candidate(frame, code):

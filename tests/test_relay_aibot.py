@@ -98,3 +98,12 @@ def test_official_sdk_contract(monkeypatch):
     assert callable(sender.client.send_message)
     assert sender.client._options.max_reconnect_attempts == 0
     assert sender.client._options.ws_url == ''
+
+
+async def test_negative_sdk_ack_keeps_only_error_code():
+    client = Client(ack=RuntimeError('Reply ack error: errcode=846607, errmsg=secret'))
+    sender = BotSender(BotSettings('group'), client)
+    await sender.start()
+    assert await sender.send('test', 'employee') == ('failed', 'wecom_846607')
+    assert len(client.calls) == 1
+    sender.close()

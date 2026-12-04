@@ -12,7 +12,85 @@ from PySide6.QtWidgets import QApplication
 from agent_bridge.relay.panel import RelayPanel
 from agent_bridge.relay.panel_control import PanelControl
 from agent_bridge.relay.sessions import Sessions
+from PySide6.QtWidgets import QSystemTrayIcon
 from tests.test_relay import config
+
+
+def test_ilink_panel_roundtrip_uses_same_source_prompt_editor(config, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
+    window = RelayPanel(config[0])
+    try:
+        window.add_source(dict(conversation='ilink:account:peer', ilink_account='account', label='iLink', instructions='<DP>\n简短'))
+        value = window.form_data()
+        assert 'ilink' not in value
+        assert all(window.tabs.tabText(i) != 'iLink 微信' for i in range(window.tabs.count()))
+        assert window.ilink_login.text() == '接入 iLink'
+        source = value['sources'][-1]
+        assert source['instructions'] == '<DP>\n简短' and 'webhook_env' not in source
+        settings = window.control.validate(value)
+        assert settings.sources[-1].ilink_account == 'account'
+        assert settings.sources[-1].conversation == 'ilink:account:peer'
+        window.populate(value)
+        assert window.form_data() == value
+    finally:
+        window.dirty = False
+        window.close()
+
+
+def test_add_two_ilink_accounts_and_relogin_does_not_duplicate_source(config, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
+    window = RelayPanel(config[0])
+    try:
+        before = window.sources.rowCount()
+        window.accept_ilink_login('first', 'peer')
+        window.accept_ilink_login('second', 'peer')
+        window.sources.item(before, 6).setText('独立提示词')
+        window.accept_ilink_login('first', 'peer')
+        assert window.sources.rowCount() == before + 2
+        saved = window.form_data()
+        sources = saved['sources'][-2:]
+        assert [s['ilink_account'] for s in sources] == ['first', 'second']
+        assert sources[0]['instructions'] == '独立提示词'
+        assert sources[0]['label'] != sources[1]['label']
+        window.populate(saved)
+        assert window.form_data() == saved
+    finally:
+        window.dirty = False
+        window.close()
+
+
+def test_close_hides_to_tray_and_relaunch_restores_unsaved_form(config, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
+    monkeypatch.setattr(QSystemTrayIcon, 'isSystemTrayAvailable', lambda: True)
+    window = RelayPanel(config[0])
+    window.tray = SimpleNamespace(hide=lambda: None)
+    try:
+        window.show(); app.processEvents()
+        window.dirty = True
+        assert not window.close()
+        assert not window.isVisible()
+        assert window.dirty and window.timer.isActive()
+        window.activate_path.touch()
+        window.poll()
+        assert window.isVisible() and window.dirty
+        assert not window.activate_path.exists()
+    finally:
+        window.quitting = True; window.dirty = False; window.close()
+
+
+def test_explicit_panel_close_cleans_up_without_stopping_service(config, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
+    window = RelayPanel(config[0])
+    hidden = []
+    window.tray = SimpleNamespace(hide=lambda: hidden.append(True))
+    monkeypatch.setattr(window.control, 'stop', lambda: pytest.fail('Closing panel must not stop relay'))
+    window.quitting = True
+    assert window.close()
+    assert hidden and not window.timer.isActive()
 
 
 def test_invalid_save_keeps_configuration(config):
@@ -30,17 +108,20 @@ def test_running_save_and_reset_refused(config, monkeypatch):
     with pytest.raises(ValueError): control.reset_session('wxid_test')
 
 
-def test_session_override_and_reset_preserve_others(config):
+def test_session_override_and_reset_preserve_others(config, monkeypatch):
     path, raw = config; control = PanelControl(path)
     state = control.settings().state_dir
     sessions = Sessions(state / 'sessions.json', 'test-account')
     sessions.bind('wxid_test', 'old'); sessions.bind('other', 'keep')
+    archived = []
+    monkeypatch.setattr(control, 'archive_sessions', lambda ids: archived.extend(set(ids) - {None}))
     raw['sources'][0]['session_id'] = 'replacement'
     control.save(raw)
     assert control.bindings() == {'wxid_test': 'replacement', 'other': 'keep'}
     control.reset_session('wxid_test')
     assert control.bindings() == {'other': 'keep'}
     assert 'session_id' not in control.read()['sources'][0]
+    assert archived == ['old', 'replacement']
 
 
 def test_other_account_cannot_reuse_state(config):
@@ -131,3 +212,24 @@ def test_status_poll_keeps_buttons_enabled_and_accepts_action(config, monkeypatc
     finally:
         window.future = window.status_future = None
         window.dirty = False; window.close(); app.processEvents()
+
+
+def test_private_defaults_and_account_mapping_survive_panel_roundtrip(config, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
+    window = RelayPanel(config[0])
+    try:
+        window.instructions.setPlainText('群聊提示词')
+        window.private_instructions.setPlainText('私聊提示词')
+        window.accounts_file.setText('accounts.yaml')
+        window.discover_groups.setChecked(False)
+        value = window.form_data()
+        settings = window.control.validate(value)
+        assert settings.default_for('a@chatroom') == '群聊提示词'
+        assert settings.default_for('wecom:a') == '私聊提示词'
+        assert settings.accounts_file.name == 'accounts.yaml'
+        assert not settings.discover_groups
+        window.populate(value)
+        assert window.form_data() == value
+    finally:
+        window.quitting = True; window.dirty = False; window.close()

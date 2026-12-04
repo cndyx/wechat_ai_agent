@@ -159,7 +159,7 @@ class Adapter:
         self.created.append(key)
         return NativeSession(key, key, "codex", "test-thread", cwd)
 
-    async def run(self, native, request):
+    async def run(self, native, request, on_progress=None):
         self.calls.append((native, request))
         if self.error:
             raise self.error
@@ -225,7 +225,7 @@ async def test_agent_failure_only_logs_and_does_not_send(service, caplog, error)
 @pytest.mark.parametrize("status", ["failed", "unknown"])
 async def test_no_retry_or_remaining_fragments_on_delivery_failure(service, caplog, status):
     service.sender.status = status
-    async def long_reply(*args):
+    async def long_reply(*args, **kwargs):
         return ProviderRun((), SimpleNamespace(final_response="长回复" * 1000), "test-thread")
     service.adapter.run = long_reply
     with caplog.at_level("INFO"):
@@ -240,7 +240,9 @@ async def test_receive_handoff_is_memory_only(service):
     service.loop = asyncio.get_running_loop()
     service.ingest(raw(), None)
     await asyncio.sleep(0)
-    received = service.pending.get_nowait()
+    received = service.private_buffers["wxid_test"][0]
+    assert service.pending.empty()
+    service.clear_private("wxid_test")
     assert received[2].pop("received_at") > 0
     assert received == event(service)
     assert not service.settings.state_dir.exists()
@@ -251,12 +253,14 @@ async def test_listener_startup_handoff_and_shutdown(service, monkeypatch):
     from types import ModuleType
     seen = []
     handled = asyncio.Event()
+    monkeypatch.setattr("agent_bridge.relay.service.PRIVATE_MERGE_SECONDS", .01)
     db = SimpleNamespace(get_self_info=lambda: {"username": "wxid_self"})
     monkeypatch.setattr(wechat_database, "open_wechat_database", lambda account: db)
 
     class Listener:
         def __init__(self, db, **kwargs):
             assert kwargs["watermark_file"].endswith("listener-watermark.json")
+            assert kwargs["persist_interval"] == 0
 
         def add_listener(self, source, callback):
             seen.append(source)
@@ -275,6 +279,7 @@ async def test_listener_startup_handoff_and_shutdown(service, monkeypatch):
     module.Listener = Listener
     monkeypatch.setitem(sys.modules, "wechatauto.db", module)
     async def handle(received):
+        received = received[2]["batch"][0]
         received[2].pop("received_at")
         assert received == event(service)
         handled.set()

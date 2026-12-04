@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import pytest
 
-from agent_bridge.relay.aibot import BotSender, quoted_instruction
+from agent_bridge.relay.aibot import BotSender, quoted_instruction, unquoted_instruction
 from agent_bridge.relay.settings import BotSettings, Source
 from tests.test_relay import config, service
 from tests.test_relay_aibot import Client
@@ -24,6 +24,21 @@ def test_parse_official_text_quote_structure():
     assert result['quoted_task'] == '123456abcdef'
     assert result['content'] == '@机器人 请把结论压缩成一句话'
     assert result['quoted'].endswith('此前的回复')
+
+
+@pytest.mark.parametrize('patch', [dict(chatid='other'), dict(chattype='single'), dict(msgtype='image'),
+    dict(msgid=''), dict(text={'content': '普通消息'}), dict(text={'content': '@机器人'}),
+    dict(quote={'msgtype': 'text', 'text': {'content': '未知引用'}})])
+def test_unquoted_mentions_do_not_guess_other_routes(patch):
+    message = frame(quote=None)
+    message['body'].update(patch)
+    assert unquoted_instruction(message, 'destination') is None
+
+
+async def test_unquoted_disabled_daily_is_ignored(service):
+    await configure(service)
+    service.ingest_wecom(frame(quote=None))
+    assert service.pending.empty()
 
 
 @pytest.mark.parametrize('patch', [dict(chatid='other'), dict(chattype='single'), dict(msgtype='image'),

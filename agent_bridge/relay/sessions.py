@@ -28,3 +28,13 @@ class Sessions:
                                    ensure_ascii=False, indent=2), encoding="utf-8")
         temp.replace(self.path)
         self.bindings = updated
+
+    def unbind(self, source):
+        updated = dict(self.bindings)
+        updated.pop(source, None)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.path.with_suffix('.tmp')
+        temp.write_text(json.dumps({'account': self.account, 'sessions': updated},
+                                  ensure_ascii=False, indent=2), encoding='utf-8')
+        temp.replace(self.path)
+        self.bindings = updated

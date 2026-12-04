@@ -133,3 +133,40 @@ def test_forward_wrong_digest_is_not_substituted(tmp_path):
         content=card(19, f'<recorditem><![CDATA[{record}]]></recorditem>')))
     assert len(attachments) == 1 and attachments[0].kind == 'file'
     assert '校验未通过' in text
+
+
+async def test_location_and_request_are_merged_into_model_input(service, tmp_path):
+    service.media = MediaReader(None, tmp_path)
+    location = '<msg><location poiname="测试园区" label="测试路158号" x="30.22" y="120.32"/></msg>'
+    for i, kind, content in [(1, '位置', location), (2, '文本', '这是办公室地址。')]:
+        incoming = accept(raw(username='wxid_test', local_id=i, type=kind, content=content),
+                          service.sources, service.self_id, service.settings.account)
+        assert incoming is not None
+        service.enqueue(incoming)
+    await service.handle(await service.next_event())
+    assert len(service.adapter.calls) == 1
+    prompt = service.adapter.calls[0][1].prompt
+    for value in ['名称：测试园区', '地址：测试路158号', '纬度：30.22', '经度：120.32', '这是办公室地址。']:
+        assert value in prompt
+    assert '<location' not in prompt
+
+
+def test_link_card_preserves_description_content_and_url(tmp_path):
+    reader = MediaReader(None, tmp_path)
+    text, attachments = reader.prepare('link', 'user', dict(kind='文件/链接/卡片',
+        content=card(5, '<des>邀请加入测试群</des><content>卡片内容</content>'
+                     '<url><![CDATA[https://example.test/invite?a=1&b=2]]></url>')))
+    assert '说明：邀请加入测试群' in text and '内容：卡片内容' in text
+    assert '链接：https://example.test/invite?a=1&b=2' in text
+    assert '正文未解析' not in text and not attachments
+
+
+@pytest.mark.parametrize('kind,content,expected', [
+    ('位置', '<msg/>', '缺少位置元数据'),
+    ('位置', '<msg><location/></msg>', '元数据为空'),
+    ('位置', '<msg>', '读取失败'),
+    ('文件/链接/卡片', card(999), '卡片未提供说明、内容或链接'),
+])
+def test_card_missing_data_is_explicit(tmp_path, kind, content, expected):
+    text, attachments = MediaReader(None, tmp_path).prepare('missing', 'user', dict(kind=kind, content=content))
+    assert expected in text and not attachments

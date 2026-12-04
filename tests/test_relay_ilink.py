@@ -1,0 +1,166 @@
+import asyncio
+import base64
+import json
+from dataclasses import replace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from agent_bridge.relay.ilink import ILinkClient, checked_base
+from agent_bridge.relay.history import MessageHistory
+from agent_bridge.relay.settings import Source
+from tests.test_relay import config, service
+
+
+CREDS = dict(bot_token='secret-token', ilink_bot_id='bot', ilink_user_id='peer')
+
+
+async def test_poll_filters_source_and_self_deduplicates_and_saves_cursor(tmp_path):
+    msg = dict(message_type=1, message_id=1, from_user_id='peer', context_token='secret-context',
+        item_list=[{'type': 1, 'text_item': {'text': '你好。'}}])
+    count = 0
+    def response(req):
+        nonlocal count
+        assert req.headers['Authorization'] == 'Bearer secret-token'
+        count += 1
+        if count > 1: raise ConnectionError('stop')
+        return httpx.Response(200, json={'ret': 0, 'get_updates_buf': 'cursor',
+            'msgs': [dict(msg, from_user_id='other'), dict(msg, message_type=2), msg, msg]})
+    client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(response)))
+    events = []
+    await client.receive(events.append, {'ilink:peer'})
+    await client.close()
+    assert len(events) == 1 and events[0][1] == 'ilink:peer'
+    assert events[0][2]['content'] == '你好。'
+    assert json.loads(client.path.read_text())['cursor'] == 'cursor'
+    assert 'secret-context' not in client.path.read_text()
+
+
+async def test_send_uses_event_context_and_does_not_retry(tmp_path):
+    calls = []
+    def response(req):
+        calls.append(json.loads(req.content))
+        return httpx.Response(200, json={'ret': -1, 'errcode': -14})
+    client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(response)))
+    assert await client.send('peer', '回答', 'context') == ('unknown', 'ilink_delivery_unconfirmed')
+    assert len(calls) == 1 and calls[0]['msg']['context_token'] == 'context'
+    assert calls[0]['msg']['to_user_id'] == 'peer'
+    await client.close()
+
+
+async def test_ilink_merge_routes_only_back_to_ilink_and_redacts_context(service, tmp_path):
+    service.sources['ilink:peer'] = Source('ilink:peer', 'iLink 微信')
+    service.ilinks['default'] = type('Bot', (), {'send': AsyncMock(return_value=('sent', None))})()
+    service.history = MessageHistory(tmp_path / 'journal.jsonl', 'test-account')
+    for ident, text, token in [('a', '背景', 'older'), ('b', '回答。', 'new-context')]:
+        service.enqueue((ident, 'ilink:peer', dict(kind='文本', content=text,
+            sender='peer', origin='ilink', context_token=token)))
+    await service.handle(await service.next_event())
+    assert service.sender.calls == []
+    service.ilinks['default'].send.assert_awaited_once_with('peer', '回答', 'new-context')
+    assert service.adapter.calls[0][1].prompt == '背景\n\n回答。'
+    assert service.adapter.calls[0][1].transport_instructions == ""
+    assert service.sessions.get('ilink:peer') == 'test-thread'
+    assert 'new-context' not in (tmp_path / 'journal.jsonl').read_text(encoding='utf-8')
+    service.adapter.archive_session = AsyncMock()
+    service.enqueue(('reset', 'ilink:peer', dict(kind='文本', content='/new', sender='peer',
+        origin='ilink', context_token='reset-context')))
+    await service.reset_tasks['ilink:peer']
+    service.adapter.archive_session.assert_awaited_once_with('test-thread')
+    assert service.sessions.get('ilink:peer') is None
+    assert service.ilinks['default'].send.call_args.args[0] == 'peer'
+    assert service.sender.calls == []
+
+
+async def test_file_decrypt_preserves_display_name_without_path_traversal(tmp_path):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.padding import PKCS7
+    key = b'a' * 16
+    pad = PKCS7(128).padder(); padded = pad.update(b'file body') + pad.finalize()
+    enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor(); data = enc.update(padded) + enc.finalize()
+    client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda req: httpx.Response(200, content=data))))
+    result = await client.message_data(dict(from_user_id='peer', context_token='context', item_list=[
+        {'type': 4, 'file_item': {'file_name': '../../report.txt', 'media': {
+            'aes_key': base64.b64encode(key).decode(), 'encrypt_query_param': 'param'}}}]), 'event')
+    from pathlib import Path
+    path = Path(result['attachments'][0]['path'])
+    assert path.is_relative_to(tmp_path) and path.read_bytes() == b'file body'
+    assert result['attachments'][0]['name'] == 'report.txt'
+    await client.close()
+
+
+@pytest.mark.parametrize('url', ['http://ilinkai.weixin.qq.com', 'https://evil.test',
+    'https://ilinkai.weixin.qq.com@evil.test', 'https://ilinkai.weixin.qq.com.evil.test'])
+def test_credentials_only_go_to_ilink_host(url):
+    with pytest.raises(ValueError): checked_base(url)
+
+
+def test_accounts_store_separately_and_preserve_legacy_binding(tmp_path, monkeypatch):
+    from agent_bridge.relay import ilink
+    saved = {}
+    monkeypatch.setattr(ilink, 'save_login', lambda root, value: saved.update({str(root): value}))
+    first = ilink.store_account(tmp_path, CREDS)
+    second = ilink.store_account(tmp_path, {**CREDS, 'ilink_bot_id': 'bot2', 'bot_token': 'token2'})
+    assert first['account'] != second['account'] and len(saved) == 2
+    assert ilink.store_account(tmp_path, CREDS)['account'] == first['account']
+    (tmp_path / 'login.dpapi').touch()
+    monkeypatch.setattr(ilink, 'load_login', lambda root: CREDS)
+    legacy = ilink.store_account(tmp_path, CREDS)
+    assert legacy == {'account': 'default', 'peer': 'peer'}
+    assert ilink.conversation_id('default', 'peer') == 'ilink:peer'
+    assert ilink.conversation_id(first['account'], 'peer') != ilink.conversation_id(second['account'], 'peer')
+
+
+async def test_same_peer_on_two_accounts_has_independent_buffer_context_and_reply(service):
+    for account in ['first', 'second']:
+        user = f'ilink:{account}:peer'
+        service.sources[user] = Source(user, account, ilink_account=account)
+        service.ilinks[account] = type('Bot', (), {'send': AsyncMock(return_value=('sent', None))})()
+        service.enqueue((account, user, dict(kind='文本', content=account, sender='peer',
+            origin='ilink', context_token=account + '-context')))
+    assert len(service.private_buffers) == 2
+    for account in ['first', 'second']:
+        service.flush_private(f'ilink:{account}:peer')
+        await service.handle(await service.next_event())
+        service.ilinks[account].send.assert_awaited_once_with('peer', '回答', account + '-context')
+    assert [request.prompt for _, request in service.adapter.calls] == ['first', 'second']
+    assert service.adapter.created == ['ilink:first:peer', 'ilink:second:peer']
+    assert service.sender.calls == []
+
+
+async def test_one_account_failure_does_not_stop_other_accounts(service, monkeypatch):
+    from agent_bridge.relay import ilink
+    seen = []
+    class Client:
+        def __init__(self, root, account):
+            if account == 'bad': raise ValueError('expired')
+            self.credentials = {'ilink_bot_id': account}
+            self.account, self.root = account, root
+        async def receive(self, callback, allowed):
+            seen.append((self.account, self.root, allowed))
+    monkeypatch.setattr(ilink, 'ILinkClient', Client)
+    for account in ['bad', 'first', 'second']:
+        user = f'ilink:{account}:peer'
+        service.sources[user] = Source(user, account, ilink_account=account)
+    await service.start_ilinks()
+    await asyncio.gather(*service.ilink_tasks)
+    assert set(service.ilinks) == {'first', 'second'}
+    assert [allowed for _, _, allowed in seen] == [{'ilink:first:peer'}, {'ilink:second:peer'}]
+    assert seen[0][1] != seen[1][1]
+
+
+async def test_poll_emits_account_scoped_conversation(tmp_path):
+    requests = 0
+    def response(req):
+        nonlocal requests
+        requests += 1
+        if requests > 1: raise ConnectionError('stop')
+        return httpx.Response(200, json={'msgs': [dict(message_type=1, message_id=1,
+            from_user_id='peer', context_token='context', item_list=[])]})
+    client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(response)), account='first')
+    events = []
+    await client.receive(events.append, {'ilink:first:peer'})
+    assert len(events) == 1 and events[0][1] == 'ilink:first:peer'
+    await client.close()

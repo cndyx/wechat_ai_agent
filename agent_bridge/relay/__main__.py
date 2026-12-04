@@ -39,12 +39,17 @@ class InstanceLock:
 def main():
     parser = argparse.ArgumentParser(description="Personal WeChat read-only -> Codex -> WeCom group")
     parser.add_argument("--config", default="config.wecom.yaml")
-    parser.add_argument("action", choices=["check", "run"], default="check", nargs="?")
+    parser.add_argument("action", choices=["check", "run", "briefing"], default="check", nargs="?")
     args = parser.parse_args()
     try:
         settings = load(args.config)
         if args.action == "check":
             print("Configuration valid. No WeChat access, model call, or message sent.")
+            return 0
+        if args.action == 'briefing':
+            from .panel_control import PanelControl
+            PanelControl(args.config).request_briefing()
+            print('Daily briefing requested; the running relay will process it when idle.')
             return 0
         settings.state_dir.mkdir(parents=True, exist_ok=True)
         with InstanceLock(settings.state_dir / "relay.lock"):

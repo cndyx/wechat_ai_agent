@@ -66,7 +66,9 @@ def forward_text(app, image_reader=None):
 
 
 class MediaReader:
-    def __init__(self, db, root, downloader=None):
+    def __init__(self, db, root, downloader=None, forward_instructions=None):
+        from .settings import AddedPrompts
+        self.forward_instructions = AddedPrompts.forward_record if forward_instructions is None else forward_instructions
         self.db, self.root = db, Path(root).resolve()
         self.downloader = downloader
         self.keys = None
@@ -159,7 +161,16 @@ class MediaReader:
                     return '[图片：本地缓存不可用，未读取图片内容]', ()
                 attachment = self._attachment(path, directory, 'image')
                 return '[图片：已作为图片附件提供；使用本地最佳可用版本，可能是缩略图]', (attachment,)
-            app = xml_root(data['content']).find('appmsg')
+            root = xml_root(data['content'])
+            if kind == '位置':
+                location = root.find('location')
+                if location is None:
+                    return '[位置：缺少位置元数据，未读取]', ()
+                fields = [('名称', 'poiname'), ('地址', 'label'), ('纬度', 'x'), ('经度', 'y')]
+                lines = [f'{label}：{location.get(key).strip()}' for label, key in fields
+                         if location.get(key, '').strip()]
+                return ('[位置]\n' + '\n'.join(lines) if lines else '[位置：元数据为空，未读取]'), ()
+            app = root.find('appmsg')
             if app is None:
                 return '[文件/卡片：缺少元数据，正文未读取]', ()
             subtype = app.findtext('type')
@@ -195,14 +206,21 @@ class MediaReader:
                 except Exception as exc:
                     log.warning('Forward files unavailable: type=%s', type(exc).__name__)
                     notes.append('[记录内文件导出失败，正文未读取]')
-                return '\n'.join(notes + [text[:800], '[转发文字较长时请读取随附forward.txt；不要以摘要冒充完整记录]']), tuple(attachments)
+                return '\n'.join(notes + [text[:800], self.forward_instructions]), tuple(attachments)
             if subtype == '6':
                 path = self._downloader().download_file(user, data['local_id'], **args)
                 if not path:
                     return f'[文件：{title}；本地未下载或校验未通过，正文未读取]', ()
                 attachment = self._attachment(path, directory, 'file', title)
                 return f'[文件：{title}；已接收，提供本地路径供按需读取，尚未解析正文]', (attachment,)
-            return f'[卡片：{title}；类型{subtype}，正文未解析]', ()
+            lines = [f'[卡片：{title}；类型{subtype or "未知"}]']
+            for label, tag in [('说明', 'des'), ('内容', 'content'), ('链接', 'url')]:
+                value = (app.findtext(tag) or '').strip()
+                if value:
+                    lines.append(f'{label}：{value}')
+            if len(lines) == 1:
+                lines.append('[卡片未提供说明、内容或链接]')
+            return '\n'.join(lines), ()
         except Exception as exc:
             log.warning('Media unavailable: id=%s type=%s', event_id[:12], type(exc).__name__)
             return f'[{kind}：已收到，但读取失败，正文未提供]', ()
