@@ -14,4 +14,3 @@ def split_text(text: str, limit: int = 1800) -> list[str]:
     if current:
         parts.append("".join(current))
     return parts or ["（无文字结果）"]
-
