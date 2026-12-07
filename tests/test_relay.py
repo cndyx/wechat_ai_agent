@@ -158,8 +158,16 @@ def service(config):
     return service
 
 
-def event(service, **changes):
+def personal_event(service, **changes):
     return accept(raw(**changes), service.sources, service.self_id, service.settings.account)
+
+
+def event(service, **changes):
+    # Shared worker contracts use a replying transport. Database ingress is tested
+    # with personal_event and must never trigger a model response on its own.
+    value = personal_event(service, **changes)
+    value[2].update(origin='wecom_private', reply_target='test-group')
+    return value
 
 
 async def test_direct_reply_and_persistent_session(service):
@@ -213,11 +221,10 @@ async def test_receive_handoff_is_memory_only(service):
     service.loop = asyncio.get_running_loop()
     service.ingest(raw(), None)
     await asyncio.sleep(0)
-    received = service.private_buffers["wxid_test"][0]
-    assert service.pending.empty()
-    service.clear_private("wxid_test")
+    received = await service.next_event()
+    assert service.pending.empty() and not service.private_buffers
     assert received[2].pop("received_at") > 0
-    assert received == event(service)
+    assert received == personal_event(service)
     assert not service.settings.state_dir.exists()
 
 
@@ -252,9 +259,8 @@ async def test_listener_startup_handoff_and_shutdown(service, monkeypatch):
     module.Listener = Listener
     monkeypatch.setitem(sys.modules, "wechatauto.db", module)
     async def handle(received):
-        received = received[2]["batch"][0]
         received[2].pop("received_at")
-        assert received == event(service)
+        assert received == personal_event(service)
         handled.set()
     async def close():
         seen.append("closed")

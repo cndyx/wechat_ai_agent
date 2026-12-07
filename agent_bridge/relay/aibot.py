@@ -1,4 +1,4 @@
-"""Thin official SDK adapter. No message retry or recovery."""
+"""Thin official SDK adapter with connection-only reconnects; no message retries."""
 from __future__ import annotations
 
 import asyncio
@@ -31,6 +31,8 @@ class BotSender:
         self.client = client
         self.ready = False
         self.auth = None
+        self.reconnect_task = None
+        self.closed = False
         self.client.on("authenticated", self._authenticated)
         self.client.on("error", self._error)
         self.client.on("disconnected", self._disconnected)
@@ -48,7 +50,19 @@ class BotSender:
 
     def _disconnected(self, *args):
         self.ready = False
-        log.error("WeCom bot disconnected; restart manually")
+        if not self.closed:
+            log.warning("WeCom bot disconnected; reconnecting every 30s")
+            if self.reconnect_task is None or self.reconnect_task.done():
+                self.reconnect_task = asyncio.create_task(self._reconnect())
+
+    async def _reconnect(self):
+        while not self.closed and not self.ready:
+            await asyncio.sleep(30)
+            if self.closed: return
+            try:
+                await self.start()
+            except Exception as exc:
+                log.warning('WeCom reconnect failed: type=%s; retry in 30s', type(exc).__name__)
 
     async def start(self):
         self.auth = asyncio.get_running_loop().create_future()
@@ -56,7 +70,8 @@ class BotSender:
             await asyncio.wait_for(self.client.connect(), 20)
             await asyncio.wait_for(self.auth, 15)
         except BaseException:
-            self.close()
+            self.ready = False
+            self.client.disconnect()
             if self.auth.done() and not self.auth.cancelled():
                 self.auth.exception()
             raise
@@ -79,6 +94,9 @@ class BotSender:
         return ("sent", None) if code == 0 else ("failed", f"wecom_{code}")
 
     def close(self):
+        self.closed = True
+        if self.reconnect_task is not None:
+            self.reconnect_task.cancel()
         self.ready = False
         self.client.disconnect()
 
@@ -103,6 +121,10 @@ def quoted_instruction(frame, chat_id):
     if not all(isinstance(value, str) and value.strip() for value in (quoted, content, sender, msgid)):
         return None
     header = re.match(r'^来源[：:]\s*([^\r\n]+)\r?\n任务[：:]\s*([0-9a-f]{12})\s*(?:\r?\n|$)', quoted.strip())
+    daily_header = re.match(r'^每日简报(?:（未完成）|助手)?\r?\n任务[：:]\s*([0-9a-f]{12})\s*(?:\r?\n|$)', quoted.strip())
+    if daily_header and re.search(r'(?:^|\s)@\S+', content) and not re.fullmatch(r'(?:@\S+\s*)+', content.strip()):
+        return dict(briefing_request=True, quoted_task=daily_header[1], quoted=quoted,
+                    content=content.strip(), sender=sender, msgid=msgid)
     if not header or re.fullmatch(r'(?:@\S+\s*)+', content.strip()):
         return None
     return dict(label=header[1].strip(), quoted_task=header[2], quoted=quoted,

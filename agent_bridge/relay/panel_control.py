@@ -47,6 +47,8 @@ class PanelControl:
     def __init__(self, config):
         self.config = Path(config).resolve()
         self.root = Path(__file__).resolve().parents[2]
+        from .health import Outages
+        self.service_outages = Outages()
 
     def read(self):
         value = yaml.safe_load(self.config.read_text(encoding='utf-8'))
@@ -152,12 +154,14 @@ class PanelControl:
         if self.processes():
             return
         settings.state_dir.mkdir(parents=True, exist_ok=True)
+        (settings.state_dir / 'service.expected').touch()
         with (settings.state_dir / 'relay.stdout.log').open('ab') as out, (settings.state_dir / 'relay.stderr.log').open('ab') as err:
             subprocess.Popen([python_executable(), '-u', '-m', 'agent_bridge.relay', '--config', str(self.config), 'run'],
                 cwd=self.root, env=self.environment(), stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
 
     def stop(self):
+        (self.settings().state_dir / 'service.expected').unlink(missing_ok=True)
         processes = self.processes()
         for process in processes:
             try:
@@ -259,6 +263,15 @@ class PanelControl:
         log = self.tail()
         state = '已停止'
         recent = ''
+        import time
+        expected = (self.settings().state_dir / 'service.expected').exists()
+        due = self.service_outages.observe({'Bridge 服务进程': bool(processes) or not expected}, time.monotonic())
+        if due:
+            from .health import local_alert
+            local_alert('Bridge 报警：服务进程异常退出已超过 30 分钟，请重新启动服务。')
+            self.service_outages.notified.update(due)
+        if expected and not processes:
+            state = '服务异常退出'
         if processes:
             started = min(p.create_time() for p in processes)
             mark = datetime.fromtimestamp(started).strftime('%Y-%m-%d %H:%M:%S')
@@ -266,7 +279,19 @@ class PanelControl:
             state = '启动中'
             if 'Relay ready:' in recent:
                 state = '监听中'
-            if 'WeCom bot disconnected' in recent:
-                state = '企微连接断开，请重启'
-        return {'state': state, 'running': bool(processes), 'log': log, 'recent': recent,
+            disconnected = set()
+            for line in recent.splitlines():
+                if 'WeCom bot disconnected' in line or 'WeCom reconnect failed:' in line:
+                    disconnected.add('企微')
+                elif 'WeCom bot authenticated' in line:
+                    disconnected.discard('企微')
+                for marker, offline in [('iLink disconnected:', True), ('iLink listener stopped:', True), ('iLink ready:', False)]:
+                    if marker in line and 'account=' in line:
+                        account = 'iLink ' + line.split('account=', 1)[1].split()[0]
+                        if offline: disconnected.add(account)
+                        else: disconnected.discard(account)
+            if disconnected:
+                state = '连接异常：' + '、'.join(sorted(disconnected))
+        private_outlets = {s.conversation: s.reply_to for s in self.settings().sources if s.reply_to}
+        return {'private_outlets': private_outlets, 'state': state, 'running': bool(processes), 'log': log, 'recent': recent,
                 'bindings': self.bindings(), 'briefing': self.briefing_state()}

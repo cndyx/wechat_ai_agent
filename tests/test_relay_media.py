@@ -136,14 +136,16 @@ def test_forward_wrong_digest_is_not_substituted(tmp_path):
 
 
 async def test_location_and_request_are_merged_into_model_input(service, tmp_path):
+    from agent_bridge.relay.settings import Source
+    service.sources['test@chatroom'] = Source('test@chatroom', '测试群', prefix='/ai')
     service.media = MediaReader(None, tmp_path)
     location = '<msg><location poiname="测试园区" label="测试路158号" x="30.22" y="120.32"/></msg>'
-    for i, kind, content in [(1, '位置', location), (2, '文本', '这是办公室地址。')]:
-        incoming = accept(raw(username='wxid_test', local_id=i, type=kind, content=content),
+    for i, kind, content in [(1, '位置', location), (2, '文本', '/ai 这是办公室地址。')]:
+        incoming = accept(raw(username='test@chatroom', local_id=i, type=kind, content=content),
                           service.sources, service.self_id, service.settings.account)
         assert incoming is not None
         service.enqueue(incoming)
-    await service.handle(await service.next_event())
+        await service.handle(await service.next_event())
     assert len(service.adapter.calls) == 1
     prompt = service.adapter.calls[0][1].prompt
     for value in ['名称：测试园区', '地址：测试路158号', '纬度：30.22', '经度：120.32', '这是办公室地址。']:

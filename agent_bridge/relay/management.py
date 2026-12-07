@@ -1,4 +1,4 @@
-"""Small, explicit WeCom commands over the relay's existing source configuration."""
+"""Small, explicit WeCom and iLink commands over the relay's existing source configuration."""
 import asyncio
 from dataclasses import asdict, replace
 import hashlib
@@ -14,8 +14,8 @@ HELP = '''指令菜单
 /status 运行状态；引用来源消息可查看对应会话
 /sources 来源列表
 /groups 已发现的群
-/whoami 当前企微账号与绑定
-/bind 姓名或个人微信ID（机器人私聊中绑定本人账号）
+/whoami 当前账号与绑定
+/bind 获取绑定指令；复制到个人微信私聊中发送
 引用新群通知或来源回复后：
 /enable 接入群聊
 /prompt 查看提示词；/prompt set 内容 设置；/prompt default 恢复默认
@@ -30,6 +30,7 @@ def save_source(service, source):
         raw = yaml.safe_load(path.read_text(encoding='utf-8'))
         items = raw.setdefault('sources', [])
         item = {k: v for k, v in asdict(source).items() if v not in ('', None)}
+        if 'group_prefix' in raw: item.pop('prefix', None)
         for i, old in enumerate(items):
             if old['conversation'] == source.conversation:
                 items[i] = item
@@ -40,6 +41,19 @@ def save_source(service, source):
         temp.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding='utf-8')
         temp.replace(path)
     service.sources[source.conversation] = source
+
+
+def bind_personal(service, user, content):
+    parts = content.split()
+    if len(parts) != 2:
+        raise ValueError('用法：/bind 完整的iLink会话ID')
+    target = parts[1]
+    if target not in service.sources or not target.startswith('ilink:'):
+        raise ValueError('未找到此 iLink 来源，请从 iLink 的 /bind 回复中复制完整指令')
+    source = service.sources.get(user)
+    if source is None or not user.startswith('wxid_'):
+        raise ValueError('请在已接入的个人微信私聊中绑定')
+    save_source(service, replace(source, reply_to=target))
 
 
 def quote_target(service, body):
@@ -88,7 +102,7 @@ async def command(service, event):
     event_id, user, data = event
     # Accept a newline after /prompt as well.
     pieces = data['content'].split(maxsplit=1)
-    name, argument = pieces[0], pieces[1] if len(pieces) > 1 else ''
+    name, argument = (pieces[0] if pieces else ''), pieces[1] if len(pieces) > 1 else ''
     source = service.sources.get(user)
     try:
         if name == '/help': result = HELP
@@ -98,27 +112,27 @@ async def command(service, event):
             result = '\n\n'.join(f'群：{label}\n来源ID：{u}\n状态：{"已接入" if u in service.sources else "待接入"}'
                                   for u, label in service.discovered_groups.items()) or '尚未发现群'
         elif name == '/whoami':
-            names = [p['name'] for p in service.accounts.read() if p.get('wecom_userid') == data['sender']]
-            result = f"企微 userid：{data['sender']}\n绑定：{', '.join(names) or '尚未绑定'}"
+            bound = [s.label for s in service.sources.values() if s.reply_to == user]
+            result = f"账号：{user}\n绑定来源：{', '.join(bound) or '尚未绑定'}"
         elif name == '/bind':
-            if data['origin'] != 'wecom_private': raise ValueError('请在机器人私聊中使用 /bind 姓名或个人微信ID')
-            person = service.accounts.bind(argument, data['sender'])
-            wxid = person['wechat_id']
-            if wxid not in service.sources:
-                save_source(service, Source(wxid, person['name']))
-                if service.listener: service.listener.add_listener(wxid, service.ingest)
-            result = f"已绑定 {person['name']}：个人微信消息的回复将发送到你的企微私聊。"
+            if data['origin'] != 'ilink':
+                raise ValueError('请先在 iLink 中发送 /bind，再将返回的指令发送到已接入的个人微信私聊。')
+            result = f'请在已接入的个人微信私聊中发送：\n/bind {user}\n发送后在这里使用 /status 查看绑定结果。'
         elif name == '/status':
             result = ('监听运行中；正在处理：' + (service.active_user or '无')) if not source else (
                 f'来源：{source.label}\n来源ID：{user}\nCodex：{service.sessions.get(user) or source.session_id or "尚未创建"}\n'
                 f'提示词：{"独立" if source.instructions.strip() else "群聊默认" if user.endswith("@chatroom") else "私聊默认"}')
+            if data.get('origin') == 'ilink':
+                bound = [s for s in service.sources.values() if s.conversation.startswith('wxid_') and s.reply_to == user]
+                count = sum(len(service.personal_context.get(s.conversation, [])) for s in bound)
+                result += ('\n绑定来源：' + '、'.join(s.label for s in bound) + f'\n个人微信背景：{count} 条待提交') if bound else '\n尚未绑定个人微信，请发送 /bind。'
         elif name == '/enable':
             if user not in service.discovered_groups: raise ValueError('请引用新群通知后发送 /enable')
             if not source:
-                source = Source(user, service.discovered_groups[user], prefix='/ai')
+                source = Source(user, service.discovered_groups[user], prefix=service.settings.group_prefix)
                 save_source(service, source)
                 if service.listener: service.listener.add_listener(user, service.ingest)
-            result = f'已接入：{source.label}\n来源ID：{user}\n普通消息作为背景，/ai 立即请求，静默3分钟后处理。'
+            result = f'已接入：{source.label}\n来源ID：{user}\n普通消息作为背景，{source.prefix} 立即请求，静默3分钟后处理。'
         elif name == '/prompt':
             value = None
             if argument:
@@ -130,7 +144,7 @@ async def command(service, event):
                 else:
                     raise ValueError('用法：/prompt 查看；/prompt set 内容 设置；/prompt default 恢复默认。<DP> 为公司私聊默认，<DPG> 为群聊默认，<GPT> 为通用助手。')
             if not source and user in service.discovered_groups and value is not None:
-                source = Source(user, service.discovered_groups[user], prefix='/ai')
+                source = Source(user, service.discovered_groups[user], prefix=service.settings.group_prefix)
                 save_source(service, source)
                 if service.listener: service.listener.add_listener(user, service.ingest)
             if not source: raise ValueError('请引用新群通知或来源回复后使用 /prompt')
@@ -151,7 +165,7 @@ async def command(service, event):
         else: result = '未知指令。发送 /help 查看菜单。'
     except ValueError as exc:
         result = str(exc)
-    await service.deliver(result, '', event_id, target=data.get('reply_target', ''))
+    await service.send_reply(result, '', event_id, user, data, source)
 
 
 async def discover(service, db):

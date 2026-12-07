@@ -33,7 +33,6 @@ async def test_configured_group_additions_reach_model_and_can_be_empty(service):
     assert '业务消息' in request.prompt and '当前请求' in request.prompt
     assert request.transport_instructions == '\n群默认 明确'
     service.settings = replace(service.settings, added_prompts=AddedPrompts(group_explicit=''))
-    service.last_send = None
     await service.handle(group_event(service, '/ai 再问'))
     assert service.adapter.calls[-1][1].transport_instructions == ''
 
@@ -68,6 +67,7 @@ def test_added_prompts_panel_roundtrip_and_empty_value(config, monkeypatch):
         panel.populate(raw)
         assert panel.form_data() == raw
         assert len(panel.added_editors) == 10
+        assert 'group_idle' not in panel.added_editors
     finally:
         panel.quitting = True; panel.dirty = False; panel.close()
 

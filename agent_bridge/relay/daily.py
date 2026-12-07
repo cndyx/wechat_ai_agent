@@ -86,9 +86,13 @@ class DailyBriefing:
         return result
 
     async def respond(self, event_id, data):
+        content = data['content']
+        if data.get('quoted'):
+            content = (self.settings.added('wecom_followup', 'daily-briefing') + '\n'
+                       + json.dumps({'引用回复': data['quoted'], '本次明确要求': content}, ensure_ascii=False))
         prompt = (f'本 bridge 消息记录：{self.settings.state_dir / "messages.jsonl"}\n'
             f'其他 bridge 消息记录：{json.dumps([str(p) for p in self.options.additional_histories], ensure_ascii=False)}\n'
-            '本次请求：\n' + data['content'])
+            '本次请求：\n' + content)
         result = await self.run_request(prompt, event_id, data['sender'],
             self.settings.added('daily_chat', 'daily-briefing'))
         text = CodexParser().parse_final(result).text.strip()

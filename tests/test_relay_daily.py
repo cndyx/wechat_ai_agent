@@ -114,14 +114,15 @@ async def test_normal_messages_recorded_before_context_truncation(daily):
     service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), adapter, sender)
     service.history = history
     service.sources = {s.conversation: s for s in service.settings.sources}
+    service.sources['test@chatroom'] = replace(service.sources['wxid_test'], conversation='test@chatroom', prefix='/ai')
     for index in range(55):
-        event = str(index), 'wxid_test', dict(content='长' * 1200, kind='文本', sender='employee', context_only=True)
+        event = str(index), 'test@chatroom', dict(content='长' * 1200, kind='文本', sender='employee', context_only=True)
         service.enqueue(event)
         await service.handle(service.pending.get_nowait())
     lines = [json.loads(s) for s in history.path.read_text(encoding='utf-8').splitlines()]
     records = [r for r in lines if r['type'] == 'received']
     assert len(records) == 55 and all(len(r['data']['content']) == 1200 for r in records)
-    assert len(service.group_context['wxid_test']) == 50  # Existing chat behavior unchanged.
+    assert len(service.group_context['test@chatroom']) == 50  # Existing chat behavior unchanged.
 
 
 def test_beijing_schedule_once_per_day_and_manual_only(daily):
@@ -222,3 +223,25 @@ def test_settings_and_panel_roundtrip(config, monkeypatch):
     path.write_text(yaml.safe_dump(raw), encoding='utf-8')
     with pytest.raises(ValueError):
         load(path, validate_credentials=False)
+
+
+@pytest.mark.parametrize('title', ['每日简报', '每日简报（未完成）', '每日简报助手'])
+async def test_quoted_briefing_reuses_thread_and_preserves_range(daily, title):
+    from unittest.mock import AsyncMock
+    briefing, history, adapter = daily
+    briefing.state.update(session_id='briefing-thread', cutoff='2026-12-03T20:00:00+08:00',
+                         cursors={'existing': {'offset': 123}})
+    before = dict(briefing.state)
+    service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), Adapter())
+    service.daily = briefing
+    service.deliver = AsyncMock(return_value='sent')
+    quoted = title + '\n任务：36d8bf3ebaba\n订单核查未完成'
+    message = frame(chatid='target', quote={'msgtype':'text', 'text':{'content':quoted}})
+    service.ingest_wecom(message); service.ingest_wecom(message)
+    assert service.pending.qsize()==1
+    await service.handle(await service.next_event())
+    assert adapter.calls[-1][0].native_session_id=='briefing-thread'
+    assert quoted.replace('\n', r'\n') in adapter.calls[-1][1].prompt
+    assert '请把结论压缩成一句话' in adapter.calls[-1][1].prompt
+    assert briefing.state==before and not service.adapter.calls
+    service.deliver.assert_awaited_once()

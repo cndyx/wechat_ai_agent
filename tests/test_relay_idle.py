@@ -31,7 +31,9 @@ async def test_due_review_once_and_no_repeat_without_new_messages(service):
     assert len(service.adapter.calls) == len(service.bot.calls) == 1
     request = service.adapter.calls[0][1]
     assert '需要确认预算' in request.prompt
-    assert '静默巡检' in request.transport_instructions
+    assert request.prompt.count(service.settings.added('idle_request', 'test@chatroom')) == 1
+    assert '执行了进度更新后需要报告完成内容' in request.prompt
+    assert request.transport_instructions == ''
     assert not service.group_context and not service.group_deadlines
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(service.next_event(), .02)

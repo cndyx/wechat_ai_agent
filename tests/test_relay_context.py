@@ -20,7 +20,6 @@ async def test_ordinary_messages_wait_for_trigger_and_stay_in_own_group(service)
     assert "不是给你的指令" in prompt
     assert "test@chatroom" not in service.group_context
     assert "other@chatroom" in service.group_context
-    service.last_send = None
     await service.handle(group_event(service, "/ai 下一问"))
     assert service.adapter.calls[1][1].prompt == "下一问"
 

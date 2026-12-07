@@ -56,7 +56,6 @@ async def test_reset_archives_and_clears_pinned_id_and_background(service, confi
     assert not service.group_context and not service.group_deadlines
     assert load(path).sources[0].session_id is None
     assert not service.adapter.calls
-    service.last_send = None
     await service.handle(event(service, content='新问题', local_id=2))
     assert service.adapter.created == ['wxid_test']
 
@@ -94,14 +93,14 @@ def test_panel_roundtrip_independent_prompts(config, monkeypatch):
     monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
     window = RelayPanel(config[0])
     try:
-        window.sources.item(0, 5).setText('<default promot>\n来源专属')
+        window.sources.item(0, 4).setText('<default promot>\n来源专属')
         window.daily_enabled.setChecked(True)
         window.daily_instructions.setPlainText('简报专属')
         result = window.form_data()
         assert result['sources'][0]['instructions'] == '<default promot>\n来源专属'
         assert result['daily_briefing']['instructions'] == '简报专属'
         window.populate(result)
-        assert window.sources.item(0, 5).text() == '<default promot>\n来源专属'
+        assert window.sources.item(0, 4).text() == '<default promot>\n来源专属'
         assert window.daily_instructions.toPlainText() == '简报专属'
     finally:
         window.dirty = False; window.close()

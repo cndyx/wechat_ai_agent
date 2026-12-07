@@ -46,7 +46,7 @@ def test_add_two_ilink_accounts_and_relogin_does_not_duplicate_source(config, mo
         before = window.sources.rowCount()
         window.accept_ilink_login('first', 'peer')
         window.accept_ilink_login('second', 'peer')
-        window.sources.item(before, 5).setText('独立提示词')
+        window.sources.item(before, 4).setText('独立提示词')
         window.accept_ilink_login('first', 'peer')
         assert window.sources.rowCount() == before + 2
         saved = window.form_data()
@@ -166,13 +166,13 @@ def test_panel_roundtrip_and_status_do_not_dirty_form(config, monkeypatch):
         assert value['personal_wechat_send'] is False
         window.show_status(dict(state='监听中', running=True, log='', view='', bindings={'wxid_test': 'session'}))
         assert not window.dirty
-        assert window.sources.item(0, 4).text() == 'session'
+        assert window.sources.item(0, 3).text() == 'session'
         assert not window.start_button.isEnabled() and window.stop_button.isEnabled()
         window.chat_id.setText('target')
         value = window.form_data()
         assert 'webhook_env' not in value['sources'][0]
         assert value['aibot']['chat_id'] == 'target'
-        assert window.sources.columnCount() == 6
+        assert window.sources.columnCount() == 5
         assert window.dirty
         window.instructions.setPlainText('简短回复')
         assert window.form_data()['instructions'] == '简短回复'
@@ -232,3 +232,38 @@ def test_private_defaults_and_account_mapping_survive_panel_roundtrip(config, mo
         assert window.form_data() == value
     finally:
         window.quitting = True; window.dirty = False; window.close()
+
+
+def test_source_move_session_display_and_global_prefix(config, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
+    window = RelayPanel(config[0]); window.timer.stop()
+    try:
+        window.add_source(dict(conversation='123@chatroom', label='群', prefix='/old'))
+        window.add_source(dict(conversation='ilink:a:peer', label='iLink', ilink_account='a', instructions='<GPT>'))
+        before = window.form_data()['sources']
+        window.move_source(-1)
+        assert window.form_data()['sources'] == [before[0], before[2], before[1]]
+        window.move_source(1)
+        assert window.form_data()['sources'] == before
+        window.group_prefix.setText('/ask')
+        snap = dict(state='监听中', running=True, log='', view='', bindings={'wxid_test': 'actual'})
+        window.show_status(snap)
+        assert window.sources.item(0, 3).text() == 'actual'
+        assert 'session_id' not in window.form_data()['sources'][0]
+        window.sources.item(0, 3).setText('replacement')
+        window.show_status(snap)
+        assert window.form_data()['sources'][0]['session_id'] == 'replacement'
+        assert window.sources.item(1, 2).text() == 'wecom:test-group'
+        assert window.sources.item(2, 2).text() == 'ilink:a:peer'
+        window.sources.item(0, 2).setText('ilink:a:peer')
+        window.show_status(snap)
+        raw = window.form_data()
+        assert raw['sources'][0]['reply_to']=='ilink:a:peer'
+        assert all('prefix' not in s for s in raw['sources'])
+        loaded = window.control.validate(raw)
+        assert [s.prefix for s in loaded.sources] == ['', '/ask', '']
+        window.populate(raw)
+        assert window.form_data() == raw
+    finally:
+        window.dirty = False; window.close()

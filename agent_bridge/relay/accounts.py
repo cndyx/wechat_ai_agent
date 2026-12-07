@@ -15,7 +15,7 @@ class Accounts:
         if not isinstance(data, dict) or not isinstance(data.get('people'), list):
             raise ValueError('账号表需要 people 列表')
         people = data['people']
-        seen_wx, seen_wc = set(), set()
+        seen_wx, seen_wc, seen_ilink = set(), set(), set()
         for p in people:
             if not isinstance(p, dict) or not isinstance(p.get('name'), str):
                 raise ValueError('账号表每人需要 name')
@@ -26,34 +26,10 @@ class Accounts:
                 raise ValueError('个人微信账号无效或重复')
             if wc and (not re.fullmatch(r'[\w.\-]+', wc) or wc in seen_wc):
                 raise ValueError('企业微信 userid 无效或重复；不可使用 @openim 标识')
+            ilink = p.get('ilink_conversation', '')
+            if not isinstance(ilink, str) or (ilink and (not re.fullmatch(r'ilink:\S+', ilink) or ilink in seen_ilink)):
+                raise ValueError('iLink 会话标识无效或重复')
+            if ilink: seen_ilink.add(ilink)
             if wx: seen_wx.add(wx)
             if wc: seen_wc.add(wc)
         return people
-
-    def destination(self, wechat_id):
-        return next((p.get('wecom_userid', '') for p in self.read()
-                     if p.get('wechat_id') == wechat_id), '')
-
-    def bind(self, identifier, userid):
-        if not self.path:
-            raise ValueError('请先在面板设置公司账号表路径')
-        people = self.read()
-        matches = [p for p in people if identifier in (p['name'], p.get('wechat_id'))]
-        if len(matches) != 1:
-            raise ValueError('请提供账号表内唯一的姓名或个人微信 ID')
-        person = matches[0]
-        if not person.get('wechat_id'):
-            raise ValueError('此员工尚未登记个人微信 ID')
-        if person.get('wecom_userid') not in ('', None, userid):
-            raise ValueError('此员工已有其他企微账号，请在面板核对账号表后修改')
-        if any(p is not person and p.get('wecom_userid') == userid for p in people):
-            raise ValueError('此企微账号已绑定其他员工')
-        if not re.fullmatch(r'[\w.\-]+', userid):
-            raise ValueError('无效的企微 userid')
-        person['wecom_userid'] = userid
-        person['binding_source'] = '企微机器人私聊 /bind 自主绑定'
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_suffix('.yaml.tmp')
-        temp.write_text(yaml.safe_dump({'people': people}, allow_unicode=True, sort_keys=False), encoding='utf-8')
-        temp.replace(self.path)
-        return person

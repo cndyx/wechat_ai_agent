@@ -102,3 +102,37 @@ async def test_negative_sdk_ack_keeps_only_error_code():
     assert await sender.send('test', 'employee') == ('failed', 'wecom_846607')
     assert len(client.calls) == 1
     sender.close()
+
+
+async def test_reconnect_recovers_after_failed_attempt_without_resending(monkeypatch):
+    import asyncio
+    from agent_bridge.relay import aibot
+    client = Client(ack={'errcode': 0})
+    sender = BotSender(BotSettings('group'), client)
+    await sender.start()
+    delays = []
+    async def delay(seconds):
+        delays.append(seconds)
+        client.error = RuntimeError('offline') if len(delays) == 1 else None
+    monkeypatch.setattr(aibot.asyncio, 'sleep', delay)
+    client.events['disconnected']('offline')
+    task = sender.reconnect_task
+    client.events['disconnected']('again')
+    assert sender.reconnect_task is task
+    await task
+    assert delays == [30, 30] and sender.ready
+    assert client.calls == []
+    sender.close()
+    client.events['disconnected']('shutdown')
+    assert sender.reconnect_task is task
+
+
+async def test_close_cancels_pending_reconnect():
+    import asyncio
+    sender = BotSender(BotSettings('group'), Client())
+    await sender.start()
+    sender.client.events['disconnected']('offline')
+    task = sender.reconnect_task
+    sender.close()
+    await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()

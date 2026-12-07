@@ -132,6 +132,11 @@ class ILinkClient:
                     result = await self.post('getupdates', {'get_updates_buf': self.cursor}, timeout=40)
                 except httpx.ReadTimeout:
                     continue  # A completed long poll can return no data.
+                except (httpx.HTTPError, ConnectionError) as exc:
+                    self.ready = False
+                    log.warning('iLink disconnected: account=%s type=%s; reconnect in 30s', self.account, type(exc).__name__)
+                    await asyncio.sleep(30)
+                    continue
                 if not self.ready:
                     self.ready = True
                     log.info('iLink ready: account=%s private replies enabled', self.account)

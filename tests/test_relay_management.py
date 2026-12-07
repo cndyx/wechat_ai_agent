@@ -11,7 +11,7 @@ from agent_bridge.relay.accounts import Accounts
 from agent_bridge.relay.aibot import BotSender
 from agent_bridge.relay.management import command, discover, incoming
 from agent_bridge.relay.settings import BotSettings, Source
-from tests.test_relay import config, service, event
+from tests.test_relay import config, service, event, personal_event
 from tests.test_relay_aibot import Client
 from tests.test_relay_followup import frame
 
@@ -41,24 +41,14 @@ async def test_wecom_private_auto_source_merge_and_reply_to_sender(service, tmp_
     assert service.sessions.get('wecom:operator') == 'test-thread'
 
 
-async def test_wechat_private_routes_to_mapping_and_never_group_when_missing(service, tmp_path):
+async def test_wechat_private_waits_for_ilink_and_never_replies(service, tmp_path):
     path = setup(service, tmp_path)
-    await service.handle(event(service))
-    assert service.bot.client.calls[0][0] == 'employee'
+    await service.handle(personal_event(service))
+    assert not service.adapter.calls and not service.bot.client.calls
     path.write_text('people: []', encoding='utf-8')
-    await service.handle(event(service, local_id=2))
-    assert len(service.bot.client.calls) == 1
-
-
-async def test_self_bind_validates_known_identity_and_conflicts(service, tmp_path):
-    path = setup(service, tmp_path)
-    data = yaml.safe_load(path.read_text())
-    data['people'][0]['wecom_userid'] = ''
-    path.write_text(yaml.safe_dump(data), encoding='utf-8')
-    service.accounts.bind('wxid_test', 'new-user')
-    assert service.accounts.destination('wxid_test') == 'new-user'
-    with pytest.raises(ValueError): service.accounts.bind('wxid_test', 'other-user')
-    with pytest.raises(ValueError): service.accounts.bind('unknown', 'other-user')
+    await service.handle(personal_event(service, local_id=2))
+    assert len(service.personal_context['wxid_test']) == 2
+    assert not service.bot.client.calls
 
 
 async def test_quoted_new_group_prompt_persists_and_enables_without_model(service, tmp_path):

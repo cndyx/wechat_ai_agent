@@ -24,12 +24,13 @@ async def test_poll_filters_source_and_self_deduplicates_and_saves_cursor(tmp_pa
         nonlocal count
         assert req.headers['Authorization'] == 'Bearer secret-token'
         count += 1
-        if count > 1: raise ConnectionError('stop')
+        if count > 1: raise asyncio.CancelledError()
         return httpx.Response(200, json={'ret': 0, 'get_updates_buf': 'cursor',
             'msgs': [dict(msg, from_user_id='other'), dict(msg, message_type=2), msg, msg]})
     client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(response)))
     events = []
-    await client.receive(events.append, {'ilink:peer'})
+    with pytest.raises(asyncio.CancelledError):
+        await client.receive(events.append, {'ilink:peer'})
     await client.close()
     assert len(events) == 1 and events[0][1] == 'ilink:peer'
     assert events[0][2]['content'] == '你好。'
@@ -156,11 +157,38 @@ async def test_poll_emits_account_scoped_conversation(tmp_path):
     def response(req):
         nonlocal requests
         requests += 1
-        if requests > 1: raise ConnectionError('stop')
+        if requests > 1: raise asyncio.CancelledError()
         return httpx.Response(200, json={'msgs': [dict(message_type=1, message_id=1,
             from_user_id='peer', context_token='context', item_list=[])]})
     client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(response)), account='first')
     events = []
-    await client.receive(events.append, {'ilink:first:peer'})
+    with pytest.raises(asyncio.CancelledError):
+        await client.receive(events.append, {'ilink:first:peer'})
     assert len(events) == 1 and events[0][1] == 'ilink:first:peer'
     await client.close()
+
+
+async def test_poll_reconnect_preserves_cursor_and_can_cancel(tmp_path, monkeypatch):
+    from agent_bridge.relay import ilink
+    client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient())
+    client.cursor = 'existing-cursor'
+    client.ready = True
+    client.post = AsyncMock(side_effect=[httpx.ReadError('offline'),
+        {'get_updates_buf': 'next-cursor', 'msgs': []}])
+    waits = []
+    async def delay(seconds):
+        waits.append(seconds)
+        if seconds == 30:
+            assert not client.ready
+        else:
+            raise asyncio.CancelledError()
+    monkeypatch.setattr(ilink.asyncio, 'sleep', delay)
+    events = []
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await client.receive(events.append, {'ilink:peer'})
+        assert waits == [30, .2]
+        assert client.post.call_args_list[1].args[1] == {'get_updates_buf': 'existing-cursor'}
+        assert client.cursor == 'next-cursor' and not client.ready and not events
+    finally:
+        await client.close()

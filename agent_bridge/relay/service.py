@@ -100,7 +100,7 @@ class Service:
         self.self_id = ""
         self.loop = None
         self.pending = asyncio.Queue()
-        self.last_send = None
+        self.personal_context = {}
         self.private_buffers = {}
         self.private_timers = {}
         self.group_context = {}
@@ -120,6 +120,9 @@ class Service:
         self.listener = None
         self.discovered_groups = {}
         self.discovery_task = None
+        from .health import HealthMonitor
+        self.health = HealthMonitor(self)
+        self.health_task = None
 
 
     def adapter_for(self, user):
@@ -131,6 +134,10 @@ class Service:
                 model=self.settings.model, sandbox='full-access', approval_mode='never',
                 base_instructions=self.settings.effective_for(user, source.instructions)))
         return self.source_adapters[user]
+
+    @staticmethod
+    def is_personal(user, data):
+        return user.startswith('wxid_') and not data.get('origin')
 
     @staticmethod
     def is_reset(data):
@@ -201,11 +208,22 @@ class Service:
         self.pending.put_nowait((event_id, user, data))
 
     def enqueue(self, event):
+        self.health.remember(event)
         source = self.sources.get(event[1])
         self.record('received', event_id=event[0], conversation=event[1],
                     label=source.label if source else event[1],
                     data={k: v for k, v in event[2].items() if k != 'context_token'})
         event[2]["received_at"] = asyncio.get_running_loop().time()
+        user, data = event[1], event[2]
+        if self.is_personal(user, data):
+            self.pending.put_nowait(event)
+            return
+        if data.get('origin') in {'ilink', 'wecom_private'}:
+            content = data.get('content', '').strip()
+            if data.get('kind') == '文本' and content.startswith('/'):
+                if content != '/new':
+                    data['management_command'] = True
+
         if event[2].get('management_command'):
             self.pending.put_nowait(event)
         elif self.is_reset(event[2]):
@@ -290,6 +308,13 @@ class Service:
                 user = 'daily-briefing'
                 data = dict(kind='文本', sender=request['sender'], content=request['content'],
                             origin='wecom', briefing_request=True)
+            elif request.get('briefing_request'):
+                if self.daily is None:
+                    log.info('WeCom followup ignored: reason=briefing_disabled')
+                    return
+                user = 'daily-briefing'
+                data = dict(kind='文本', sender=request['sender'], content=request['content'],
+                            origin='wecom', briefing_request=True, quoted=request['quoted'])
             else:
                 matches = [user for user, source in self.sources.items() if source.label == request['label']]
                 if len(matches) != 1:
@@ -331,12 +356,31 @@ class Service:
 
     async def handle(self, event):
         event_id, user, data = event
+        if self.is_personal(user, data):
+            if user not in self.sources: return
+            content = data.get('content', '').strip()
+            if data.get('kind') == '文本' and content.split(maxsplit=1)[:1] == ['/bind']:
+                from .management import bind_personal
+                try:
+                    bind_personal(self, user, content)
+                    log.info('Personal binding saved: id=%s source=%s', event_id[:12], json.dumps(self.sources[user].label, ensure_ascii=False))
+                except ValueError as exc:
+                    log.warning('Personal binding rejected: id=%s reason=%s', event_id[:12], exc)
+                return
+            prepared, attachments = await self.prepare_message(event_id, user, data)
+            content = prepared['content'] if prepared['kind'] == '文本' else f"[{prepared['kind']}：未读取或解析该媒体内容]"
+            self.personal_context.setdefault(user, []).append({
+                'message_id': event_id, 'text': content, 'attachments': attachments,
+                'create_time': data.get('create_time')})
+            log.info('Personal context queued: id=%s source=%s messages=%d', event_id[:12],
+                json.dumps(self.sources[user].label, ensure_ascii=False), len(self.personal_context[user]))
+            return
         if data.get('management_command'):
             from .management import command
             try:
                 await command(self, event)
             except Exception as exc:
-                log.error('WeCom command failed: id=%s type=%s', event_id[:12], type(exc).__name__)
+                log.error('Management command failed: id=%s type=%s', event_id[:12], type(exc).__name__)
             return
         reset_task = self.reset_tasks.get(user)
         if reset_task is not None:
@@ -387,7 +431,7 @@ class Service:
         if data["kind"] == "文本" and not followup:
             self.group_deadlines.pop(user, None)
             background = self.group_context.pop(user, ())
-        log.info("Reply processing: id=%s mode=%s", event_id[:12],
+        log.info("Reply processing: id=%s source=%s mode=%s", event_id[:12], json.dumps(source.label, ensure_ascii=False),
                  "wecom_followup" if followup else "idle_review" if silent_review else "explicit")
         try:
             if data["kind"] != "文本":
@@ -425,13 +469,24 @@ class Service:
                     prompt = (self.settings.added('group_background', user) + '\n'
                               + json.dumps(records, ensure_ascii=False)
                               + "\n本次处理要求：\n" + prompt)
+                if data.get('origin') == 'ilink':
+                    for wxid, private_source in self.sources.items():
+                        if not wxid.startswith('wxid_') or private_source.reply_to != user: continue
+                        context = self.personal_context.pop(wxid, [])
+                        if context:
+                            records = [{k: v for k, v in item.items() if k != 'attachments'} for item in context]
+                            prompt = (self.settings.added('personal_background', user) + '\n'
+                                      + json.dumps({'来源': private_source.label, '消息': records}, ensure_ascii=False)
+                                      + '\n本次 iLink 请求：\n' + prompt)
+                            attachments += tuple(a for item in context for a in item['attachments'])
+                            self.record('personal_context_submitted', event_id=event_id, conversation=user,
+                                        source=wxid, message_ids=[item['message_id'] for item in context])
                 if attachments:
                     prompt += ('\n' + self.settings.added('attachments', user) + '\n'
                         + json.dumps([{'kind': a.kind, 'name': a.name, 'path': a.path} for a in attachments], ensure_ascii=False))
                 transport_instructions = ""
-                if data.get("origin") != "ilink" and (user.endswith("@chatroom") or followup):
-                    suffix = self.settings.added(
-                        'group_idle' if silent_review else 'group_explicit', user)
+                if not silent_review and data.get("origin") != "ilink" and (user.endswith("@chatroom") or followup):
+                    suffix = self.settings.added('group_explicit', user)
                     transport_instructions = "\n" + suffix if suffix else ""
                 request = AgentRequest(prompt, AgentContext("", (), message), event_id,
                     transport_instructions=transport_instructions,
@@ -444,6 +499,7 @@ class Service:
                         progress.start_notice()
                     kwargs = {} if silent_review else {'on_progress': progress.update}
                     result = await asyncio.wait_for(adapter.run(native, request, **kwargs), self.settings.timeout)
+                    self.health.request_errors.discard("Codex 请求异常（恢复待确认）：" + user)
                 finally:
                     await progress.close()
                 # An empty thread may not have a resumable rollout yet.
@@ -464,6 +520,8 @@ class Service:
             reason = 'conversation_busy' if 'active writer' in str(exc).lower() else type(exc).__name__
             log.error("Reply failed: id=%s type=%s; resubmit manually", event_id[:12], reason)
             self.record('error', event_id=event_id, conversation=user, reason=reason)
+            if isinstance(exc, (ConnectionError, OSError, TimeoutError)):
+                self.health.request_errors.add("Codex 请求异常（恢复待确认）：" + user)
             if reason == 'conversation_busy' and not silent_review:
                 await self.send_reply('对话被其他进程占用，请在管理面板检查并解除占用。',
                                       f'来源：{source.label}\n任务：{event_id[:12]}\n',
@@ -472,12 +530,9 @@ class Service:
     async def send_reply(self, text, header, event_id, user, data, source=None, progress=False):
         if data.get('origin') != 'ilink':
             target = data.get('reply_target', '')
-            if not target and self.bot and user.startswith('wxid_') and data.get('origin') != 'wecom':
-                target = self.accounts.destination(user)
-                if self.settings.accounts_file and not target:
-                    log.warning('Private reply withheld: id=%s reason=no_wecom_mapping', event_id[:12])
-                    self.record('delivery', event_id=event_id, conversation=user, status='blocked', reason='no_wecom_mapping')
-                    return 'blocked'
+            routed = self.sources.get(user)
+            if routed and routed.reply_to and user.endswith('@chatroom') and not target:
+                target = routed.reply_to.removeprefix('wecom:')
             return await self.deliver(text, header, event_id,
                                       record_kind='progress' if progress else 'delivery', target=target)
         source = self.sources.get(user)
@@ -493,7 +548,9 @@ class Service:
                 status, error = await client.send(peer, part, data.get('context_token'))
                 self.record('progress' if progress else 'delivery', event_id=event_id,
                     conversation=user, content=part, status=status, platform='ilink')
-                log.info('iLink delivery: account=%s id=%s status=%s code=%s', account, event_id[:12], status, error)
+                log.info('iLink delivery: account=%s id=%s source=%s kind=%s status=%s code=%s',
+                    account, event_id[:12], json.dumps(source.label if source else user, ensure_ascii=False),
+                    'progress' if progress else 'delivery', status, error)
                 if status != 'sent': break
         return status
 
@@ -504,13 +561,9 @@ class Service:
     async def _deliver(self, text, header, event_id, record_kind, target):
         status = 'unknown'
         for part in split_text(text, 1800 - len(header.encode('utf-8'))):
-            loop = asyncio.get_running_loop()
-            if self.last_send is not None:
-                await asyncio.sleep(max(0, 3.2 - (loop.time() - self.last_send)))
-            self.last_send = loop.time()
             status, error = await self.bot.send(header + part, target) if target else await self.bot.send(header + part)
             self.record(record_kind, event_id=event_id, content=header + part, status=status, target=target or self.settings.aibot.chat_id)
-            log.info('WeCom delivery: id=%s status=%s code=%s', event_id[:12], status, error)
+            log.info('WeCom delivery: id=%s kind=%s status=%s code=%s', event_id[:12], record_kind, status, error)
             if status != 'sent':
                 break
         return status
@@ -519,6 +572,7 @@ class Service:
         try:
             log.info('Daily briefing started')
             event_id, text, complete = await self.daily.generate()
+            self.health.request_errors.discard("Codex 每日简报请求异常（恢复待确认）")
             header = f"每日简报{'（未完成）' if not complete else ''}\n任务：{event_id}\n"
             status = await self.deliver(text, header, event_id)
             self.daily.delivered(status)
@@ -527,6 +581,8 @@ class Service:
             if self.daily.state.get('delivery') == '尚未发送' and self.daily.state.get('status') in {'已生成', '未完成，范围未推进'}:
                 self.daily.delivered('unknown')
             log.error('Daily briefing failed: type=%s; retry manually', type(exc).__name__)
+            if isinstance(exc, (ConnectionError, OSError, TimeoutError)):
+                self.health.request_errors.add('Codex 每日简报请求异常（恢复待确认）')
 
     async def reconcile_sessions(self):
         # Also cover configurations edited outside the panel.
@@ -590,7 +646,7 @@ class Service:
             from .management import save_source
             for person in self.accounts.read():
                 wxid = person.get('wechat_id')
-                if self.bot and wxid and person.get('wecom_userid') and wxid not in self.sources:
+                if wxid and (person.get('wecom_userid') or person.get('ilink_conversation')) and wxid not in self.sources:
                     save_source(self, Source(wxid, person['name']))
             await self.reconcile_sessions()
             self.history = MessageHistory(self.settings.state_dir / 'messages.jsonl', self.settings.account)
@@ -614,6 +670,7 @@ class Service:
             listener.save_watermark(force=True)
             listener.start()
             await self.start_ilinks()
+            self.health_task = asyncio.create_task(self.health.run())
             if self.bot and self.settings.discover_groups:
                 from .management import discover
                 self.discovery_task = asyncio.create_task(discover(self, db))
@@ -630,6 +687,9 @@ class Service:
                     self.active_task = None
                     self.active_user = None
         finally:
+            if self.health_task:
+                self.health_task.cancel()
+                await asyncio.gather(self.health_task, return_exceptions=True)
             self.loop = None
             if self.discovery_task:
                 self.discovery_task.cancel()

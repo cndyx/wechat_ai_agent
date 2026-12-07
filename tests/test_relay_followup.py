@@ -105,3 +105,17 @@ async def test_new_binding_does_not_receive_already_queued_followup(service):
     service.sessions.bind('wxid_test', 'different-thread')
     await service.handle(await service.next_event())
     assert not service.adapter.calls and not service.bot.client.calls
+
+
+@pytest.mark.parametrize('changes', [dict(chatid='other'), dict(text={'content':'请总结'}),
+    dict(text={'content':'@机器人'}), dict(quote={'msgtype':'text','text':{'content':'每日简报\n任务：invalid\n正文'}})])
+def test_daily_quote_does_not_guess_routes(changes):
+    message=frame(quote={'msgtype':'text','text':{'content':'每日简报（未完成）\n任务：36d8bf3ebaba\n正文'}})
+    message['body'].update(changes)
+    assert quoted_instruction(message,'destination') is None
+
+
+async def test_quoted_briefing_disabled_is_ignored(service):
+    await configure(service)
+    service.ingest_wecom(frame(quote={'msgtype':'text','text':{'content':'每日简报助手\n任务：36d8bf3ebaba\n正文'}}))
+    assert service.pending.empty()
