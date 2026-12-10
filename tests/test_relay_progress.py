@@ -3,8 +3,7 @@ from types import SimpleNamespace
 
 from agent_bridge.agents.codex import CodexAdapter
 from agent_bridge.relay.progress import Progress
-from tests.test_relay import config, service, event
-from tests.test_relay_context import group_event
+from tests.helpers import event, group_event
 
 
 async def test_progress_forwards_every_update_immediately_before_final():
@@ -86,11 +85,15 @@ async def test_long_ilink_turn_without_commentary_sends_pending_notice_then_fina
     monkeypatch.setattr(module, 'Progress', FastNotice)
     user = 'ilink:first:peer'
     service.sources[user] = Source(user, 'iLink', ilink_account='first')
-    bot = SimpleNamespace(send=AsyncMock(return_value=('sent', None)))
+    notice_sent = asyncio.Event()
+    async def sent(peer, text, token):
+        if text.startswith('进度：'): notice_sent.set()
+        return 'sent', None
+    bot = SimpleNamespace(send=AsyncMock(side_effect=sent))
     service.ilinks['first'] = bot
     original = service.adapter.run
     async def run(native, request, on_progress=None):
-        await asyncio.sleep(.03)
+        await asyncio.wait_for(notice_sent.wait(), 1)
         return await original(native, request)
     service.adapter.run = run
     service.enqueue(('test', user, dict(kind='文本', content='检查。', sender='peer', origin='ilink', context_token='ctx')))

@@ -8,8 +8,7 @@ from PIL import Image
 
 from agent_bridge.relay.media import MediaReader, forward_text, xml_root
 from agent_bridge.relay.service import accept
-from tests.test_relay import config, service, raw
-from tests.test_relay_context import group_event
+from tests.helpers import group_event, raw
 
 
 def card(kind, body=''):
@@ -28,7 +27,7 @@ def test_forward_body_not_summary_and_nested():
     assert '缺少记录正文' in forward_text(xml_root(card(19)).find('appmsg'))
 
 
-@pytest.mark.parametrize('xml', ['<!DOCTYPE x><x/>', '<!ENTITY x "foo"><x/>', 'x' * 2_000_001])
+@pytest.mark.parametrize('xml', ['<!DOCTYPE x><x/>', '<!ENTITY x "foo"><x/>'])
 def test_reject_unsupported_xml(xml):
     with pytest.raises(ValueError):
         xml_root(xml)
@@ -172,3 +171,63 @@ def test_link_card_preserves_description_content_and_url(tmp_path):
 def test_card_missing_data_is_explicit(tmp_path, kind, content, expected):
     text, attachments = MediaReader(None, tmp_path).prepare('missing', 'user', dict(kind=kind, content=content))
     assert expected in text and not attachments
+
+
+def test_forward_over_old_limits_keeps_all_text_and_nested_records():
+    import xml.etree.ElementTree as ET
+    app = ET.Element('appmsg')
+    record = ET.Element('recordinfo')
+    items = ET.SubElement(record, 'datalist')
+    for i in range(105):
+        item = ET.SubElement(items, 'dataitem', datatype='1')
+        ET.SubElement(item, 'datadesc').text = f'{i}:' + '长' * 10001
+    for _ in range(5):
+        nested = ET.SubElement(items, 'dataitem', datatype='17')
+        items = ET.SubElement(ET.SubElement(nested, 'recordinfo'), 'datalist')
+    item = ET.SubElement(items, 'dataitem', datatype='1')
+    ET.SubElement(item, 'datadesc').text = '最深正文'
+    ET.SubElement(app, 'recorditem').text = ET.tostring(record, encoding='unicode')
+    text = forward_text(app)
+    assert '104:' + '长' * 10001 in text and '最深正文' in text
+    assert '截断' not in text and '后续未展开' not in text
+
+
+def test_large_valid_xml_is_not_rejected_by_arbitrary_size():
+    assert len(xml_root('<x>' + 'a' * 2_000_001 + '</x>').text) == 2_000_001
+
+
+@pytest.mark.parametrize('subtype,dbtype', [(6, 6), (74, 6), (74, 74)])
+async def test_file_cards_use_existing_downloader_and_reach_group_model(service, tmp_path, subtype, dbtype, monkeypatch):
+    import io
+    import sys
+    import zipfile
+    # The dependency wraps stdout on import; do not let it close pytest's capture.
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, 'stdout', io.StringIO())
+        import wechatauto
+    cache = tmp_path / 'wechat' / 'msg' / 'file' / '2026-12'
+    cache.mkdir(parents=True)
+    path = cache / '气割.zip'
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr('清单.txt', '气割测试资料')
+    digest = hashlib.md5(path.read_bytes()).hexdigest()
+    xml = (f'<msg><appmsg><type>{subtype}</type><title>气割.zip</title>'
+           f'<appattach><totallen>{path.stat().st_size}</totallen><fileext>zip</fileext></appattach>'
+           f'<md5>{digest}</md5></appmsg></msg>')
+    row = dict(local_type=(dbtype << 32) | 49, content=xml, server_id=123, shard='shard2')
+    db = SimpleNamespace(account_dir=str(tmp_path / 'wechat'),
+        get_message_rows_for_media=lambda user, local_id: [row],
+        get_message_row=lambda *a, **k: row)
+    service.media = MediaReader(db, tmp_path / 'attachments')
+    group_event(service, 'prepare')
+    incoming = accept(raw(username='test@chatroom', type='文件/链接/卡片',
+        content=xml, local_id=11, shard='shard2'), service.sources, service.self_id, service.settings.account)
+    await service.handle(incoming)
+    await service.handle(group_event(service, '/ai 读取附件'))
+    request = service.adapter.calls[-1][1]
+    assert len(request.input_attachments) == 1
+    attachment = request.input_attachments[0]
+    assert attachment.name == '气割.zip'
+    assert Path(attachment.path).read_bytes() == path.read_bytes()
+    assert row['content'] == xml  # Compatibility changes only a metadata copy.
+    assert '已接收' in request.prompt

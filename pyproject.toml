@@ -38,7 +38,7 @@ agent-bridge-relay-panel = "agent_bridge.relay.panel:main"
 include = ["agent_bridge*"]
 
 [tool.setuptools.package-data]
-agent_bridge = ["assets/*.png", "assets/*LICENSE.txt"]
+agent_bridge = ["assets/*.png", "assets/*.svg", "assets/*LICENSE.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

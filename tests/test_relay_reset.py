@@ -10,9 +10,7 @@ from agent_bridge.agents.codex import CodexAdapter
 from agent_bridge.relay.panel_control import PanelControl
 from agent_bridge.relay.service import accept
 from agent_bridge.relay.settings import Source, effective_instructions, load
-from tests.test_relay import config, service, event, raw
-from tests.test_relay_daily import daily
-from tests.test_relay_followup import configure, frame
+from tests.helpers import configure, event, frame, raw, panel_window
 
 
 @pytest.mark.parametrize('override,expected', [('', '默认'), ('  ', '默认'),
@@ -60,9 +58,32 @@ async def test_reset_archives_and_clears_pinned_id_and_background(service, confi
     assert service.adapter.created == ['wxid_test']
 
 
-async def test_archive_failure_keeps_binding(service):
+@pytest.mark.parametrize('error', ['already has an active writer', 'offline'])
+async def test_archive_failure_still_resets_and_starts_new_session(service, config, caplog, error):
+    path, data = config
+    data['sources'][0]['session_id'] = 'old'
+    path.write_text(yaml.safe_dump(data), encoding='utf-8')
+    service.sources['wxid_test'] = replace(service.sources['wxid_test'], session_id='old')
     service.sessions.bind('wxid_test', 'old')
-    service.adapter.archive_session = AsyncMock(side_effect=RuntimeError('offline'))
+    service.sessions.bind('other', 'keep')
+    service.adapter.archive_session = AsyncMock(side_effect=RuntimeError(error))
+    await service.handle(event(service, content='/new'))
+    assert service.sessions.get('wxid_test') is None
+    assert service.sessions.get('other') == 'keep'
+    assert load(path).sources[0].session_id is None
+    assert '已重置' in service.bot.calls[-1][1]
+    assert '未能归档' in service.bot.calls[-1][1]
+    assert error in caplog.text and 'session=old' in caplog.text
+    await service.handle(event(service, content='新问题', local_id=2))
+    assert service.adapter.created == ['wxid_test']
+
+
+async def test_reset_write_failure_does_not_report_success(service, monkeypatch):
+    service.sessions.bind('wxid_test', 'old')
+    service.adapter.archive_session = AsyncMock()
+    def fail(source):
+        raise OSError('write failed')
+    monkeypatch.setattr(service.sessions, 'unbind', fail)
     await service.handle(event(service, content='/new'))
     assert service.sessions.get('wxid_test') == 'old'
     assert '重置未完成' in service.bot.calls[-1][1]
@@ -87,12 +108,7 @@ async def test_wecom_unquoted_new_resets_daily_chat(service):
 
 
 def test_panel_roundtrip_independent_prompts(config, monkeypatch):
-    from PySide6.QtWidgets import QApplication
-    from agent_bridge.relay.panel import RelayPanel
-    app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
-    window = RelayPanel(config[0])
-    try:
+    with panel_window(config[0], monkeypatch) as window:
         window.sources.item(0, 4).setText('<default promot>\n来源专属')
         window.daily_enabled.setChecked(True)
         window.daily_instructions.setPlainText('简报专属')
@@ -102,8 +118,6 @@ def test_panel_roundtrip_independent_prompts(config, monkeypatch):
         window.populate(result)
         assert window.sources.item(0, 4).text() == '<default promot>\n来源专属'
         assert window.daily_instructions.toPlainText() == '简报专属'
-    finally:
-        window.dirty = False; window.close()
 
 
 async def test_new_interrupts_active_turn_and_drops_older_pending_messages(service):
@@ -203,3 +217,14 @@ def test_short_default_prompt_alias_is_single_pass():
     assert effective_instructions('默认', '前<DP>后') == '前默认后'
     assert effective_instructions('默认', '<DF> / <DP> / <default promot>') == '<DF> / 默认 / 默认'
     assert effective_instructions('原样<DF>与\\路径', '<default promot>') == '原样<DF>与\\路径'
+
+
+async def test_daily_reset_archive_failure_preserves_summary_range(daily, caplog):
+    briefing, _, adapter = daily
+    briefing.state.update(session_id='old', cutoff='unchanged', cursors={'file': 123})
+    adapter.archive_session = AsyncMock(side_effect=RuntimeError('already has an active writer'))
+    assert await briefing.reset_session() == ['old']
+    assert 'session_id' not in briefing.state
+    assert briefing.state['cutoff'] == 'unchanged'
+    assert briefing.state['cursors'] == {'file': 123}
+    assert 'active writer' in caplog.text

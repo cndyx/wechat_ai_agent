@@ -1,21 +1,9 @@
-from dataclasses import replace
 
 import pytest
 
-from agent_bridge.relay.aibot import BotSender, quoted_instruction, unquoted_instruction
-from agent_bridge.relay.settings import BotSettings, Source
-from tests.test_relay import config, service
-from tests.test_relay_aibot import Client
-from tests.test_relay_context import group_event
-
-
-def frame(**changes):
-    body = dict(chattype='group', chatid='destination', msgtype='text', msgid='incoming-1',
-                text={'content': '@机器人 请把结论压缩成一句话'},
-                quote={'msgtype': 'text', 'text': {'content': '来源：测试来源\n任务：123456abcdef\n此前的回复'}},
-                **{'from': {'userid': 'operator'}})
-    body.update(changes)
-    return {'body': body}
+from agent_bridge.relay.aibot import quoted_instruction, unquoted_instruction
+from agent_bridge.relay.settings import Source
+from tests.helpers import configure, frame, group_event
 
 
 def test_parse_official_text_quote_structure():
@@ -47,16 +35,6 @@ async def test_unquoted_disabled_daily_is_ignored(service):
     dict(quote={'msgtype': 'text', 'text': {'content': '其他人的普通消息'}})])
 def test_ignore_unroutable_callbacks(patch):
     assert quoted_instruction(frame(**patch), 'destination') is None
-
-
-async def configure(service):
-    service.settings = replace(service.settings, aibot=BotSettings('destination'))
-    bot = BotSender(service.settings.aibot, Client(ack={'errcode': 0}))
-    await bot.start()
-    service.bot = bot
-    bot.on_text(service.ingest_wecom)
-    service.sessions.bind('wxid_test', 'original-thread')
-    return bot
 
 
 async def test_quote_routes_same_session_once_and_returns_to_wecom(service):

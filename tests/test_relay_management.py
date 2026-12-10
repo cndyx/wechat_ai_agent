@@ -1,6 +1,5 @@
 import asyncio
 from dataclasses import replace
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,9 +10,7 @@ from agent_bridge.relay.accounts import Accounts
 from agent_bridge.relay.aibot import BotSender
 from agent_bridge.relay.management import command, discover, incoming
 from agent_bridge.relay.settings import BotSettings, Source
-from tests.test_relay import config, service, event, personal_event
-from tests.test_relay_aibot import Client
-from tests.test_relay_followup import frame
+from tests.helpers import Client, event, frame, personal_event
 
 
 def setup(service, tmp_path):

@@ -5,6 +5,7 @@ import logging
 import hashlib
 import io
 import re
+import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -14,8 +15,8 @@ log = logging.getLogger(__name__)
 
 
 def xml_root(text):
-    if len(text) > 2_000_000 or '<!DOCTYPE' in text.upper() or '<!ENTITY' in text.upper():
-        raise ValueError('Unsupported XML size or declaration')
+    if '<!DOCTYPE' in text.upper() or '<!ENTITY' in text.upper():
+        raise ValueError('Unsupported XML declaration')
     return ET.fromstring(text)
 
 
@@ -29,9 +30,6 @@ def forward_text(app, image_reader=None):
     def walk(root, depth):
         nonlocal count
         for item in root.findall('./datalist/dataitem'):
-            if count >= 100:
-                lines.append('[超过100条，后续未展开]')
-                return
             count += 1
             kind = item.get('datatype', '')
             who = item.findtext('sourcename') or item.findtext('dataitemsource/realchatname') or '未知发送者'
@@ -39,7 +37,7 @@ def forward_text(app, image_reader=None):
             label = f'{who} {when}'.strip()
             if kind == '1':
                 value = item.findtext('datadesc') or item.findtext('datatitle') or '[空文字]'
-                lines.append(f'{label}: {value[:10000]}' + ('[文字截断]' if len(value) > 10000 else ''))
+                lines.append(f'{label}: {value}')
             elif kind == '2' and image_reader is not None:
                 lines.append(f'{label}: {image_reader(item, count)}')
             elif kind == '17':
@@ -51,7 +49,7 @@ def forward_text(app, image_reader=None):
                         nested = xml_root(value)
                     except (ET.ParseError, ValueError):
                         pass
-                if depth < 3 and nested is not None:
+                if nested is not None:
                     walk(nested, depth + 1)
                 else:
                     lines.append('[嵌套记录未展开]')
@@ -76,7 +74,27 @@ class MediaReader:
     def _downloader(self):
         if self.downloader is None:
             from wechatauto import MediaDownloader
-            self.downloader = MediaDownloader(self.db, save_dir=str(self.root), image_key_scan_timeout=0)
+            class FileCardDownloader(MediaDownloader):
+                def _file_info(self, row):
+                    # WeChat stores type-74 cards as ordinary file rows. The installed
+                    # downloader supports their fields, but only accepts XML type 6.
+                    row = dict(row)
+                    for field in ('content', 'compress_content'):
+                        content = row.get(field)
+                        if isinstance(content, bytes):
+                            content = self.db._friendly_content(content, '文件')
+                        if not isinstance(content, str) or '<' not in content:
+                            continue
+                        try:
+                            root = xml_root(content[content.index('<'):])
+                        except (ET.ParseError, ValueError):
+                            continue
+                        app = root if root.tag == 'appmsg' else root.find('appmsg')
+                        if app is not None and app.findtext('type') == '74':
+                            app.find('type').text = '6'
+                            row[field] = ET.tostring(root, encoding='unicode')
+                    return super()._file_info(row)
+            self.downloader = FileCardDownloader(self.db, save_dir=str(self.root), image_key_scan_timeout=0)
         return self.downloader
 
     def _keys(self):
@@ -174,7 +192,7 @@ class MediaReader:
             if app is None:
                 return '[文件/卡片：缺少元数据，正文未读取]', ()
             subtype = app.findtext('type')
-            title = (app.findtext('title') or '未命名')[:240]
+            title = app.findtext('title') or '未命名'
             if subtype == '19':
                 images = []
                 cache_files = None
@@ -207,8 +225,25 @@ class MediaReader:
                     log.warning('Forward files unavailable: type=%s', type(exc).__name__)
                     notes.append('[记录内文件导出失败，正文未读取]')
                 return '\n'.join(notes + [text[:800], self.forward_instructions]), tuple(attachments)
-            if subtype == '6':
+            if subtype in {'6', '74'}:
                 path = self._downloader().download_file(user, data['local_id'], **args)
+                if not path and subtype == '74':
+                    # Type 74 can be filtered out before the dependency reads XML.
+                    # Use the received card's metadata to locate the same local file.
+                    downloader = self._downloader()
+                    info = downloader._file_info({'content': data['content'], 'server_id': 0})
+                    if info:
+                        name, size, digest = info
+                        stem, ext = Path(name).stem, Path(name).suffix
+                        family = re.compile(re.escape(stem) + r'(?:\([1-9][0-9]*\))?' + re.escape(ext))
+                        for candidate in (Path(self.db.account_dir) / 'msg' / 'file').rglob('*'):
+                            if (digest and candidate.is_file() and family.fullmatch(candidate.name)
+                                    and downloader._file_matches(str(candidate), size, digest)):
+                                destination = directory / name
+                                shutil.copyfile(candidate, destination)
+                                if downloader._file_matches(str(destination), size, digest):
+                                    path = str(destination)
+                                break
                 if not path:
                     return f'[文件：{title}；本地未下载或校验未通过，正文未读取]', ()
                 attachment = self._attachment(path, directory, 'file', title)

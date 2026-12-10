@@ -3,8 +3,13 @@ import json
 import re
 
 REPLACEMENTS = [
+    ('iLink CC delivery:', 'iLink 抄送：'),
+    ('Source configuration applied:', '来源配置已热更新：'),
+    ('Source configuration not applied:', '来源配置未应用：'),
     ('Personal binding saved:', '私聊出口绑定成功：'), ('Personal binding rejected:', '私聊出口绑定失败：'),
     ('Reply processing:', '正在处理：'), ('Reply failed:', '处理失败：'),
+    ('iLink cursor save failed:', 'iLink 读取位置保存失败：'),
+    ('iLink image delivery:', 'iLink 图片发送：'), ('iLink file delivery:', 'iLink 文件发送：'),
     ('iLink delivery:', 'iLink 发送：'), ('WeCom delivery:', '企微发送：'),
     ('Personal context queued:', '个微私聊已暂存：'),
     ('Personal context submitted:', '个微背景已提交：'),

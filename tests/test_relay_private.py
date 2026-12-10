@@ -6,7 +6,7 @@ import pytest
 
 from agent_bridge.relay import service as module
 from agent_bridge.relay.settings import Source
-from tests.test_relay import config, service, event
+from tests.helpers import event
 
 
 async def test_private_waits_five_seconds_and_resets_deadline(service):
@@ -91,3 +91,73 @@ async def test_wecom_followup_is_not_delayed(service):
     incoming[2]['origin'] = 'wecom'
     service.enqueue(incoming)
     assert service.pending.qsize() == 1 and not service.private_buffers
+
+
+async def test_manual_collect_waits_past_merge_timer_and_submits_once(service, monkeypatch):
+    monkeypatch.setattr(module, 'PRIVATE_MERGE_SECONDS', .01)
+    service.enqueue(event(service, content='。'))
+    service.enqueue(event(service, content='第一条', local_id=2))
+    await asyncio.sleep(.03)
+    assert service.pending.empty() and not service.private_timers
+    service.enqueue(event(service, content='第二条。', local_id=3))
+    assert not service.private_collecting
+    await service.handle(await service.next_event())
+    assert service.adapter.calls[0][1].prompt == '第一条\n\n第二条。'
+    assert len(service.adapter.calls) == 1
+
+
+async def test_second_single_stop_ends_instead_of_restarting(service):
+    service.enqueue(event(service, content='。'))
+    service.enqueue(event(service, content='正文', local_id=2))
+    service.enqueue(event(service, content='。', local_id=3))
+    assert not service.private_collecting
+    await service.handle(await service.next_event())
+    assert service.adapter.calls[0][1].prompt == '正文'
+    service.enqueue(event(service, content='下一批', local_id=4))
+    assert 'wxid_test' in service.private_timers
+    service.clear_private('wxid_test')
+
+
+async def test_empty_manual_batch_does_not_call_model(service):
+    service.enqueue(event(service, content='。'))
+    service.enqueue(event(service, content='。', local_id=2))
+    assert not service.private_collecting and service.pending.empty()
+    service.enqueue(event(service, content='。', local_id=3))
+    assert service.private_collecting == {'wxid_test'}
+    service.clear_private('wxid_test')
+
+
+async def test_enter_manual_mode_keeps_pending_messages_and_cancels_timer(service):
+    service.enqueue(event(service, content='已收背景'))
+    timer = service.private_timers['wxid_test']
+    service.enqueue(event(service, content='。', local_id=2))
+    assert timer.cancelled() and service.pending.empty()
+    service.enqueue(event(service, content='完成。', local_id=3))
+    await service.handle(await service.next_event())
+    assert service.adapter.calls[0][1].prompt == '已收背景\n\n完成。'
+
+
+async def test_reset_leaves_manual_mode(service):
+    service.enqueue(event(service, content='。'))
+    service.enqueue(event(service, content='尚未提交', local_id=2))
+    service.adapter.archive_session = AsyncMock()
+    service.enqueue(event(service, content='/new', local_id=3))
+    await service.reset_tasks['wxid_test']
+    assert not service.private_collecting and not service.private_buffers
+
+
+@pytest.mark.parametrize('origin', ['ilink', 'wecom_private'])
+async def test_manual_collect_keeps_media_and_uses_end_message_reply_context(service, origin):
+    user = 'ilink:peer' if origin == 'ilink' else 'wecom:peer'
+    service.sources[user] = Source(user, '私聊')
+    def incoming(i, text, **extra):
+        return str(i), user, dict(kind='文本', content=text, sender='peer', origin=origin,
+            context_token=f'token-{i}', reply_target='peer', **extra)
+    service.enqueue(incoming(1, '。'))
+    service.enqueue(incoming(2, '[文件]', attachments=[{'kind': 'file', 'name': 'test.pdf', 'path': 'test.pdf'}]))
+    service.enqueue(incoming(3, '。'))
+    _, _, data = await service.next_event()
+    assert len(data['batch']) == 1 and data['batch'][0][2]['attachments'][0]['name'] == 'test.pdf'
+    if origin == 'ilink': assert data['context_token'] == 'token-3'
+    else: assert data['reply_target'] == 'peer'
+    assert not service.private_collecting

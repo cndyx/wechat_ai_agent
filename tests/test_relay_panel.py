@@ -1,26 +1,19 @@
-import json
-import os
-from pathlib import Path
 from types import SimpleNamespace
 from concurrent.futures import Future
 
-os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-
 import pytest
+import yaml
 from PySide6.QtWidgets import QApplication
 
 from agent_bridge.relay.panel import RelayPanel
 from agent_bridge.relay.panel_control import PanelControl
 from agent_bridge.relay.sessions import Sessions
 from PySide6.QtWidgets import QSystemTrayIcon
-from tests.test_relay import config
+from tests.helpers import panel_window
 
 
 def test_ilink_panel_roundtrip_uses_same_source_prompt_editor(config, monkeypatch):
-    app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
-    window = RelayPanel(config[0])
-    try:
+    with panel_window(config[0], monkeypatch) as window:
         window.add_source(dict(conversation='ilink:account:peer', ilink_account='account', label='iLink', instructions='<DP>\n简短'))
         value = window.form_data()
         assert 'ilink' not in value
@@ -33,16 +26,10 @@ def test_ilink_panel_roundtrip_uses_same_source_prompt_editor(config, monkeypatc
         assert settings.sources[-1].conversation == 'ilink:account:peer'
         window.populate(value)
         assert window.form_data() == value
-    finally:
-        window.dirty = False
-        window.close()
 
 
 def test_add_two_ilink_accounts_and_relogin_does_not_duplicate_source(config, monkeypatch):
-    app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
-    window = RelayPanel(config[0])
-    try:
+    with panel_window(config[0], monkeypatch) as window:
         before = window.sources.rowCount()
         window.accept_ilink_login('first', 'peer')
         window.accept_ilink_login('second', 'peer')
@@ -56,19 +43,13 @@ def test_add_two_ilink_accounts_and_relogin_does_not_duplicate_source(config, mo
         assert sources[0]['label'] != sources[1]['label']
         window.populate(saved)
         assert window.form_data() == saved
-    finally:
-        window.dirty = False
-        window.close()
 
 
 def test_close_hides_to_tray_and_relaunch_restores_unsaved_form(config, monkeypatch):
-    app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
     monkeypatch.setattr(QSystemTrayIcon, 'isSystemTrayAvailable', lambda: True)
-    window = RelayPanel(config[0])
-    window.tray = SimpleNamespace(hide=lambda: None)
-    try:
-        window.show(); app.processEvents()
+    with panel_window(config[0], monkeypatch) as window:
+        window.tray = SimpleNamespace(hide=lambda: None)
+        window.show(); QApplication.processEvents()
         window.dirty = True
         assert not window.close()
         assert not window.isVisible()
@@ -77,20 +58,16 @@ def test_close_hides_to_tray_and_relaunch_restores_unsaved_form(config, monkeypa
         window.poll()
         assert window.isVisible() and window.dirty
         assert not window.activate_path.exists()
-    finally:
-        window.quitting = True; window.dirty = False; window.close()
 
 
 def test_explicit_panel_close_cleans_up_without_stopping_service(config, monkeypatch):
-    app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
-    window = RelayPanel(config[0])
-    hidden = []
-    window.tray = SimpleNamespace(hide=lambda: hidden.append(True))
-    monkeypatch.setattr(window.control, 'stop', lambda: pytest.fail('Closing panel must not stop relay'))
-    window.quitting = True
-    assert window.close()
-    assert hidden and not window.timer.isActive()
+    with panel_window(config[0], monkeypatch) as window:
+        hidden = []
+        window.tray = SimpleNamespace(hide=lambda: hidden.append(True))
+        monkeypatch.setattr(window.control, 'stop', lambda: pytest.fail('Closing panel must not stop relay'))
+        window.quitting = True
+        assert window.close()
+        assert hidden and not window.timer.isActive()
 
 
 def test_invalid_save_keeps_configuration(config):
@@ -101,10 +78,10 @@ def test_invalid_save_keeps_configuration(config):
     assert path.read_bytes() == before
 
 
-def test_running_save_and_reset_refused(config, monkeypatch):
+def test_running_restart_only_changes_and_reset_refused(config, monkeypatch):
     path, raw = config; control = PanelControl(path)
     monkeypatch.setattr(control, 'processes', lambda: [object()])
-    with pytest.raises(ValueError): control.save(raw)
+    with pytest.raises(ValueError): control.save({**raw, "model": "changed-model"})
     with pytest.raises(ValueError): control.reset_session('wxid_test')
 
 
@@ -155,11 +132,8 @@ def test_restart_validates_before_stopping(config, monkeypatch):
 
 
 def test_panel_roundtrip_and_status_do_not_dirty_form(config, monkeypatch):
-    app = QApplication.instance() or QApplication([])
     path, raw = config
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
-    window = RelayPanel(path)
-    try:
+    with panel_window(path, monkeypatch) as window:
         window.timer.stop()
         value = window.form_data()
         assert value['aibot']['chat_id'] == 'test-group'
@@ -176,17 +150,12 @@ def test_panel_roundtrip_and_status_do_not_dirty_form(config, monkeypatch):
         assert window.dirty
         window.instructions.setPlainText('简短回复')
         assert window.form_data()['instructions'] == '简短回复'
-    finally:
-        window.dirty = False; window.close(); app.processEvents()
 
 
 def test_status_poll_keeps_buttons_enabled_and_accepts_action(config, monkeypatch):
-    app = QApplication.instance() or QApplication([])
     path, _ = config
     refresh = RelayPanel.refresh
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
-    window = RelayPanel(path)
-    try:
+    with panel_window(path, monkeypatch) as window:
         window.timer.stop()
         futures = []
         def submit(fn):
@@ -208,16 +177,10 @@ def test_status_poll_keeps_buttons_enabled_and_accepts_action(config, monkeypatc
         futures[-1].set_result(None)
         window.poll()
         assert window.restart_button.isEnabled()
-    finally:
-        window.future = window.status_future = None
-        window.dirty = False; window.close(); app.processEvents()
 
 
 def test_private_defaults_and_account_mapping_survive_panel_roundtrip(config, monkeypatch):
-    app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
-    window = RelayPanel(config[0])
-    try:
+    with panel_window(config[0], monkeypatch) as window:
         window.instructions.setPlainText('群聊提示词')
         window.private_instructions.setPlainText('私聊提示词')
         window.accounts_file.setText('accounts.yaml')
@@ -230,15 +193,11 @@ def test_private_defaults_and_account_mapping_survive_panel_roundtrip(config, mo
         assert not settings.discover_groups
         window.populate(value)
         assert window.form_data() == value
-    finally:
-        window.quitting = True; window.dirty = False; window.close()
 
 
 def test_source_move_session_display_and_global_prefix(config, monkeypatch):
-    app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
-    window = RelayPanel(config[0]); window.timer.stop()
-    try:
+    with panel_window(config[0], monkeypatch) as window:
+        window.timer.stop()
         window.add_source(dict(conversation='123@chatroom', label='群', prefix='/old'))
         window.add_source(dict(conversation='ilink:a:peer', label='iLink', ilink_account='a', instructions='<GPT>'))
         before = window.form_data()['sources']
@@ -265,5 +224,118 @@ def test_source_move_session_display_and_global_prefix(config, monkeypatch):
         assert [s.prefix for s in loaded.sources] == ['', '/ask', '']
         window.populate(raw)
         assert window.form_data() == raw
-    finally:
-        window.dirty = False; window.close()
+
+
+def test_blank_source_row_ignored_but_partial_row_reported(config, monkeypatch):
+    with panel_window(config[0], monkeypatch) as window:
+        before = window.form_data()['sources']
+        window.add_source({})
+        assert window.form_data()['sources'] == before
+        row = window.sources.rowCount() - 1
+        window.sources.item(row, 1).setText('未完成的来源')
+        with pytest.raises(ValueError, match='会话 ID 和显示名称'):
+            window.form_data()
+        window.restart()
+        assert '会话 ID 和显示名称' in window.notice.text()
+        assert window.future is None
+
+
+def test_source_filter_preserves_configuration_and_new_source_is_visible(config, monkeypatch):
+    with panel_window(config[0], monkeypatch) as window:
+        window.add_source(dict(conversation='alpha@chatroom', label='Alpha team'))
+        window.add_source(dict(conversation='ilink:beta', label='Beta team'))
+        before = window.form_data()
+        window.populate(before)
+
+        window.source_search.setText('BETA')
+        assert [window.sources.isRowHidden(row) for row in range(3)] == [True, True, False]
+        assert window.form_data() == before
+        assert not window.dirty
+        window.source_search.clear()
+        assert not any(window.sources.isRowHidden(row) for row in range(3))
+        assert not window.dirty
+
+        window.source_search.setText('Beta')
+        window.add_source(dict(conversation='wecom:new', label='New colleague'))
+        assert window.source_search.text() == ''
+        assert not window.sources.isRowHidden(3)
+        assert len(window.form_data()['sources']) == 4
+        assert window.dirty
+
+
+def test_reverting_form_edits_restores_clean_state(config, monkeypatch):
+    with panel_window(config[0], monkeypatch) as window:
+        original = window.model.text()
+        window.model.setText('edited-model')
+        assert window.dirty
+        window.model.setText(original)
+        assert not window.dirty
+
+        label = window.sources.item(0, 1)
+        original = label.text()
+        label.setText('')
+        assert window.dirty
+        with pytest.raises(ValueError):
+            window.form_data()
+        label.setText(original)
+        assert not window.dirty
+
+
+@pytest.mark.parametrize('later_edit', ['later-edit', None], ids=['changed-value', 'original-value'])
+def test_save_completion_keeps_edits_made_during_save(config, monkeypatch, later_edit):
+    path, _ = config
+    with panel_window(path, monkeypatch) as window:
+        later_edit = later_edit if later_edit is not None else window.model.text()
+        pending = Future()
+        submitted = []
+        monkeypatch.setattr(window.pool, 'submit', lambda fn: submitted.append(fn) or pending)
+        monkeypatch.setattr(window.control, 'save', lambda raw: path.write_text(
+            yaml.safe_dump(raw, allow_unicode=True), encoding='utf-8'))
+        window.model.setText('saved-model')
+        window.save()
+        window.model.setText(later_edit)
+
+        pending.set_result(submitted[0]())
+        window.status_future = Future()
+        window.status_future.set_result(dict(state='已停止', running=False, log='', bindings={}))
+        window.poll()
+        assert yaml.safe_load(path.read_text(encoding='utf-8'))['model'] == 'saved-model'
+        assert window.model.text() == later_edit
+        assert window.dirty
+        window.model.setText('saved-model')
+        assert not window.dirty
+
+
+def test_paused_log_switch_waits_for_current_file_without_showing_old_result(config, monkeypatch):
+    refresh = RelayPanel.refresh
+    with panel_window(config[0], monkeypatch) as window:
+        window.timer.stop()
+        submitted = []
+
+        def submit(fn):
+            future = Future()
+            submitted.append((fn, future))
+            return future
+
+        monkeypatch.setattr(window.pool, 'submit', submit)
+        monkeypatch.setattr(window.control, 'snapshot', lambda: dict(
+            state='监听中', running=True, log='', bindings={}))
+        monkeypatch.setattr(window.control, 'tail', lambda kind: kind + ' content')
+        refresh(window)
+        window.log_pause.setChecked(True)
+        window.log_kind.setCurrentText('relay.stderr.log')
+        refresh(window)
+        assert len(submitted) == 1
+
+        fetch, future = submitted[0]
+        future.set_result(fetch())
+        window.poll()
+        assert 'relay.log content' not in window.logs.toPlainText()
+        assert window.running
+
+        refresh(window)
+        fetch, future = submitted[1]
+        future.set_result(fetch())
+        window.poll()
+        assert window.logs.toPlainText() == 'relay.stderr.log content'
+        assert window.log_pause.isChecked()

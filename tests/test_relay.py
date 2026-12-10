@@ -7,30 +7,13 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from agent_bridge.models import NativeSession, ProviderRun
+from agent_bridge.models import ProviderRun
 from agent_bridge.relay import __main__ as entry
 from agent_bridge.relay.service import Service, accept, resolve_sources
-from agent_bridge.relay.settings import Settings, Source, BotSettings, load
+from agent_bridge.relay.settings import Source, load
 from agent_bridge.relay.sessions import Sessions
 from agent_bridge.relay.text import split_text
-
-
-
-@pytest.fixture
-def config(tmp_path, monkeypatch):
-    monkeypatch.setenv("WECOM_BOT_ID", "test-id")
-    monkeypatch.setenv("WECOM_BOT_SECRET", "test-secret")
-    data = dict(personal_wechat_send=False, account="test-account", working_directory=".",
-                aibot={"chat_id": "test-group"}, discover_groups=False,
-                sources=[dict(conversation="wxid_test", label="测试来源")])
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
-    return path, data
-
-
-def raw(**changes):
-    return dict(dict(username="wxid_test", sender_username="wxid_test", type="文本",
-                     content="你好", shard="message_0", sort_seq=123, local_id=1), **changes)
+from tests.helpers import Adapter, Sender, event, personal_event, raw
 
 
 def test_config_and_safe_cli_check(config, monkeypatch, capsys):
@@ -44,7 +27,7 @@ def test_config_and_safe_cli_check(config, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("patch", [dict(personal_wechat_send=True), dict(account="REPLACE_ME"),
-    dict(unknown=True), dict(sources=[]), dict(timeout=0), dict(working_directory="missing")])
+    dict(unknown=True), dict(sources=[]), dict(working_directory="missing")])
 def test_bad_config_rejected(config, patch):
     path, data = config
     data.update(patch)
@@ -61,8 +44,6 @@ def test_bad_source_rejected(config, patch):
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     with pytest.raises(ValueError):
         load(path)
-
-
 
 
 def test_allowlist_self_filter_and_stable_identity():
@@ -101,12 +82,6 @@ def test_utf8_chunks_roundtrip():
     assert all(len(part.encode()) <= 1800 for part in parts)
 
 
-
-
-
-
-
-
 def test_only_session_bindings_survive_restart(tmp_path):
     path = tmp_path / "sessions.json"
     sessions = Sessions(path, "test-account")
@@ -116,58 +91,6 @@ def test_only_session_bindings_survive_restart(tmp_path):
         "account": "test-account", "sessions": {"wxid_test": "thread-id"}}
     with pytest.raises(ValueError):
         Sessions(path, "another-account")
-
-
-class Adapter:
-    def __init__(self, error=None):
-        self.created, self.calls, self.error = [], [], error
-
-    async def create_session(self, key, cwd):
-        self.created.append(key)
-        return NativeSession(key, key, "codex", "test-thread", cwd)
-
-    async def run(self, native, request, on_progress=None):
-        self.calls.append((native, request))
-        if self.error:
-            raise self.error
-        return ProviderRun((), SimpleNamespace(final_response="回答"), native.native_session_id)
-
-
-class Sender:
-    def __init__(self, status="sent"):
-        self.calls, self.status = [], status
-
-    async def start(self): pass
-
-    def on_text(self, callback): pass
-
-    def close(self): pass
-
-    async def send(self, text, route="test-group"):
-        self.calls.append((route, text))
-        return self.status, None
-
-
-@pytest.fixture
-def service(config):
-    settings = load(config[0])
-    sessions = Sessions(settings.state_dir / "sessions.json", settings.account)
-    service = Service(settings, sessions, Adapter(), Sender())
-    service.sources = {"wxid_test": settings.sources[0]}
-    service.self_id = "wxid_self"
-    return service
-
-
-def personal_event(service, **changes):
-    return accept(raw(**changes), service.sources, service.self_id, service.settings.account)
-
-
-def event(service, **changes):
-    # Shared worker contracts use a replying transport. Database ingress is tested
-    # with personal_event and must never trigger a model response on its own.
-    value = personal_event(service, **changes)
-    value[2].update(origin='wecom_private', reply_target='test-group')
-    return value
 
 
 async def test_direct_reply_and_persistent_session(service):
@@ -285,8 +208,6 @@ def test_instance_lock_excludes_second_process(tmp_path):
         pass
 
 
-
-
 def test_fresh_relay_never_loads_personal_sender_or_creates_message_store(tmp_path):
     import subprocess
     code = """
@@ -321,3 +242,22 @@ def test_removed_webhook_configuration_is_rejected(config):
     del data['aibot']
     path.write_text(yaml.safe_dump(data), encoding='utf-8')
     with pytest.raises(ValueError, match='aibot'): load(path)
+
+
+async def test_legacy_timeout_cannot_interrupt_model_task(config, monkeypatch):
+    path, raw_config = config
+    raw_config['timeout'] = 0.001
+    path.write_text(yaml.safe_dump(raw_config), encoding='utf-8')
+    settings = load(path)
+    adapter = Adapter()
+    original = adapter.run
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(0.02)
+        return await original(*args, **kwargs)
+    adapter.run = slow
+    bridge = Service(settings, Sessions(settings.state_dir / 'sessions.json', settings.account), adapter, Sender())
+    bridge.sources = {'wecom:tester': Source('wecom:tester', 'Tester')}
+    await bridge.handle(('long-task', 'wecom:tester', dict(kind='文本', content='test', sender='tester')))
+    assert len(adapter.calls) == 1
+    assert bridge.sessions.get('wecom:tester')
+    assert bridge.bot.calls

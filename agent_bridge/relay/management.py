@@ -16,10 +16,12 @@ HELP = '''指令菜单
 /groups 已发现的群
 /whoami 当前账号与绑定
 /bind 获取绑定指令；复制到个人微信私聊中发送
+/clear 清空私聊待提交消息及绑定个微暂存内容，不重置对话
 引用新群通知或来源回复后：
 /enable 接入群聊
 /prompt 查看提示词；/prompt set 内容 设置；/prompt default 恢复默认
 /new 重置对应 Codex 对话
+/newall 管理员重置全部 iLink 对话并通知所有人
 提示词中 <DP> 引用公司私聊默认，<DPG> 引用群聊默认，<GPT> 引用通用助手。
 群内使用指令请 @机器人。'''
 
@@ -98,6 +100,19 @@ def incoming(service, frame):
     return event_id, user, data
 
 
+def is_admin(service, user, data):
+    for person in service.accounts.read():
+        if person.get('bridge_admin') is not True:
+            continue
+        if data.get('origin') == 'wecom_private' and user == 'wecom:' + person.get('wecom_userid', ''):
+            return True
+        if data.get('origin') == 'ilink':
+            bound = service.sources.get(person.get('wechat_id', ''))
+            if user == person.get('ilink_conversation') or (bound and bound.reply_to == user):
+                return True
+    return False
+
+
 async def command(service, event):
     event_id, user, data = event
     # Accept a newline after /prompt as well.
@@ -106,6 +121,18 @@ async def command(service, event):
     source = service.sources.get(user)
     try:
         if name == '/help': result = HELP
+        elif name == '/newall':
+            if not is_admin(service, user, data):
+                raise ValueError('仅管理员可使用 /newall。')
+            if argument:
+                raise ValueError('用法：/newall')
+            result = await service.reset_all_ilink(event)
+        elif name == '/clear':
+            if not source or data.get('origin') not in {'ilink', 'wecom_private'}:
+                raise ValueError('请在私聊中发送 /clear。')
+            if not data.get('waiting_cleared'):
+                service.clear_waiting(user)
+            result = '已清空待提交消息及绑定的个微暂存内容；对话未重置。' if data.get('origin') == 'ilink' else '已清空待提交消息；对话未重置。'
         elif name == '/sources':
             result = '\n\n'.join(f'来源：{s.label}\n来源ID：{u}' for u, s in service.sources.items()) or '尚无来源'
         elif name == '/groups':

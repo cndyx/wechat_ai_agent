@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 import secrets
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlencode
 
 import httpx
 
@@ -20,6 +20,10 @@ log = logging.getLogger(__name__)
 BASE_URL = 'https://ilinkai.weixin.qq.com'
 CDN_URL = 'https://novac2c.cdn.weixin.qq.com/c2c/download'
 ENTROPY = b'AgentBridge/ilink/v1'
+
+
+def attachment_kind(path):
+    return 'image' if Path(path).suffix.lower() in {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tif', '.tiff'} else 'file'
 
 
 def checked_base(value):
@@ -83,21 +87,20 @@ async def login(root, on_qr):
         if not qr.get('qrcode') or not qr.get('qrcode_img_content'):
             raise ValueError('Missing iLink QR')
         on_qr(qr['qrcode_img_content'])
-        async with asyncio.timeout(180):
-            while True:
-                try:
-                    response = await client.get(BASE_URL + '/ilink/bot/get_qrcode_status', params={'qrcode': qr['qrcode']})
-                except httpx.ReadTimeout:
-                    continue
-                response.raise_for_status()
-                value = response.json()
-                if value.get('status') == 'confirmed':
-                    return store_account(root, {k: value.get(k, '') for k in ('bot_token', 'ilink_bot_id', 'ilink_user_id', 'baseurl')})
-                if value.get('status') == 'expired':
-                    raise TimeoutError('iLink QR expired')
-                if value.get('ret', 0) != 0:
-                    raise ConnectionError('iLink QR rejected')
-                await asyncio.sleep(1)
+        while True:
+            try:
+                response = await client.get(BASE_URL + '/ilink/bot/get_qrcode_status', params={'qrcode': qr['qrcode']})
+            except httpx.ReadTimeout:
+                continue
+            response.raise_for_status()
+            value = response.json()
+            if value.get('status') == 'confirmed':
+                return store_account(root, {k: value.get(k, '') for k in ('bot_token', 'ilink_bot_id', 'ilink_user_id', 'baseurl')})
+            if value.get('status') == 'expired':
+                raise TimeoutError('iLink QR expired')
+            if value.get('ret', 0) != 0:
+                raise ConnectionError('iLink QR rejected')
+            await asyncio.sleep(1)
 
 
 class ILinkClient:
@@ -159,10 +162,14 @@ class ILinkClient:
                         self.seen.pop(next(iter(self.seen)))
                 if result.get('get_updates_buf'):
                     self.cursor = result['get_updates_buf']
-                    write_json(self.path, {'bot_id': self.credentials['ilink_bot_id'], 'cursor': self.cursor})
+                    try:
+                        write_json(self.path, {'bot_id': self.credentials['ilink_bot_id'], 'cursor': self.cursor})
+                    except OSError:
+                        log.warning('iLink cursor save failed: account=%s path=%s; continuing with in-memory cursor',
+                                    self.account, self.path, exc_info=True)
                 await asyncio.sleep(.2)
         except Exception as exc:
-            log.error('iLink listener stopped: account=%s type=%s; restart or login again manually', self.account, type(exc).__name__)
+            log.exception('iLink listener stopped: account=%s type=%s; restart or login again manually', self.account, type(exc).__name__)
         finally:
             self.ready = False
 
@@ -234,16 +241,58 @@ class ILinkClient:
             kind = 'file'
         return dict(kind=kind, name=name, path=str(path.resolve()))
 
-    async def send(self, peer, text, context_token):
-        if not context_token:
-            return 'failed', 'missing_context_token'
+    async def send(self, peer, text, context_token=None):
         try:
             await self.post('sendmessage', {'msg': {'from_user_id': '', 'to_user_id': peer,
                 'client_id': 'bridge-' + secrets.token_hex(12), 'message_type': 2, 'message_state': 2,
-                'item_list': [{'type': 1, 'text_item': {'text': text}}], 'context_token': context_token}})
+                'item_list': [{'type': 1, 'text_item': {'text': text}}],
+                **({'context_token': context_token} if context_token else {})}})
             return 'sent', None
         except Exception:
             return 'unknown', 'ilink_delivery_unconfirmed'
+
+    async def send_file(self, peer, path, context_token):
+        if not context_token:
+            return 'failed', 'missing_context_token'
+        stage = 'read'
+        try:
+            from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+            from cryptography.hazmat.primitives.padding import PKCS7
+            path = Path(path)
+            is_image = attachment_kind(path) == 'image'
+            plain = await asyncio.to_thread(path.read_bytes)
+            key, filekey = secrets.token_bytes(16), secrets.token_hex(16)
+            padder = PKCS7(128).padder()
+            padded = padder.update(plain) + padder.finalize()
+            encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+            encrypted = encryptor.update(padded) + encryptor.finalize()
+            stage = 'upload_url'
+            value = await self.post('getuploadurl', dict(filekey=filekey, media_type=1 if is_image else 3,
+                to_user_id=peer, rawsize=len(plain), rawfilemd5=hashlib.md5(plain).hexdigest(),
+                filesize=len(encrypted), no_need_thumb=True, aeskey=key.hex()))
+            url = value.get('upload_full_url')
+            if not url:
+                param = value.get('upload_param')
+                if not param: raise ValueError('Missing upload URL')
+                url = CDN_URL.removesuffix('/download') + '/upload?' + urlencode(
+                    {'encrypted_query_param': param, 'filekey': filekey})
+            stage = 'upload'
+            response = await self.client.post(url, content=encrypted,
+                headers={'Content-Type': 'application/octet-stream'}, timeout=None)
+            response.raise_for_status()
+            download = response.headers.get('x-encrypted-param')
+            if not download: raise ValueError('Missing download reference')
+            media = {'encrypt_query_param': download,
+                     'aes_key': base64.b64encode(key.hex().encode()).decode(), 'encrypt_type': 1}
+            item = ({'type': 2, 'image_item': {'media': media, 'mid_size': len(encrypted)}} if is_image
+                    else {'type': 4, 'file_item': {'file_name': path.name, 'len': str(len(plain)), 'media': media}})
+            stage = 'send'
+            await self.post('sendmessage', {'msg': {'from_user_id': '', 'to_user_id': peer,
+                'client_id': 'bridge-' + secrets.token_hex(12), 'message_type': 2, 'message_state': 2,
+                'context_token': context_token, 'item_list': [item]}})
+            return 'sent', None
+        except Exception as exc:
+            return 'unknown' if stage == 'send' else 'failed', stage + ':' + type(exc).__name__
 
     async def close(self):
         await self.client.aclose()

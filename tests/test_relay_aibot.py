@@ -3,31 +3,7 @@ import yaml
 
 from agent_bridge.relay.aibot import BotSender, binding_candidate
 from agent_bridge.relay.settings import BotSettings, load
-from tests.test_relay import config, service, event
-
-
-class Client:
-    def __init__(self, error=None, ack=None):
-        self.events, self.calls = {}, []
-        self.error, self.ack, self.closed = error, ack, False
-
-    def on(self, name, handler):
-        self.events[name] = handler
-
-    async def connect(self):
-        if self.error:
-            self.events['error'](self.error)
-        else:
-            self.events['authenticated']()
-
-    async def send_message(self, chat_id, body):
-        self.calls.append((chat_id, body))
-        if isinstance(self.ack, Exception):
-            raise self.ack
-        return self.ack
-
-    def disconnect(self):
-        self.closed = True
+from tests.helpers import Client, event
 
 
 def test_bot_config_without_webhook(config, monkeypatch):

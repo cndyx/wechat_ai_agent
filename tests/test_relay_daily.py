@@ -8,31 +8,13 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from agent_bridge.models import NativeSession, ProviderRun
-from agent_bridge.relay.daily import COMPLETE, INCOMPLETE, DailyBriefing
+from agent_bridge.models import ProviderRun
+from agent_bridge.relay.daily import DailyBriefing
 from agent_bridge.relay.history import CHINA, MessageHistory, now_text, snapshot
-from agent_bridge.relay.panel_control import PanelControl
 from agent_bridge.relay.service import Service
 from agent_bridge.relay.sessions import Sessions
-from agent_bridge.relay.settings import BotSettings, DailySettings, load
-from tests.test_relay import config, Adapter
-from tests.test_relay_followup import frame
-
-
-@pytest.fixture
-def daily(config):
-    settings = load(config[0])
-    settings = replace(settings, aibot=BotSettings('target'),
-        daily_briefing=DailySettings(config[0].parent))
-    history = MessageHistory(settings.state_dir / 'messages.jsonl', settings.account)
-    adapter = Adapter()
-    async def run(native, request):
-        adapter.calls.append((native, request))
-        return ProviderRun((), SimpleNamespace(final_response='简报正文\n' + COMPLETE), native.native_session_id)
-    adapter.run = run
-    briefing = DailyBriefing(settings, adapter)
-    briefing.initialize(history.header['recorded_at'])
-    return briefing, history, adapter
+from agent_bridge.relay.settings import load
+from tests.helpers import Adapter, frame, panel_window
 
 
 async def test_dedicated_session_and_incremental_frozen_range(daily):
@@ -43,8 +25,9 @@ async def test_dedicated_session_and_incremental_frozen_range(daily):
         history.append('received', event_id='second', content='生成过程中收到')
         return await real_run(native, request)
     adapter.run = arrive_during_run
-    _, text, complete = await briefing.generate()
-    assert complete and text == '简报正文'
+    _, text = await briefing.generate()
+    assert text == '简报正文'
+    briefing.start_delivery()
     assert adapter.created == ['daily-briefing']
     manifest = json.loads(Path(briefing.state['range_file']).read_text(encoding='utf-8'))
     first = Path(manifest['sources'][0]['file']).read_text(encoding='utf-8')
@@ -58,19 +41,20 @@ async def test_dedicated_session_and_incremental_frozen_range(daily):
     second = Path(manifest['sources'][0]['file']).read_text(encoding='utf-8')
     assert 'second' in second and 'first' not in second
     assert manifest['start'] == previous_cutoff and adapter.created == ['daily-briefing']
-    assert COMPLETE not in Path(resumed.state['report']).read_text(encoding='utf-8')
     assert str(Path(briefing.state['range_file'])) in adapter.calls[0][1].prompt
 
 
-@pytest.mark.parametrize('response', ['未能读取登记表\n' + INCOMPLETE, '未按约定返回标记'])
-async def test_incomplete_keeps_range_and_does_not_auto_retry(daily, response):
+@pytest.mark.parametrize('response', ['未能读取登记表', '未按约定返回标记'])
+async def test_incomplete_consumed_on_push_without_auto_retry(daily, response):
     briefing, history, adapter = daily
     history.append('received', content='业务消息')
     async def run(*args):
         return ProviderRun((), SimpleNamespace(final_response=response), 'test-thread')
     adapter.run = run
-    _, _, complete = await briefing.generate()
-    assert not complete and 'cutoff' not in briefing.state and 'cursors' not in briefing.state
+    await briefing.generate()
+    assert 'cutoff' not in briefing.state
+    briefing.start_delivery()
+    assert briefing.state['cutoff'] and briefing.state['cursors']
     assert not briefing.due()
     briefing.request_path.touch()
     assert briefing.due()  # Explicit manual retry remains possible.
@@ -79,6 +63,7 @@ async def test_incomplete_keeps_range_and_does_not_auto_retry(daily, response):
 async def test_exception_keeps_successful_range(daily):
     briefing, _, adapter = daily
     await briefing.generate()
+    briefing.start_delivery()
     cutoff, cursors = briefing.state['cutoff'], briefing.state['cursors'].copy()
     async def fail(*args):
         raise TimeoutError('provider failure')
@@ -101,14 +86,15 @@ def test_all_sources_and_missing_journal_are_explicit(tmp_path):
     assert any('missing' in gap for gap in manifest['gaps'])
 
 
-async def test_missing_history_cannot_advance_cursor(daily):
+async def test_missing_history_does_not_block_consuming_range(daily):
     briefing, _, _ = daily
     briefing.options = replace(briefing.options, additional_histories=(briefing.directory / 'missing',))
-    _, _, complete = await briefing.generate()
-    assert not complete and 'cutoff' not in briefing.state
+    await briefing.generate()
+    briefing.start_delivery()
+    assert briefing.state['cutoff']
 
 
-async def test_normal_messages_recorded_before_context_truncation(daily):
+async def test_normal_messages_kept_in_journal_and_context(daily):
     briefing, history, adapter = daily
     sender = SimpleNamespace()
     service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), adapter, sender)
@@ -122,7 +108,7 @@ async def test_normal_messages_recorded_before_context_truncation(daily):
     lines = [json.loads(s) for s in history.path.read_text(encoding='utf-8').splitlines()]
     records = [r for r in lines if r['type'] == 'received']
     assert len(records) == 55 and all(len(r['data']['content']) == 1200 for r in records)
-    assert len(service.group_context['test@chatroom']) == 50  # Existing chat behavior unchanged.
+    assert len(service.group_context['test@chatroom']) == 55
 
 
 def test_beijing_schedule_once_per_day_and_manual_only(daily):
@@ -169,7 +155,6 @@ async def test_unquoted_mention_uses_briefing_session_without_advancing_range(da
     assert not service.adapter.calls and not adapter.created
     assert briefing.state == before
     assert len(sent) == 1 and sent[0].startswith('每日简报助手\n任务：')
-    assert COMPLETE not in sent[0]
     records = history.path.read_text(encoding='utf-8')
     assert 'received' in records and 'reply' in records and 'delivery' in records
 
@@ -186,7 +171,7 @@ async def test_service_reuses_delivery_and_does_not_rollback_on_send_failure(dai
     briefing, _, adapter = daily
     class Bot:
         async def send(self, text):
-            assert text.startswith('每日简报\n任务：') and COMPLETE not in text
+            assert text.startswith('每日简报\n任务：')
             return 'failed', 'test'
     service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), adapter, Bot())
     service.daily = briefing
@@ -196,8 +181,6 @@ async def test_service_reuses_delivery_and_does_not_rollback_on_send_failure(dai
 
 
 def test_settings_and_panel_roundtrip(config, monkeypatch):
-    from PySide6.QtWidgets import QApplication
-    from agent_bridge.relay.panel import RelayPanel
     path, raw = config
     for name in ('dx-project-overview',):
         skill = path.parent / 'skills' / name / 'SKILL.md'
@@ -207,18 +190,13 @@ def test_settings_and_panel_roundtrip(config, monkeypatch):
     raw['daily_briefing'] = dict(skills_directory=str(path.parent), time='20:00', start_at='', timeout=1800, additional_histories=[])
     path.write_text(yaml.safe_dump(raw), encoding='utf-8')
     assert load(path, validate_credentials=False).daily_briefing.time == '20:00'
-    monkeypatch.setattr(RelayPanel, 'refresh', lambda self: None)
-    app = QApplication.instance() or QApplication([])
-    window = RelayPanel(path)
-    try:
+    with panel_window(path, monkeypatch) as window:
         window.timer.stop()
-        assert window.form_data()['daily_briefing'] == raw['daily_briefing']
+        assert window.form_data()['daily_briefing'] == {k: v for k, v in raw['daily_briefing'].items() if k not in {'start_at', 'timeout'}}
         window.daily_time.setText('21:15')
         assert window.form_data()['daily_briefing']['time'] == '21:15'
         window.daily_enabled.setChecked(False)
         assert 'daily_briefing' not in window.form_data()
-    finally:
-        window.dirty = False; window.close(); app.processEvents()
     raw['daily_briefing']['time'] = '25:00'
     path.write_text(yaml.safe_dump(raw), encoding='utf-8')
     with pytest.raises(ValueError):
@@ -245,3 +223,36 @@ async def test_quoted_briefing_reuses_thread_and_preserves_range(daily, title):
     assert '请把结论压缩成一句话' in adapter.calls[-1][1].prompt
     assert briefing.state==before and not service.adapter.calls
     service.deliver.assert_awaited_once()
+
+
+async def test_daily_model_run_has_no_task_deadline(daily, monkeypatch):
+    briefing, _, adapter = daily
+    original = adapter.run
+    async def slow(*args, **kwargs):
+        await asyncio.sleep(0.02)
+        return await original(*args, **kwargs)
+    adapter.run = slow
+    async def no_deadline(*args, **kwargs):
+        args[0].close()
+        raise AssertionError('model task must not use wait_for')
+    monkeypatch.setattr('agent_bridge.relay.daily.asyncio.wait_for', no_deadline)
+    _, text = await briefing.generate()
+    assert text == '简报正文'
+
+
+async def test_push_exception_still_consumes_range_and_preserves_new_messages(daily):
+    briefing, history, adapter = daily
+    history.append('received', event_id='before-push', content='旧消息')
+    class Bot:
+        async def send(self, text):
+            history.append('received', event_id='during-push', content='新消息')
+            raise ConnectionError('send failed')
+    service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), adapter, Bot())
+    service.daily = briefing
+    await service.handle_daily()
+    assert briefing.state['cutoff'] and briefing.state['delivery'] == 'unknown'
+    assert history.path.exists()
+    await briefing.generate()
+    manifest = json.loads(Path(briefing.state['range_file']).read_text(encoding='utf-8'))
+    content = Path(manifest['sources'][0]['file']).read_text(encoding='utf-8')
+    assert 'during-push' in content and 'before-push' not in content

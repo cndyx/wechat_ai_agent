@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import json
-from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -10,10 +9,7 @@ import pytest
 from agent_bridge.relay.ilink import ILinkClient, checked_base
 from agent_bridge.relay.history import MessageHistory
 from agent_bridge.relay.settings import Source
-from tests.test_relay import config, service
-
-
-CREDS = dict(bot_token='secret-token', ilink_bot_id='bot', ilink_user_id='peer')
+from tests.helpers import CREDS
 
 
 async def test_poll_filters_source_and_self_deduplicates_and_saves_cursor(tmp_path):

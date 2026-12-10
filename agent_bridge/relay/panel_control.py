@@ -12,7 +12,7 @@ import tempfile
 import psutil
 import yaml
 
-from .settings import load
+from .settings import load, check_source_update
 from .sessions import Sessions
 
 
@@ -97,9 +97,13 @@ class PanelControl:
 
     def save(self, raw):
         settings = self.validate(raw)
-        if self.processes():
-            raise ValueError('请先停止服务，或使用“保存并重启”')
         previous = self.settings()
+        if self.processes():
+            check_source_update(previous, settings)
+            temporary = self.config.with_suffix(self.config.suffix + '.tmp')
+            temporary.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding='utf-8')
+            temporary.replace(self.config)
+            return  # The running service attaches new listeners; do not touch its sessions.
         old_sessions = Sessions(previous.state_dir / 'sessions.json', previous.account)
         next_sources = {s.conversation: s for s in settings.sources}
         retired = set()

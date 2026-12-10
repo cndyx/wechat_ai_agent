@@ -9,7 +9,7 @@ import yaml
 from agent_bridge.models import Attachment
 from agent_bridge.relay.accounts import Accounts
 from agent_bridge.relay.settings import Source, AddedPrompts
-from tests.test_relay import config, service, personal_event
+from tests.helpers import personal_event
 
 
 def configure(service, tmp_path):
@@ -88,6 +88,25 @@ async def test_two_users_same_peer_on_different_services_never_mix_context(servi
     await run_event(service, ilink('处理。', 'first-request'))
     assert '张三的资料' in service.adapter.calls[-1][1].prompt
     assert '李四的资料' not in service.adapter.calls[-1][1].prompt
+
+
+async def test_missing_personal_file_is_checked_again_before_ilink_request(service, tmp_path):
+    from unittest.mock import Mock
+    configure(service, tmp_path)
+    await bind(service, '张三')
+    attachment = Attachment('file', '图纸.pdf', str(tmp_path / '图纸.pdf'))
+    prepare = Mock(side_effect=[('文件未下载', ()), ('文件已接收', (attachment,))])
+    service.media = SimpleNamespace(prepare=prepare)
+    await run_event(service, personal_event(service, type='文件/链接/卡片', local_id=2))
+    assert prepare.call_count == 1
+    assert not service.adapter.calls
+    await run_event(service, ilink('处理图纸。'))
+    request = service.adapter.calls[-1][1]
+    assert prepare.call_count == 2
+    assert request.input_attachments == (attachment,)
+    assert '文件已接收' in request.prompt and '文件未下载' not in request.prompt
+    assert 'pending_media' not in request.prompt
+    assert not service.personal_context
 
 
 async def test_binding_uses_ilink_id_and_rejects_unknown_target(service, tmp_path):
@@ -173,3 +192,73 @@ def test_manual_outlet_rejects_unknown_and_cross_transport(config):
     assert control.validate(raw).sources[0].reply_to=='ilink:peer'
     raw['sources'][1]['reply_to']='wxid_test'
     with pytest.raises(ValueError, match='原会话'): control.validate(raw)
+
+
+async def test_clear_ilink_removes_bound_context_and_batches_only(service, tmp_path):
+    configure(service, tmp_path)
+    await bind(service, '张三')
+    await bind(service, '李四', 'second')
+    await run_event(service, personal_event(service, content='已暂存'))
+    await run_event(service, personal_event(service, username='wxid_other', content='别人的资料', local_id=2))
+    service.sessions.bind('ilink:first:peer', 'existing-chat')
+    service.enqueue(ilink('已排队。', 'queued'))
+    service.enqueue(ilink('。', 'start'))
+    service.enqueue(ilink('收集中', 'buffer'))
+    service.enqueue(personal_event(service, content='还在排队', local_id=3))
+    service.enqueue(ilink('/clear', 'clear'))
+    assert not service.private_collecting and not service.private_buffers
+    assert 'wxid_test' not in service.personal_context
+    assert service.personal_context['wxid_other'][0]['text'] == '别人的资料'
+    assert service.pending.qsize() == 1
+    # Messages arriving after /clear must survive its delayed acknowledgement.
+    service.enqueue(ilink('清除后的内容', 'after'))
+    await service.handle(await service.next_event())
+    assert service.private_buffers['ilink:first:peer'][0][2]['content'] == '清除后的内容'
+    assert not service.adapter.calls
+    assert service.sessions.get('ilink:first:peer') == 'existing-chat'
+    assert '已清空' in service.ilinks['first'].send.call_args.args[1]
+    service.clear_private('ilink:first:peer')
+
+
+async def test_personal_clear_is_readonly_and_not_staged(service, tmp_path):
+    configure(service, tmp_path)
+    await run_event(service, personal_event(service, content='旧资料'))
+    service.enqueue(personal_event(service, content='排队资料', local_id=2))
+    service.enqueue(personal_event(service, content='/clear', local_id=3))
+    assert not service.personal_context and service.pending.empty()
+    assert not service.adapter.calls and not service.bot.calls
+    await run_event(service, personal_event(service, content='新资料', local_id=4))
+    assert [m['text'] for m in service.personal_context['wxid_test']] == ['新资料']
+
+
+async def test_clear_during_personal_attachment_read_does_not_restore_it(service, tmp_path):
+    configure(service, tmp_path)
+    started, finish = asyncio.Event(), asyncio.Event()
+    async def prepare(*args):
+        started.set()
+        await finish.wait()
+        return {'kind': '文本', 'content': '旧附件'}, ()
+    service.prepare_message = prepare
+    task = asyncio.create_task(service.handle(personal_event(service, type='图片')))
+    await started.wait()
+    service.enqueue(personal_event(service, content='/clear', local_id=2))
+    finish.set()
+    await task
+    assert not service.personal_context
+
+
+async def test_wecom_clear_cancels_merge_timer_without_reset(service, tmp_path):
+    configure(service, tmp_path)
+    user = 'wecom:person'
+    service.sources[user] = Source(user, '企微私聊')
+    service.send_reply = AsyncMock()
+    def message(text):
+        return text, user, dict(kind='文本', content=text, sender='person', origin='wecom_private', reply_target='person')
+    service.enqueue(message('未提交'))
+    timer = service.private_timers[user]
+    service.enqueue(message('/clear'))
+    assert timer.cancelled() and not service.private_buffers
+    await service.handle(await service.next_event())
+    assert not service.adapter.calls
+    service.adapter.archive_session.assert_not_awaited()
+    service.send_reply.assert_awaited_once()

@@ -5,8 +5,7 @@ import pytest
 
 from agent_bridge.models import ProviderRun
 from agent_bridge.relay.service import GROUP_IDLE_SECONDS
-from tests.test_relay import config, service
-from tests.test_relay_context import group_event
+from tests.helpers import group_event
 
 
 async def test_new_message_resets_three_minute_deadline(service):

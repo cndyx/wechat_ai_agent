@@ -2,12 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent_bridge.agents.base import AgentParser
 from agent_bridge.models import EventType, ProviderRun, UnifiedEvent, UnifiedResponse
 from agent_bridge.parsers.base import class_key, to_plain
 
 
-class CodexParser(AgentParser):
+class CodexParser:
     provider = "codex"
 
     def parse_event(self, raw_event: Any) -> list[UnifiedEvent]:

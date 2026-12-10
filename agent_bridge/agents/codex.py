@@ -6,7 +6,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
-from agent_bridge.agents.base import AgentAdapter
 from agent_bridge.models import (
     AgentRequest,
     HealthStatus,
@@ -29,7 +28,7 @@ class CodexAdapterSettings:
     base_instructions: str | None = None
 
 
-class CodexAdapter(AgentAdapter):
+class CodexAdapter:
     provider = "codex"
 
     def __init__(self, settings: CodexAdapterSettings | None = None) -> None:
@@ -38,6 +37,8 @@ class CodexAdapter(AgentAdapter):
         self._threads: dict[str, Any] = {}
         self._thread_models: dict[str, str | None] = {}
         self._turns: dict[str, Any] = {}
+        self._input_handlers = {}
+        self._input_requests = set()
 
     async def _get_client(self) -> Any:
         if self._client is None:
@@ -47,8 +48,16 @@ class CodexAdapter(AgentAdapter):
                 raise RuntimeError(
                     "Codex adapter requires: pip install -e .[codex]"
                 ) from exc
-            self._client = AsyncCodex()
+            from openai_codex.client import CodexConfig
+            from .codex_input import install_input_handler
+            self._client = AsyncCodex(CodexConfig(config_overrides=(
+                'features.default_mode_request_user_input=true',)))
+            install_input_handler(self._client, self._request_input, self._input_requests)
         return self._client
+
+    async def _request_input(self, params):
+        handler = self._input_handlers.get(params.get('threadId'))
+        return await handler(params) if handler else {'answers': {}}
 
     def _sdk_options(self) -> dict[str, Any]:
         from openai_codex import ApprovalMode, Sandbox
@@ -118,13 +127,11 @@ class CodexAdapter(AgentAdapter):
         if native.native_session_id in self._threads:
             return
         client = await self._get_client()
+        options = dict(cwd=native.working_directory,
+                       model=native.model or self.settings.model,
+                       **self._sdk_options())
         try:
-            thread = await client.thread_resume(
-                native.native_session_id,
-                cwd=native.working_directory,
-                model=native.model or self.settings.model,
-                **self._sdk_options(),
-            )
+            thread = await client.thread_resume(native.native_session_id, **options)
         except Exception as exc:
             if not self._is_archived_session_error(exc):
                 raise
@@ -138,12 +145,7 @@ class CodexAdapter(AgentAdapter):
                 native.native_session_id,
             )
             await unarchive(native.native_session_id)
-            thread = await client.thread_resume(
-                native.native_session_id,
-                cwd=native.working_directory,
-                model=native.model or self.settings.model,
-                **self._sdk_options(),
-            )
+            thread = await client.thread_resume(native.native_session_id, **options)
         self._threads[native.native_session_id] = thread
         self._thread_models[native.native_session_id] = (
             native.model or self.settings.model
@@ -155,27 +157,17 @@ class CodexAdapter(AgentAdapter):
         request: AgentRequest,
         on_text_delta: TextDeltaCallback | None = None,
         on_progress: TextDeltaCallback | None = None,
+        on_user_input=None,
     ) -> ProviderRun:
         await self.resume_session(native)
         thread = self._threads[native.native_session_id]
-        prompt = render_request_prompt(request)
-        turn_input: Any = prompt
-        images = tuple(
-            item
-            for item in request.input_attachments
-            if item.kind == "image" and item.path
-        )
-        if images:
-            from openai_codex import LocalImageInput, TextInput
-
-            turn_input = [
-                TextInput(prompt),
-                *(LocalImageInput(str(item.path)) for item in images),
-            ]
+        turn_input = self._turn_input(render_request_prompt(request), request.input_attachments)
         candidates = self._model_candidates(native, thread.id)
         for index, model in enumerate(candidates):
             turn = None
             try:
+                if on_user_input is not None:
+                    self._input_handlers[thread.id] = on_user_input
                 turn = await thread.turn(turn_input, model=model)
                 self._turns[request.job_id] = turn
                 if on_text_delta is None and on_progress is None:
@@ -197,6 +189,7 @@ class CodexAdapter(AgentAdapter):
                 )
                 continue
             finally:
+                self._input_handlers.pop(thread.id, None)
                 if self._turns.get(request.job_id) is turn:
                     self._turns.pop(request.job_id, None)
             self._thread_models[thread.id] = model
@@ -255,6 +248,28 @@ class CodexAdapter(AgentAdapter):
 
         return await _collect_async_turn_result(observed_stream(), turn_id=turn.id)
 
+    @staticmethod
+    def _turn_input(prompt, attachments):
+        images = [item for item in attachments if item.kind == 'image' and item.path]
+        if not images:
+            return prompt
+        from openai_codex import LocalImageInput, TextInput
+        return [TextInput(prompt), *(LocalImageInput(str(item.path)) for item in images)]
+
+    async def steer(self, job_id, prompt, attachments=()):
+        """False means the exact task is no longer active; other errors propagate."""
+        turn = self._turns.get(job_id)
+        if turn is None:
+            return False
+        from openai_codex.errors import InvalidRequestError
+        try:
+            await turn.steer(self._turn_input(prompt, attachments))
+        except InvalidRequestError as exc:
+            if 'no active turn' in str(exc).lower():
+                return False
+            raise
+        return True
+
     async def cancel(self, job_id: str) -> None:
         turn = self._turns.get(job_id)
         if turn is not None:
@@ -269,6 +284,8 @@ class CodexAdapter(AgentAdapter):
         return HealthStatus(True, f"Codex SDK ready; account={bool(account)}")
 
     async def close(self) -> None:
+        for pending in list(self._input_requests):
+            pending.cancel()
         if self._client is not None:
             await self._client.close()
         self._client = None

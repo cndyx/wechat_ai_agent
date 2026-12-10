@@ -1,2 +1,2 @@
-"""Agent adapters and provider factory."""
+"""Codex session adapter."""
 

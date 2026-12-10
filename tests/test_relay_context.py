@@ -1,11 +1,5 @@
 from agent_bridge.relay.service import accept
-from agent_bridge.relay.settings import Source
-from tests.test_relay import config, service, raw
-
-
-def group_event(service, content, group="test@chatroom"):
-    service.sources[group] = Source(group, group, prefix="/ai")
-    return accept(raw(username=group, content=content), service.sources, service.self_id, service.settings.account)
+from tests.helpers import group_event, raw
 
 
 async def test_ordinary_messages_wait_for_trigger_and_stay_in_own_group(service):
@@ -24,12 +18,12 @@ async def test_ordinary_messages_wait_for_trigger_and_stay_in_own_group(service)
     assert service.adapter.calls[1][1].prompt == "下一问"
 
 
-async def test_context_is_bounded_and_not_persisted(service):
+async def test_context_is_complete_and_not_persisted(service):
     for i in range(60):
         await service.handle(group_event(service, f"{i}:" + "长" * 1200))
     saved = service.group_context["test@chatroom"]
-    assert len(saved) == 50 and saved[0]["text"].startswith("10:")
-    assert all(len(item["text"]) <= 1000 for item in saved)
+    assert len(saved) == 60 and saved[0]["text"].startswith("0:")
+    assert all(item["text"] == f"{i}:" + "长" * 1200 for i, item in enumerate(saved))
     assert not service.settings.state_dir.exists()
 
 

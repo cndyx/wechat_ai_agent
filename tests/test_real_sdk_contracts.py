@@ -1,4 +1,3 @@
-import base64
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -23,9 +22,6 @@ def test_codex_sdk_exports_expected_security_options() -> None:
     assert options["approval_mode"].value == "deny_all"
 
 
-
-
-@pytest.mark.asyncio
 async def test_codex_stream_collects_delta_and_final_result() -> None:
     from openai_codex.generated.v2_all import (
         AgentMessageDeltaNotification,
@@ -93,7 +89,6 @@ async def test_codex_stream_collects_delta_and_final_result() -> None:
     assert result.final_response == "final"
 
 
-@pytest.mark.asyncio
 async def test_codex_capacity_error_falls_back_and_remembers_model() -> None:
     selected_models = []
 
@@ -149,7 +144,6 @@ async def test_codex_capacity_error_falls_back_and_remembers_model() -> None:
     ]
 
 
-@pytest.mark.asyncio
 async def test_codex_non_capacity_error_does_not_switch_model() -> None:
     selected_models = []
 
@@ -194,7 +188,6 @@ async def test_codex_non_capacity_error_does_not_switch_model() -> None:
     assert selected_models == ["gpt-5.6-sol"]
 
 
-@pytest.mark.asyncio
 async def test_codex_resume_unarchives_archived_session() -> None:
     calls = []
 
@@ -231,7 +224,6 @@ async def test_codex_resume_unarchives_archived_session() -> None:
     assert adapter._threads["thread-1"].id == "thread-1"
 
 
-@pytest.mark.asyncio
 async def test_codex_passes_local_images_as_native_turn_inputs(tmp_path: Path) -> None:
     from openai_codex import LocalImageInput, TextInput
 

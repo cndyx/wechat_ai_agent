@@ -4,9 +4,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agent_bridge.relay.health import HealthMonitor, Outages
+from agent_bridge.relay.health import Outages
 from agent_bridge.relay.settings import Source
-from tests.test_relay import config, service
 
 
 def test_half_hour_continuous_once_and_recovery_rearms():
