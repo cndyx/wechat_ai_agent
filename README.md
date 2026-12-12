@@ -27,7 +27,7 @@ python -m agent_bridge.relay --config config.wecom.yaml briefing
 
 `check` 检查本地配置；`run` 启动服务，Ctrl+C 停止；`briefing` 向正在运行的服务提交一次简报请求。同一状态目录只运行一个服务实例。面板关闭后服务继续运行。
 
-Codex 子对话使用 `full-access / never`，复用本机 Codex 登录。
+Codex 子对话使用 `full-access / never`，复用本机 Codex 登录。Bridge 每轮请求使用 `medium`（中等）推理强度，适用于新会话、已有会话和每日简报；本机 Codex 全局设置不变。
 
 ### 企业微信接入
 
@@ -73,6 +73,8 @@ python -m agent_bridge.relay.aibot --code YOUR_UNIQUE_TEST_CODE
 普通群消息和附件按群保留完整内容。连续 3 分钟没有新的有效消息后，提交本轮背景作一次静默巡检；新消息重置计时，前缀请求携带并消费同批背景。自发、系统及发送者不明的消息不计入。
 
 巡检按业务技能更新进度及有价值记录；有结果时发送简短回复，`[[NO_REPLY]]` 或空结果不发送。没有新消息不重复巡检。每次巡检会调用一次模型。
+
+每轮只附加简短的静默巡检任务说明。回复出口、结果报告和静默标记放在固定群聊提示词中；业务处理规则按任务读取相关 Skill。
 
 ### 私聊消息合并
 

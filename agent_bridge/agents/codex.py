@@ -168,7 +168,7 @@ class CodexAdapter:
             try:
                 if on_user_input is not None:
                     self._input_handlers[thread.id] = on_user_input
-                turn = await thread.turn(turn_input, model=model)
+                turn = await thread.turn(turn_input, model=model, effort="medium")
                 self._turns[request.job_id] = turn
                 if on_text_delta is None and on_progress is None:
                     result = await turn.run()

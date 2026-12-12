@@ -107,7 +107,8 @@ async def test_codex_capacity_error_falls_back_and_remembers_model() -> None:
     class Thread:
         id = "thread-1"
 
-        async def turn(self, _prompt: str, *, model: str | None = None):
+        async def turn(self, _prompt: str, *, model: str | None = None, effort=None):
+            assert effort == "medium"
             selected_models.append(model)
             return Turn(model)
 
@@ -156,7 +157,8 @@ async def test_codex_non_capacity_error_does_not_switch_model() -> None:
     class Thread:
         id = "thread-1"
 
-        async def turn(self, _prompt: str, *, model: str | None = None):
+        async def turn(self, _prompt: str, *, model: str | None = None, effort=None):
+            assert effort == "medium"
             selected_models.append(model)
             return Turn()
 
@@ -224,7 +226,8 @@ async def test_codex_resume_unarchives_archived_session() -> None:
     assert adapter._threads["thread-1"].id == "thread-1"
 
 
-async def test_codex_passes_local_images_as_native_turn_inputs(tmp_path: Path) -> None:
+@pytest.mark.parametrize("existing_session", [False, True])
+async def test_codex_passes_images_and_medium_effort_to_new_or_resumed_threads(tmp_path: Path, existing_session) -> None:
     from openai_codex import LocalImageInput, TextInput
 
     captured = []
@@ -238,9 +241,19 @@ async def test_codex_passes_local_images_as_native_turn_inputs(tmp_path: Path) -
     class Thread:
         id = "thread-image"
 
-        async def turn(self, value, *, model=None):
+        async def turn(self, value, *, model=None, effort=None):
+            assert effort == "medium"
             captured.append(value)
             return Turn()
+
+    class Client:
+        async def thread_start(self, **_kwargs):
+            assert not existing_session
+            return Thread()
+
+        async def thread_resume(self, thread_id, **_kwargs):
+            assert existing_session and thread_id == "thread-image"
+            return Thread()
 
     image = tmp_path / "incoming.png"
     image.write_bytes(b"png")
@@ -260,10 +273,13 @@ async def test_codex_passes_local_images_as_native_turn_inputs(tmp_path: Path) -
         input_attachments=(Attachment("image", path=str(image)),),
     )
     adapter = CodexAdapter()
-    adapter._threads["thread-image"] = Thread()
-    native = NativeSession(
-        "native-image", "session-image", "codex", "thread-image", str(tmp_path)
-    )
+    adapter._client = Client()
+    if existing_session:
+        native = NativeSession(
+            "native-image", "session-image", "codex", "thread-image", str(tmp_path)
+        )
+    else:
+        native = await adapter.create_session("session-image", str(tmp_path))
 
     await adapter.run(native, request)
 
