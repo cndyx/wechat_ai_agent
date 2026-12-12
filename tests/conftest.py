@@ -40,7 +40,7 @@ def service(config):
 def daily(config):
     settings = load(config[0])
     settings = replace(settings, aibot=BotSettings('target'),
-        daily_briefing=DailySettings(config[0].parent))
+        daily_briefing=DailySettings())
     history = MessageHistory(settings.state_dir / 'messages.jsonl', settings.account)
     adapter = Adapter()
     async def run(native, request):

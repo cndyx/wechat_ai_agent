@@ -1,4 +1,4 @@
-"""One dedicated Codex chat, one range cursor, no retries or durable task queue."""
+"""Generate a report from pending messages, then consume only that batch."""
 from __future__ import annotations
 
 import asyncio
@@ -11,7 +11,8 @@ from uuid import uuid4
 from agent_bridge.agents.codex import CodexAdapter, CodexAdapterSettings
 from agent_bridge.models import AgentContext, AgentRequest, ConversationType, NativeSession, UnifiedMessage
 from agent_bridge.parsers.codex import CodexParser
-from .history import CHINA, now_text, snapshot, write_json
+from .accounts import Accounts
+from .history import CHINA, consume_snapshot, discard_before, now_text, snapshot, write_json
 
 log = logging.getLogger(__name__)
 
@@ -26,11 +27,10 @@ class DailyBriefing:
         self.directory = settings.state_dir / 'briefings'
         self.path = self.directory / 'state.json'
         self.current_native = None
-        self.pending_range = None
         self.request_path = self.directory / 'request'
         self.state = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
         self.adapter = adapter or CodexAdapter(CodexAdapterSettings(model=settings.model,
-            sandbox='full-access', approval_mode='never', base_instructions=settings.effective_for('daily-briefing', self.options.instructions)))
+            sandbox='full-access', approval_mode='never', base_instructions=settings.prompt_for('daily-briefing', self.options.instructions)))
 
     async def reset_session(self):
         native_id = self.current_native or self.state.get("session_id")
@@ -53,6 +53,13 @@ class DailyBriefing:
         write_json(self.path, self.state)
 
     def initialize(self, recorded_since):
+        if 'cursors' in self.state:
+            local = self.settings.state_dir / 'messages.jsonl'
+            if self.state.get('cutoff') and str(local.resolve()) in self.state['cursors']:
+                discard_before(local, self.state['cutoff'])
+            self.state.pop('cursors')
+            self.state.pop('range_file', None)
+            self.save()
         if self.state.get('status') == '正在生成':
             self.state['status'] = '上次生成被中断，范围未推进'
             self.save()
@@ -67,7 +74,7 @@ class DailyBriefing:
         return bool(self.options.time and now.strftime('%H:%M') >= self.options.time
                     and self.state.get('last_attempt_date') != now.date().isoformat())
 
-    async def run_request(self, prompt, run_id, sender, transport):
+    async def run_request(self, prompt, run_id, sender, transport, *, forward_progress=True):
         native_id = self.state.get('session_id')
         if native_id:
             native = NativeSession('daily-briefing', 'daily-briefing', 'codex', native_id,
@@ -86,7 +93,7 @@ class DailyBriefing:
         from .progress import Progress
         progress = Progress(lambda text: self.progress_sender(text, run_id))
         try:
-            kwargs = {'on_progress': progress.update} if self.progress_sender else {}
+            kwargs = {'on_progress': progress.update} if forward_progress and self.progress_sender else {}
             result = await self.adapter.run(native, request, **kwargs)
         finally:
             await progress.close()
@@ -99,7 +106,10 @@ class DailyBriefing:
         if data.get('quoted'):
             content = (self.settings.added('wecom_followup', 'daily-briefing') + '\n'
                        + json.dumps({'引用回复': data['quoted'], '本次明确要求': content}, ensure_ascii=False))
-        prompt = (f'本 bridge 消息记录：{self.settings.state_dir / "messages.jsonl"}\n'
+        identity = Accounts(self.settings.accounts_file).identity('wecom:' + data['sender'], data.get('sender_name', ''))
+        content = '【Bridge 本次发送者】\n' + json.dumps(identity, ensure_ascii=False) + '\n' + content
+        prompt = (f'最近简报：{self.state.get("report", "尚未生成")}\n'
+            f'本 bridge 待总结消息：{self.settings.state_dir / "messages.jsonl"}\n'
             f'其他 bridge 消息记录：{json.dumps([str(p) for p in self.options.additional_histories], ensure_ascii=False)}\n'
             '本次请求：\n' + content)
         result = await self.run_request(prompt, event_id, data['sender'],
@@ -107,7 +117,6 @@ class DailyBriefing:
         return CodexParser().parse_final(result).text.strip()
 
     async def generate(self):
-        self.pending_range = None
         self.request_path.unlink(missing_ok=True)
         cutoff = now_text()
         run_id = uuid4().hex[:12]
@@ -115,38 +124,40 @@ class DailyBriefing:
         self.state.update(last_attempt_date=datetime.now(CHINA).date().isoformat(), status='正在生成', pid=os.getpid())
         self.save()
         try:
-            manifest, cursors = snapshot(
+            manifest = snapshot(
                 [self.settings.state_dir / 'messages.jsonl', *self.options.additional_histories],
-                self.state.get('cursors', {}), self.state.get('cutoff', self.state['start']), cutoff, directory)
+                self.state.get('cutoff', self.state['start']), cutoff, directory)
             manifest['configured_sources'] = [dict(conversation=s.conversation, label=s.label)
                                               for s in self.settings.sources]
             write_json(directory / 'range.json', manifest)
             prompt = (
                 self.settings.added('daily_request', 'daily-briefing') + '\n' +
+                '本轮先读取角色提示词指定的当前业务技能，按其中的每日总结流程执行。\n' +
                 f'范围清单：{directory / "range.json"}\n'
             )
-            result = await self.run_request(prompt, run_id, 'relay', '')
-            text = CodexParser().parse_final(result).text.strip()
-            if not text:
+            result = await self.run_request(prompt, run_id, 'relay', '', forward_progress=False)
+            if not (getattr(result.final_result, 'final_response', None) or '').strip():
                 raise ValueError('Empty daily briefing')
+            text = CodexParser().parse_final(result).text.strip()
             report = directory / 'briefing.md'
             report.write_text(text, encoding='utf-8')
-            self.state.update(status='已生成',
-                report=str(report), range_file=str(directory / 'range.json'), delivery='尚未发送')
-            readable = {item['journal'] for item in manifest['sources']}
-            self.pending_range = (cutoff, {key: value for key, value in cursors.items() if key in readable})
+            consume_snapshot(self.settings.state_dir / 'messages.jsonl', manifest)
+            self.state.update(status='已生成', cutoff=cutoff, report=str(report), delivery='尚未发送')
+            self.state.pop('range_file', None)
             self.save()
             return run_id, text
         except Exception:
             self.state['status'] = '生成失败，范围未推进'
             self.save()
             raise
+        finally:
+            for path in directory.glob('messages-*.jsonl'):
+                path.unlink(missing_ok=True)
+            (directory / 'range.json').unlink(missing_ok=True)
 
     def start_delivery(self):
-        cutoff, cursors = self.pending_range
-        self.state.update(cutoff=cutoff, cursors=cursors, status='已提交推送', delivery='正在发送')
+        self.state.update(status='已提交推送', delivery='正在发送')
         self.save()
-        self.pending_range = None
 
     def delivered(self, status):
         self.state['delivery'] = status

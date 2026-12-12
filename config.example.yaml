@@ -26,12 +26,12 @@ discover_groups: true
 # accounts_file: ../公司账号.yaml
 
 # 提示词省略时使用程序默认；在面板编辑后保存相应字段。
-# instructions / private_instructions / general_instructions：群聊、公司私聊、通用助手。
+# instructions / private_instructions / general_instructions：群聊、公司私聊、通用助手的角色说明。
 # added_prompts：各场景的附加说明；单项留空可关闭该项。
 # 来源和每日简报可单独设置 instructions，引用 <DP> / <DPG> / <GPT> 扩展默认。
+# 公共 Bridge 协议始终由程序加入，包括渠道、进度、抄送与文件标记；独立角色不替换该协议。
 
-# 每日简报使用群聊默认提示词；业务规则从技能仓库读取。
+# 每日简报使用群聊默认角色提示词，技能入口在角色提示词中指定。
 # daily_briefing:
-#   skills_directory: C:/path/to/dx-project-assistant
 #   time: '20:00'  # 北京时间，留空仅手动生成
-#   additional_histories: []  # 其他 bridge 的 messages.jsonl
+#   additional_histories: []  # 其他 bridge 的 messages.jsonl；按时间范围只读，不清除

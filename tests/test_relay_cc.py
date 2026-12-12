@@ -1,7 +1,6 @@
 """Offline copies: fake senders only; no model chats or real messages."""
 import json
 from types import SimpleNamespace
-from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import httpx
@@ -10,6 +9,7 @@ import pytest
 from agent_bridge.relay.cc import split_copies, named_targets
 from agent_bridge.relay.ilink import ILinkClient
 from agent_bridge.relay.settings import Source
+from agent_bridge.relay.service import CC_NOTICE
 from agent_bridge.models import ProviderRun
 from tests.helpers import CREDS, event
 
@@ -27,7 +27,7 @@ async def test_copy_isolated_from_original_and_context(service):
         '标题\n', 'test', 'wxid_test', {'origin': 'wecom_private', 'context_token': 'source-secret'})
     assert status == 'sent'
     assert service.bot.calls == [('test-group', '标题\n原正文')]
-    send.assert_awaited_once_with('peer', '指定文字\n\n以上为测试来源的抄送消息，仅用于告知，无需回复。但可以引用本消息来向机器人发起提问。', None)
+    send.assert_awaited_once_with('peer', CC_NOTICE + '指定文字', None)
 
 
 async def test_final_model_output_routes_copy_with_editable_prompt(service):
@@ -38,7 +38,7 @@ async def test_final_model_output_routes_copy_with_editable_prompt(service):
         return ProviderRun((), SimpleNamespace(final_response='[[CC:杨飞]]通知正文[[/CC]]'), native.native_session_id)
     service.adapter.run = run
     await service.handle(event(service))
-    send.assert_awaited_once_with('peer', '通知正文\n\n以上为测试来源的抄送消息，仅用于告知，无需回复。但可以引用本消息来向机器人发起提问。', None)
+    send.assert_awaited_once_with('peer', CC_NOTICE + '通知正文', None)
     assert not service.bot.calls
 
 
@@ -47,7 +47,10 @@ async def test_copy_only_no_placeholder_and_unknown_name_not_leaked(service, cap
     assert await service.send_model_reply('[[CC:杨飞]]正文[[/CC]]', '', 'a', 'wxid_test', {}) == 'sent'
     assert not service.bot.calls
     assert await service.send_model_reply('[[CC:不存在]]不能发回原群[[/CC]]', '', 'b', 'wxid_test', {}) == 'failed'
-    assert send.await_count == 1 and not service.bot.calls
+    assert send.await_count == 1
+    assert len(service.bot.calls) == 1
+    assert '未找到唯一对应的 iLink 联系人' in service.bot.calls[0][1]
+    assert '不能发回原群' not in service.bot.calls[0][1]
     assert 'unknown_or_ambiguous_name' in caplog.text
 
 
@@ -60,6 +63,7 @@ async def test_ambiguous_name_and_no_retry(service):
     send.return_value = ('unknown', 'failed')
     assert await service.send_model_reply('[[CC:杨飞]]正文[[/CC]]', '', 'b', 'wxid_test', {}) == 'unknown'
     send.assert_awaited_once()
+    assert '发送结果未确认' in service.bot.calls[-1][1]
 
 
 def test_accounts_and_bound_private_use_exact_name(service):
@@ -67,9 +71,7 @@ def test_accounts_and_bound_private_use_exact_name(service):
     service.sources['wxid_test'] = Source('wxid_test', '别名', reply_to='ilink:second:peer')
     service.accounts = SimpleNamespace(read=lambda: [{'name': '杨飞', 'wechat_id': 'wxid_test'}])
     assert named_targets(service.accounts, service.sources) == {'杨飞': {'ilink:second:peer'}}
-    assert split_copies('正文[[CC:杨飞]]甲[[/CC]][[CC:张三]]乙[[/CC]]') == ('正文', [('杨飞', '甲'), ('张三', '乙')])
-    with pytest.raises(ValueError):
-        split_copies('[[CC:杨飞]]未闭合')
+    assert split_copies('正文[[CC:杨飞]]甲[[/CC]][[CC:张三]]乙[[/CC]]') == ('正文', [('杨飞', '甲'), ('张三', '乙')], [])
 
 
 async def test_text_send_without_context_omits_field(tmp_path):
@@ -91,51 +93,81 @@ def test_cc_format_is_in_initial_instructions(service):
     service.injected_adapter = None
     adapter = service.adapter_for('ilink:second:peer')
     assert '[[CC:真实姓名]]' in adapter.settings.base_instructions
-    assert adapter.settings.base_instructions == service.settings.private_instructions
+    assert adapter.settings.base_instructions.startswith(service.settings.prompt_for('ilink:second:peer'))
     assert adapter._sdk_options()['base_instructions'] == adapter.settings.base_instructions
 
 
-async def test_received_copy_enters_next_request_once_and_only_for_recipient(service):
+async def test_received_copy_is_not_injected_into_unquoted_requests(service):
     setup_target(service)
     target = 'ilink:second:peer'
     await service.send_model_reply('[[CC:杨飞]]请核对缺件[[/CC]]', '', 'copy', 'daily-briefing', {})
-    assert service.ilinks['second'].send.call_args.args[1] == (
-        '请核对缺件\n\n以上为每日简报的抄送消息，仅用于告知，无需回复。但可以引用本消息来向机器人发起提问。')
-    service.settings = replace(service.settings, added_prompts=replace(
-        service.settings.added_prompts, cc_background='已发给此人的背景：'))
+    assert service.ilinks['second'].send.call_args.args[1] == CC_NOTICE + '请核对缺件'
     await service.handle(event(service))
     assert '请核对缺件' not in service.adapter.calls[-1][1].prompt
-    assert target in service.cc_context
     await service.handle(('answer', target, dict(kind='文本', sender='peer', content='OK', origin='ilink', context_token='token')))
-    prompt = service.adapter.calls[-1][1].prompt
-    assert prompt.startswith('已发给此人的背景：')
-    assert '请核对缺件' in prompt and 'daily-briefing' in prompt and 'sent_at' in prompt
-    assert '以上为每日简报的抄送消息' in prompt
-    assert prompt.endswith('本次用户消息：\nOK')
-    assert not service.cc_context
+    assert service.adapter.calls[-1][1].prompt == 'OK'
     await service.handle(('next', target, dict(kind='文本', sender='peer', content='新问题', origin='ilink', context_token='token')))
     assert service.adapter.calls[-1][1].prompt == '新问题'
 
 
-async def test_unknown_send_not_added_and_clear_removes_pending_context(service):
+async def test_quoted_copy_reaches_model_only_when_incoming_message_quotes_it(service, tmp_path):
     send = setup_target(service)
     target = 'ilink:second:peer'
-    send.return_value = ('unknown', 'unconfirmed')
-    await service.send_model_reply('[[CC:杨飞]]未确认[[/CC]]', '', 'a', 'daily-briefing', {})
-    assert not service.cc_context
-    send.return_value = ('sent', None)
-    await service.send_model_reply('[[CC:杨飞]]已发送[[/CC]]', '', 'b', 'daily-briefing', {})
-    assert service.cc_context[target]
-    service.clear_waiting(target)
-    assert not service.cc_context
+    await service.send_model_reply('[[CC:杨飞]]请核对缺件[[/CC]]', '', 'copy', 'daily-briefing', {})
+    quoted = send.call_args.args[1]
+    client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={'ret': 0}))))
+    try:
+        data = await client.message_data(dict(from_user_id='peer', context_token='token', item_list=[
+            dict(type=1, text_item={'text': '已经核对'}, ref_msg={'message_item': {'text_item': {'text': quoted}}})]), 'answer')
+    finally:
+        await client.close()
+    await service.handle(('answer', target, data))
+    prompt = service.adapter.calls[-1][1].prompt
+    assert prompt.startswith('已经核对\n[引用背景] ')
+    assert quoted in prompt
 
 
-async def test_active_task_receives_copy_background(service):
+@pytest.mark.parametrize('answering', [False, True])
+async def test_active_task_does_not_receive_unquoted_copy_background(service, answering):
+    import asyncio
     setup_target(service)
     target = 'ilink:second:peer'
     await service.send_model_reply('[[CC:杨飞]]新增背景[[/CC]]', '', 'a', 'daily-briefing', {})
     service.adapter.steer = AsyncMock(return_value=True)
     service.live_requests[target] = dict(adapter=service.adapter, event_id='running', data={})
-    assert await service.route_active(('b', target, dict(kind='文本', sender='peer', content='一起处理', origin='ilink')))
-    assert '新增背景' in service.adapter.steer.call_args.args[1]
-    assert not service.cc_context
+    if answering:
+        future = asyncio.get_running_loop().create_future()
+        service.input_waiters[target] = dict(future=future, options=[{'label': 'PDF'}, {'label': 'STP'}], data={}, question='format')
+    content = '2' if answering else '一起处理'
+    assert await service.route_active(('b', target, dict(kind='文本', sender='peer', content=content, origin='ilink')))
+    if answering:
+        assert future.result() == 'STP'
+        service.adapter.steer.assert_not_awaited()
+    else:
+        assert service.adapter.steer.call_args.args[1] == content
+
+
+async def test_malformed_copy_preserves_reply_and_generated_attachment(service):
+    setup_target(service)
+    service.send_reply = AsyncMock(return_value='sent')
+    assert await service.send_model_reply('可发送正文\n[[CC:杨飞]]未闭合内容', '', 'a', 'wxid_test', {},
+                                         generated=['result.png']) == 'failed'
+    assert service.send_reply.await_args_list[0].args[0] == '可发送正文'
+    assert service.send_reply.await_args_list[0].kwargs == {'generated': ['result.png']}
+    assert '抄送格式错误' in service.send_reply.await_args_list[1].args[0]
+    service.ilinks['second'].send.assert_not_awaited()
+
+
+async def test_each_copy_part_has_notice_and_send_exception_is_reported(service):
+    send = setup_target(service)
+    text = '材料已到。' * 200
+    await service.send_model_reply('[[CC:杨飞]]' + text + '[[/CC]]', '', 'a', 'wxid_test', {})
+    parts = [call.args[1] for call in send.await_args_list]
+    assert len(parts) > 1 and all(p.startswith(CC_NOTICE) and len(p.encode('utf-8')) <= 1800 for p in parts)
+    assert ''.join(p.removeprefix(CC_NOTICE) for p in parts) == text
+    send.reset_mock()
+    send.side_effect = ConnectionError('unavailable')
+    assert await service.send_model_reply('[[CC:杨飞]]正文[[/CC]]', '', 'b', 'wxid_test', {}) == 'unknown'
+    send.assert_awaited_once()
+    assert '发送结果未确认' in service.bot.calls[-1][1]

@@ -128,6 +128,15 @@ class ILinkClient:
             raise ConnectionError('iLink request rejected')
         return result
 
+    async def typing_ticket(self, peer, context_token=None):
+        result = await self.post('getconfig', {'ilink_user_id': peer,
+            **({'context_token': context_token} if context_token else {})}, timeout=5)
+        return result.get('typing_ticket', '')
+
+    async def send_typing(self, peer, ticket, status):
+        await self.post('sendtyping', {'ilink_user_id': peer,
+            'typing_ticket': ticket, 'status': status}, timeout=5)
+
     async def receive(self, on_message, allowed):
         try:
             while True:

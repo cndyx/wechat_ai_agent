@@ -13,7 +13,6 @@ def setup(service):
     for user in users:
         service.sources[user] = Source(user, user)
         service.sessions.bind(user, 'old-' + user)
-        service.cc_context[user] = ['old background']
     service.sessions.bind('group@chatroom', 'keep-group')
     service.adapter.archive_session = AsyncMock()
     service.send_reply = AsyncMock(return_value='sent')
@@ -40,7 +39,7 @@ async def test_reset_all_notifies_once_each_and_preserves_non_ilink(service):
     assert service.adapter.archive_session.await_count == 2
     notices = [c for c in service.send_reply.call_args_list if c.args[0] == '管理员已经重置所有对话。']
     assert [c.args[3] for c in notices] == users
-    assert not service.cc_context and not service.reset_tasks
+    assert not service.reset_tasks
     assert not service.adapter.calls
 
 

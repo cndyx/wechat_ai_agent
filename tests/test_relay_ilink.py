@@ -46,6 +46,44 @@ async def test_send_uses_event_context_and_does_not_retry(tmp_path):
     await client.close()
 
 
+@pytest.mark.parametrize('context', [None, 'context'])
+async def test_typing_requests_use_peer_ticket_status_and_short_timeout(tmp_path, context):
+    calls = []
+    def response(req):
+        calls.append((req.url.path.rsplit('/', 1)[-1], json.loads(req.content)))
+        assert req.extensions['timeout']['read'] == 5
+        return httpx.Response(200, json={'typing_ticket': 'ticket'})
+    client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(response)))
+    try:
+        ticket = await client.typing_ticket('peer', context)
+        await client.send_typing('peer', ticket, 1)
+        await client.send_typing('peer', ticket, 2)
+        assert [name for name, _ in calls] == ['getconfig', 'sendtyping', 'sendtyping']
+        assert calls[0][1]['ilink_user_id'] == 'peer'
+        assert calls[0][1].get('context_token') == context
+        assert ('context_token' in calls[0][1]) == (context is not None)
+        assert [(body['ilink_user_id'], body['typing_ticket'], body['status'])
+                for _, body in calls[1:]] == [('peer', 'ticket', 1), ('peer', 'ticket', 2)]
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize('quoted', [
+    {'message_item': {'type': 1, 'text_item': {'text': '此前订单\n金额 100 元'}}, 'title': '备用标题'},
+    {'title': '此前订单\n金额 100 元'},
+])
+async def test_text_reference_is_separate_from_current_message(tmp_path, quoted):
+    client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda req: pytest.fail('Text references must not make network requests'))))
+    try:
+        data = await client.message_data(dict(from_user_id='peer', context_token='context', item_list=[
+            {'type': 1, 'text_item': {'text': '这笔金额对吗？'}, 'ref_msg': quoted}]), 'event')
+        assert data['content'] == '这笔金额对吗？\n[引用背景] 此前订单\n金额 100 元'
+        assert data['attachments'] == []
+    finally:
+        await client.close()
+
+
 async def test_ilink_merge_routes_only_back_to_ilink_and_redacts_context(service, tmp_path):
     service.sources['ilink:peer'] = Source('ilink:peer', 'iLink 微信')
     service.ilinks['default'] = type('Bot', (), {'send': AsyncMock(return_value=('sent', None))})()

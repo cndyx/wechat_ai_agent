@@ -8,6 +8,21 @@ class Accounts:
     def __init__(self, path):
         self.path = Path(path) if path else None
 
+    def identity(self, conversation, display_name=''):
+        if conversation.startswith('ilink:'):
+            channel, key, identifier = 'iLink 微信', 'ilink_conversation', conversation
+        elif conversation.startswith('wecom:'):
+            channel, key, identifier = '企业微信', 'wecom_userid', conversation.removeprefix('wecom:')
+        else:
+            channel, key, identifier = '个人微信', 'wechat_id', conversation
+        person = next((p for p in self.read() if identifier and p.get(key) == identifier), {})
+        identity = {'渠道': channel, '渠道标识': identifier}
+        if person.get('name'):
+            identity['姓名'] = person['name']
+        elif display_name:
+            identity['显示名'] = display_name
+        return identity
+
     def read(self):
         if not self.path or not self.path.exists():
             return []

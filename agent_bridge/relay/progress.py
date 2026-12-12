@@ -1,9 +1,29 @@
-"""Forward completed public commentary in order, without throttling or coalescing."""
+"""Forward public commentary and maintain iLink typing for the active task."""
 import asyncio
 import logging
 import re
 
 log = logging.getLogger(__name__)
+
+
+async def typing(client, peer, context_token=None):
+    """Refresh until the owning task cancels us, including while it awaits input."""
+    ticket = None
+    try:
+        ticket = await client.typing_ticket(peer, context_token)
+        if not ticket:
+            return
+        while True:
+            await client.send_typing(peer, ticket, 1)
+            await asyncio.sleep(5)
+    except Exception as exc:
+        log.warning('iLink typing unavailable: peer=%s type=%s', peer, type(exc).__name__)
+    finally:
+        if ticket:
+            try:
+                await client.send_typing(peer, ticket, 2)
+            except Exception as exc:
+                log.warning('iLink typing cancel failed: peer=%s type=%s', peer, type(exc).__name__)
 
 
 class Progress:

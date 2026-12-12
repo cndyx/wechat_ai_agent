@@ -23,10 +23,10 @@ def test_source_prompt_uses_separate_adapter(service):
     service.injected_adapter = None
     service.sources['wxid_test'] = replace(service.sources['wxid_test'], instructions='<default promot>\n精简')
     chosen = service.adapter_for('wxid_test')
-    assert chosen.settings.base_instructions == service.settings.private_instructions + '\n精简'
+    assert chosen.settings.base_instructions.startswith(service.settings.prompt_for('wxid_test', '<default promot>\n精简'))
     assert chosen is service.adapter_for('wxid_test')
     service.sources['other'] = Source('other', '其他')
-    assert service.adapter_for('other').settings.base_instructions == service.settings.private_instructions
+    assert service.adapter_for('other').settings.base_instructions.startswith(service.settings.prompt_for('other'))
 
 
 @pytest.mark.parametrize('text', ['/new', ' /new ', '/ai /new'])
@@ -153,14 +153,17 @@ async def test_reset_does_not_wait_for_other_conversation(service):
     await asyncio.gather(service.active_task, return_exceptions=True)
 
 
-async def test_daily_reset_keeps_summary_cursor_and_date(daily):
-    briefing, _, adapter = daily
-    briefing.state.update(session_id='old', cutoff='unchanged', cursors={'file': 123}, last_attempt_date='2026-12-04')
+async def test_daily_reset_keeps_pending_messages_cutoff_and_date(daily):
+    briefing, history, adapter = daily
+    history.append('received', event_id='pending-before-reset')
+    pending = history.path.read_bytes()
+    briefing.state.update(session_id='old', cutoff='unchanged', last_attempt_date='2026-12-04')
     adapter.archive_session = AsyncMock()
     await briefing.reset_session()
     adapter.archive_session.assert_awaited_once_with('old')
     assert 'session_id' not in briefing.state
-    assert briefing.state['cutoff'] == 'unchanged' and briefing.state['cursors'] == {'file': 123}
+    assert briefing.state['cutoff'] == 'unchanged'
+    assert history.path.read_bytes() == pending
     assert briefing.state['last_attempt_date'] == '2026-12-04'
 
 
@@ -220,11 +223,13 @@ def test_short_default_prompt_alias_is_single_pass():
 
 
 async def test_daily_reset_archive_failure_preserves_summary_range(daily, caplog):
-    briefing, _, adapter = daily
-    briefing.state.update(session_id='old', cutoff='unchanged', cursors={'file': 123})
+    briefing, history, adapter = daily
+    history.append('received', event_id='pending-before-reset')
+    pending = history.path.read_bytes()
+    briefing.state.update(session_id='old', cutoff='unchanged')
     adapter.archive_session = AsyncMock(side_effect=RuntimeError('already has an active writer'))
     assert await briefing.reset_session() == ['old']
     assert 'session_id' not in briefing.state
     assert briefing.state['cutoff'] == 'unchanged'
-    assert briefing.state['cursors'] == {'file': 123}
+    assert history.path.read_bytes() == pending
     assert 'active writer' in caplog.text

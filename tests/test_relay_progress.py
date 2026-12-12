@@ -1,9 +1,161 @@
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, call
+
+import pytest
 
 from agent_bridge.agents.codex import CodexAdapter
-from agent_bridge.relay.progress import Progress
+from agent_bridge.relay.progress import Progress, typing
 from tests.helpers import event, group_event
+
+
+async def test_typing_refreshes_every_five_seconds_until_cancelled(monkeypatch):
+    from agent_bridge.relay import progress as module
+    waiting, resume = asyncio.Queue(), asyncio.Queue()
+    async def sleep(delay):
+        await waiting.put(delay)
+        await resume.get()
+    monkeypatch.setattr(module.asyncio, 'sleep', sleep)
+    client = SimpleNamespace(typing_ticket=AsyncMock(return_value='ticket'), send_typing=AsyncMock())
+    task = asyncio.create_task(typing(client, 'peer', 'context'))
+    try:
+        assert await asyncio.wait_for(waiting.get(), 1) == 5
+        resume.put_nowait(None)
+        assert await asyncio.wait_for(waiting.get(), 1) == 5
+        client.typing_ticket.assert_awaited_once_with('peer', 'context')
+        assert client.send_typing.await_args_list == [call('peer', 'ticket', 1)] * 2
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert client.send_typing.await_args_list[-1] == call('peer', 'ticket', 2)
+
+
+@pytest.mark.parametrize('stage', ['ticket', 'start', 'refresh'])
+async def test_typing_failure_is_logged_without_retry(monkeypatch, caplog, stage):
+    from agent_bridge.relay import progress as module
+    monkeypatch.setattr(module.asyncio, 'sleep', AsyncMock())
+    starts = 0
+    async def send(peer, ticket, status):
+        nonlocal starts
+        if status == 1:
+            starts += 1
+            if starts == (1 if stage == 'start' else 2):
+                raise ConnectionError('offline')
+    client = SimpleNamespace(typing_ticket=AsyncMock(return_value='ticket'),
+        send_typing=AsyncMock(side_effect=send))
+    if stage == 'ticket':
+        client.typing_ticket.side_effect = ConnectionError('offline')
+    await typing(client, 'peer', 'context')
+    assert client.typing_ticket.await_count == 1
+    assert starts == {'ticket': 0, 'start': 1, 'refresh': 2}[stage]
+    if stage != 'ticket':
+        assert client.send_typing.await_args_list[-1] == call('peer', 'ticket', 2)
+    assert 'iLink typing unavailable' in caplog.text
+
+
+async def test_missing_typing_ticket_skips_send():
+    client = SimpleNamespace(typing_ticket=AsyncMock(return_value=''), send_typing=AsyncMock())
+    await typing(client, 'peer')
+    client.send_typing.assert_not_awaited()
+
+
+async def test_typing_cancel_interrupts_pending_start_and_logs_cancel_failure(caplog):
+    started = asyncio.Event()
+    async def send(peer, ticket, status):
+        if status == 2:
+            raise ConnectionError('offline')
+        started.set()
+        await asyncio.Event().wait()
+    client = SimpleNamespace(typing_ticket=AsyncMock(return_value='ticket'),
+        send_typing=AsyncMock(side_effect=send))
+    task = asyncio.create_task(typing(client, 'peer'))
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert client.send_typing.await_args_list == [call('peer', 'ticket', 1), call('peer', 'ticket', 2)]
+    assert 'iLink typing cancel failed' in caplog.text
+
+
+async def test_typing_tasks_keep_accounts_and_peers_independent():
+    clients, tasks, started = [], [], []
+    for account, peer in [('first', 'peer'), ('second', 'peer'), ('first', 'other')]:
+        ready = asyncio.Event()
+        async def send(peer, ticket, status, ready=ready):
+            if status == 1:
+                ready.set()
+        client = SimpleNamespace(account=account, typing_ticket=AsyncMock(return_value=account + ':' + peer),
+            send_typing=AsyncMock(side_effect=send))
+        clients.append((client, peer))
+        started.append(ready.wait())
+        tasks.append(asyncio.create_task(typing(client, peer, account + '-context')))
+    try:
+        await asyncio.wait_for(asyncio.gather(*started), 1)
+        tasks[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+        assert not tasks[1].done() and not tasks[2].done()
+        for client, peer in clients[1:]:
+            assert client.send_typing.await_args_list == [call(peer, client.account + ':' + peer, 1)]
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    for client, peer in clients:
+        client.typing_ticket.assert_awaited_once_with(peer, client.account + '-context')
+        assert client.send_typing.await_args_list[-1] == call(peer, client.account + ':' + peer, 2)
+
+
+async def test_ilink_typing_continues_during_question_and_final_delivery(service, monkeypatch):
+    from agent_bridge.relay import progress as module
+    from agent_bridge.relay.settings import Source
+    waiting, resume = asyncio.Queue(), asyncio.Queue()
+    async def sleep(delay):
+        await waiting.put(delay)
+        await resume.get()
+    monkeypatch.setattr(module.asyncio, 'sleep', sleep)
+    user = 'ilink:first:peer'
+    source = service.sources[user] = Source(user, 'iLink', ilink_account='first')
+    client = SimpleNamespace(typing_ticket=AsyncMock(return_value='ticket'), send_typing=AsyncMock(),
+        send=AsyncMock(return_value=('sent', None)))
+    service.ilinks['first'] = client
+    incoming = ('event', user, dict(kind='文本', content='帮我确认。', sender='peer',
+        origin='ilink', context_token='context'))
+    original_run = service.adapter.run
+    async def run(native, request, on_progress=None):
+        answer = await service.request_input({'questions': [{'id': 'choice', 'question': '需要哪一种？'}]},
+            'event', user, incoming[2], source)
+        assert answer == {'answers': {'choice': {'answers': ['第二种']}}}
+        return await original_run(native, request, on_progress=on_progress)
+    service.adapter.run = run
+    final_started, release_final = asyncio.Event(), asyncio.Event()
+    original_send = service.send_model_reply
+    async def send_final(*args, **kwargs):
+        final_started.set()
+        await release_final.wait()
+        return await original_send(*args, **kwargs)
+    service.send_model_reply = send_final
+    task = asyncio.create_task(service.handle(incoming))
+    try:
+        assert await asyncio.wait_for(waiting.get(), 1) == 5
+        assert user in service.input_waiters
+        resume.put_nowait(None)
+        assert await asyncio.wait_for(waiting.get(), 1) == 5
+        assert client.send_typing.await_args_list == [call('peer', 'ticket', 1)] * 2
+        assert await service.route_active(('answer', user, dict(kind='文本', content='第二种',
+            sender='peer', origin='ilink', context_token='new-context')))
+        await asyncio.wait_for(final_started.wait(), 1)
+        resume.put_nowait(None)
+        assert await asyncio.wait_for(waiting.get(), 1) == 5
+        assert client.send_typing.await_args_list == [call('peer', 'ticket', 1)] * 3
+        release_final.set()
+        await asyncio.wait_for(task, 1)
+        assert client.send_typing.await_args_list[-1] == call('peer', 'ticket', 2)
+        assert client.send.await_args_list[-1] == call('peer', '回答', 'new-context')
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_progress_forwards_every_update_immediately_before_final():

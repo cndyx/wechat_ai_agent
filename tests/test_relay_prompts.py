@@ -1,9 +1,10 @@
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import yaml
 
-from agent_bridge.relay.settings import AddedPrompts, load
+from agent_bridge.relay.settings import ADDED_PROMPT_LABELS, BRIDGE_PROTOCOL, AddedPrompts, load
 from tests.helpers import group_event, panel_window
 
 
@@ -16,6 +17,19 @@ def test_named_defaults_are_fixed_across_source_types(service):
     assert settings.effective_for('g@chatroom', '<DF>') == '<DF>'
     nested = replace(settings, private_instructions='原样 <DPG>')
     assert nested.effective_for('g@chatroom', '<DP>') == '原样 <DPG>'
+
+
+def test_shared_protocol_survives_role_overrides(service):
+    settings = replace(service.settings, instructions='群角色', private_instructions='私聊角色', general_instructions='通用角色')
+    cases = [('g@chatroom', '', '群角色'), ('ilink:peer', '', '私聊角色'),
+             ('daily-briefing', '<DPG> 额外要求', '群角色 额外要求'),
+             ('wecom:peer', '<GPT>', '通用角色'), ('ilink:peer', '独立角色', '独立角色')]
+    for conversation, override, role in cases:
+        prompt = settings.prompt_for(conversation, override)
+        assert prompt == role + '\n\n' + BRIDGE_PROTOCOL
+        assert prompt.count('[[CC:真实姓名]]') == 1
+        assert prompt.count('[[FILE:完整绝对路径]]') == 1
+    assert replace(settings, private_instructions='').prompt_for('ilink:peer') == BRIDGE_PROTOCOL
 
 
 async def test_configured_group_additions_reach_model_and_can_be_empty(service):
@@ -39,7 +53,8 @@ async def test_configured_daily_additions_preserve_range_data(daily):
     await briefing.generate()
     request = adapter.calls[-1][1]
     assert request.prompt.startswith('自定义简报 群默认')
-    assert briefing.state['range_file'] in request.prompt
+    range_file = Path(briefing.state['report']).parent / 'range.json'
+    assert str(range_file) in request.prompt and not range_file.exists()
     assert request.transport_instructions == ''
     await briefing.respond('question', {'sender':'operator','content':'查询项目'})
     assert adapter.calls[-1][1].transport_instructions == '私默认 问答'
@@ -58,8 +73,19 @@ def test_added_prompts_panel_roundtrip_and_empty_value(config, monkeypatch):
         assert settings.added_prompts.daily_chat == '<DPG> daily_chat'
         panel.populate(raw)
         assert panel.form_data() == raw
-        assert len(panel.added_editors) == 10
+        assert set(panel.added_editors) == set(ADDED_PROMPT_LABELS)
+        assert 'cc_background' not in panel.added_editors
         assert 'group_idle' not in panel.added_editors
+
+
+def test_obsolete_cc_background_is_ignored(config):
+    path, raw = config
+    raw['added_prompts'] = {'cc_background': '旧背景说明', 'personal_background': '个人资料说明'}
+    path.write_text(yaml.safe_dump(raw), encoding='utf-8')
+    settings = load(path)
+    assert not hasattr(settings.added_prompts, 'cc_background')
+    assert settings.added_prompts.personal_background == '个人资料说明'
+    assert '旧背景说明' not in settings.prompt_for('ilink:peer')
 
 
 @pytest.mark.parametrize('value', [{'unknown': 'text'}, {'attachments': None}, 'bad'])

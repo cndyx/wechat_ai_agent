@@ -326,10 +326,10 @@ class RelayPanel(QMainWindow):
         self.group_prefix.setToolTip('所有个人微信群统一使用；私聊和 iLink 不使用前缀。')
         self.model = self.field(form, '模型'); self.model.setPlaceholderText('留空使用默认模型')
         box.addLayout(form)
-        self.section(box, '默认提示词', '来源独立提示词可引用下方默认内容；修改后保存并重启生效。')
+        self.section(box, '默认提示词', '来源独立提示词可引用下方角色内容；公共桥接协议始终附加。修改后保存并重启生效。')
         prompt_tabs = QTabWidget(); prompt_tabs.setDocumentMode(True); box.addWidget(prompt_tabs, 1)
         for attr, title, hint in (
-            ('private_instructions', '公司私聊 <DP>', 'iLink / 企业微信私聊默认使用；独立提示词可覆盖。'),
+            ('private_instructions', '公司私聊 <DP>', 'iLink / 企业微信私聊默认使用；独立提示词可替换角色内容。'),
             ('instructions', '群聊 <DPG>', '群聊及每日简报默认使用。'),
             ('general_instructions', '通用助手 <GPT>', '用于非公司业务，在会话独立提示词中引用 <GPT>。'),
         ):
@@ -413,11 +413,10 @@ class RelayPanel(QMainWindow):
         self.daily_settings.setEnabled(self.daily_enabled.isChecked())
         self.section(settings_box, '生成计划')
         form = self.form()
-        self.daily_skills = self.action_field(form, '业务技能仓库', self.choose_daily_skills)
         self.daily_time = self.field(form, '北京时间 HH:MM', '20:00')
         self.daily_time.setPlaceholderText('留空仅手动生成'); self.daily_time.setMaximumWidth(200)
         settings_box.addLayout(form)
-        self.section(settings_box, '附加资料与要求', '本 bridge 的所有来源自动纳入；可按需补充其他 bridge 的消息档案。')
+        self.section(settings_box, '附加资料与要求', '本 bridge 的所有来源自动纳入，技能入口由角色提示词指定；可补充其他 bridge 的消息档案。')
         form = self.form()
         self.daily_histories = QPlainTextEdit(); self.daily_histories.setMinimumHeight(64); self.daily_histories.setMaximumHeight(100)
         self.daily_histories.setPlaceholderText('其他 bridge 的 messages.jsonl 路径，每行一个')
@@ -427,12 +426,8 @@ class RelayPanel(QMainWindow):
         self.daily_instructions.textChanged.connect(self.changed)
         form.addRow('独立提示词', self.daily_instructions); settings_box.addLayout(form)
         box.addWidget(self.daily_settings)
-        box.addWidget(self.hint('服务运行时到点生成，忙碌时延后。进入推送后消费本次总结范围；生成期间的新消息留待下次。'))
+        box.addWidget(self.hint('服务运行时到点生成，忙碌时延后。报告保存成功后清除本轮已纳入的待总结消息；生成期间的新消息留待下次。'))
         box.addStretch()
-
-    def choose_daily_skills(self):
-        path = QFileDialog.getExistingDirectory(self, '选择含 skills 目录的业务技能仓库')
-        if path: self.daily_skills.setText(path)
 
     def generate_briefing(self):
         if self.dirty:
@@ -459,7 +454,6 @@ class RelayPanel(QMainWindow):
         daily = raw.get('daily_briefing') or {}
         self.daily_enabled.setChecked(bool(daily))
         self.daily_instructions.setPlainText(daily.get('instructions', ''))
-        self.daily_skills.setText(daily.get('skills_directory', ''))
         self.daily_time.setText(daily.get('time', '20:00'))
         self.daily_histories.setPlainText('\n'.join(daily.get('additional_histories', [])))
         self.sources.setRowCount(0)
@@ -554,8 +548,7 @@ class RelayPanel(QMainWindow):
             raw['sources'].append(source)
         raw['aibot'] = dict(chat_id=self.chat_id.text().strip(), bot_id_env=self.bot_env.text().strip(), secret_env=self.secret_env.text().strip())
         if self.daily_enabled.isChecked():
-            raw['daily_briefing'] = dict(skills_directory=self.daily_skills.text().strip(),
-                time=self.daily_time.text().strip(),
+            raw['daily_briefing'] = dict(time=self.daily_time.text().strip(),
                 additional_histories=[line.strip() for line in self.daily_histories.toPlainText().splitlines() if line.strip()])
             if self.daily_instructions.toPlainText().strip():
                 raw['daily_briefing']['instructions'] = self.daily_instructions.toPlainText()

@@ -79,10 +79,11 @@ def test_defaults_are_separate_and_override_expands_matching_default(service):
     service.sources['g@chatroom'] = Source('g@chatroom', '群', instructions='<DPG>具体')
     service.sources['ilink:p'] = Source('ilink:p', 'iLink')
     service.sources['wecom:p'] = Source('wecom:p', '企微')
-    assert service.adapter_for('wxid_test').settings.base_instructions == '私具体'
-    assert service.adapter_for('g@chatroom').settings.base_instructions == '群具体'
-    assert service.adapter_for('ilink:p').settings.base_instructions == '私'
-    assert service.adapter_for('wecom:p').settings.base_instructions == '私'
+    for user in ('wxid_test', 'g@chatroom', 'ilink:p', 'wecom:p'):
+        assert service.adapter_for(user).settings.base_instructions.startswith(service.settings.prompt_for(
+            user, service.sources[user].instructions))
+    assert service.adapter_for('wxid_test').settings.base_instructions.startswith('私具体')
+    assert service.adapter_for('g@chatroom').settings.base_instructions.startswith('群具体')
 
 
 async def test_discovery_announces_once_and_keeps_group_disabled(service, tmp_path):

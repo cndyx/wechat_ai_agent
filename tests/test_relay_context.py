@@ -15,7 +15,7 @@ async def test_ordinary_messages_wait_for_trigger_and_stay_in_own_group(service)
     assert "test@chatroom" not in service.group_context
     assert "other@chatroom" in service.group_context
     await service.handle(group_event(service, "/ai 下一问"))
-    assert service.adapter.calls[1][1].prompt == "下一问"
+    assert service.adapter.calls[1][1].prompt.endswith("\n\n下一问")
 
 
 async def test_context_is_complete_and_not_persisted(service):
