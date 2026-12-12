@@ -27,6 +27,8 @@ discover_groups: true
 
 # 提示词省略时使用程序默认；在面板编辑后保存相应字段。
 # instructions / private_instructions / general_instructions：群聊、公司私聊、通用助手的角色说明。
+# 群聊和公司私聊默认从 ../dx-project-assistant/skills/dx-project-overview/SKILL.md 按任务选择技能。
+# 技能路径相对于 working_directory，按实际部署位置调整角色提示词。
 # added_prompts：各场景的附加说明；单项留空可关闭该项。
 # 来源和每日简报可单独设置 instructions，引用 <DP> / <DPG> / <GPT> 扩展默认。
 # 公共 Bridge 协议始终由程序加入，包括渠道、进度、抄送与文件标记；独立角色不替换该协议。
