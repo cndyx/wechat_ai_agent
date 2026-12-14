@@ -184,12 +184,16 @@ class ILinkClient:
 
     async def message_data(self, msg, event_id):
         lines, attachments = [], []
+        has_text = False
         for index, item in enumerate(msg.get('item_list', [])):
             kind = item.get('type')
             if kind == 1:
-                lines.append((item.get('text_item') or {}).get('text', ''))
+                text = (item.get('text_item') or {}).get('text', '')
+                lines.append(text)
+                has_text = has_text or bool(text.strip())
             elif kind == 3 and (item.get('voice_item') or {}).get('text'):
                 lines.append('[语音转写] ' + item['voice_item']['text'])
+                has_text = has_text or bool(item['voice_item']['text'].strip())
             elif kind in (2, 4):
                 try:
                     attachment = await self.download(item, event_id, index)
@@ -206,7 +210,7 @@ class ILinkClient:
                 if quoted:
                     lines.append('[引用背景] ' + quoted)
         return dict(kind='文本', content='\n'.join(lines), sender=msg['from_user_id'], origin='ilink',
-            context_token=msg['context_token'], attachments=attachments,
+            context_token=msg['context_token'], attachments=attachments, has_text=has_text,
             create_time=msg.get('create_time_ms', 0) / 1000)
 
     async def download(self, item, event_id, index):

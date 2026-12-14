@@ -6,7 +6,7 @@ import pytest
 
 from agent_bridge.relay import service as module
 from agent_bridge.relay.settings import Source
-from tests.helpers import event
+from tests.helpers import event, message
 
 
 async def test_private_waits_five_seconds_and_resets_deadline(service):
@@ -118,13 +118,20 @@ async def test_second_single_stop_ends_instead_of_restarting(service):
     service.clear_private('wxid_test')
 
 
-async def test_empty_manual_batch_does_not_call_model(service):
-    service.enqueue(event(service, content='。'))
-    service.enqueue(event(service, content='。', local_id=2))
+@pytest.mark.parametrize('origin', ['ilink', 'wecom_private'])
+async def test_empty_manual_batch_does_not_call_model(service, origin):
+    user = 'ilink:peer' if origin == 'ilink' else 'wecom:peer'
+    service.sources[user] = Source(user, '私聊')
+    def stop(ident):
+        return str(ident), user, dict(kind='文本', content='。', sender='peer', origin=origin,
+            context_token=f'token-{ident}', reply_target='peer')
+    service.enqueue(stop(1))
+    service.enqueue(stop(2))
     assert not service.private_collecting and service.pending.empty()
-    service.enqueue(event(service, content='。', local_id=3))
-    assert service.private_collecting == {'wxid_test'}
-    service.clear_private('wxid_test')
+    assert not service.adapter.calls
+    service.enqueue(stop(3))
+    assert service.private_collecting == {user}
+    service.clear_private(user)
 
 
 async def test_enter_manual_mode_keeps_pending_messages_and_cancels_timer(service):
@@ -154,10 +161,82 @@ async def test_manual_collect_keeps_media_and_uses_end_message_reply_context(ser
         return str(i), user, dict(kind='文本', content=text, sender='peer', origin=origin,
             context_token=f'token-{i}', reply_target='peer', **extra)
     service.enqueue(incoming(1, '。'))
-    service.enqueue(incoming(2, '[文件]', attachments=[{'kind': 'file', 'name': 'test.pdf', 'path': 'test.pdf'}]))
+    service.enqueue(incoming(2, '[文件]', has_text=False,
+        attachments=[{'kind': 'file', 'name': 'test.pdf', 'path': 'test.pdf'}]))
     service.enqueue(incoming(3, '。'))
     _, _, data = await service.next_event()
     assert len(data['batch']) == 1 and data['batch'][0][2]['attachments'][0]['name'] == 'test.pdf'
     if origin == 'ilink': assert data['context_token'] == 'token-3'
     else: assert data['reply_target'] == 'peer'
     assert not service.private_collecting
+
+
+async def test_ilink_text_is_immediate(service):
+    user = 'ilink:peer'
+    service.sources[user] = Source(user, 'iLink')
+    service.enqueue(message(user, '立即检查', 'text'))
+    assert service.pending.qsize() == 1
+    assert not service.private_buffers and not service.private_timers and not service.private_collecting
+    event_id, owner, data = await service.next_event()
+    prepared, _ = await service.prepare_event(event_id, owner, data)
+    assert prepared['content'] == '立即检查'
+
+
+@pytest.mark.parametrize('ending', ['。', '开始处理。'])
+async def test_ilink_manual_collect_cancels_media_timer_and_waits_for_full_stop(service, monkeypatch, ending):
+    monkeypatch.setattr(module, 'ILINK_MEDIA_MERGE_SECONDS', .01)
+    user = 'ilink:peer'
+    service.sources[user] = Source(user, 'iLink')
+    def incoming(ident, text, has_text=True):
+        value = message(user, text, ident)
+        value[2]['has_text'] = has_text
+        return value
+    service.enqueue(incoming('first-media', '[图片一]', False))
+    timer = service.private_timers[user]
+    service.enqueue(incoming('start', '。'))
+    assert timer.cancelled() and user in service.private_collecting
+    service.enqueue(incoming('text', '文字补充'))
+    service.enqueue(incoming('voice', '[语音转写] 语音补充'))
+    service.enqueue(incoming('second-media', '[图片二]', False))
+    await asyncio.sleep(.03)
+    assert service.pending.empty() and not service.private_timers
+    assert len(service.private_buffers[user]) == 4
+    service.enqueue(incoming('ending', ending))
+    event_id, owner, data = await service.next_event()
+    assert data['context_token'] == 'ending'
+    prepared, _ = await service.prepare_event(event_id, owner, data)
+    assert prepared['content'] == '[图片一]\n\n文字补充\n\n[语音转写] 语音补充\n\n[图片二]' + (
+        '\n\n开始处理。' if ending != '。' else '')
+    assert not service.private_collecting and not service.private_buffers and not service.private_timers
+
+
+async def test_ilink_media_waits_twenty_seconds_and_resets_deadline(service):
+    user = 'ilink:peer'
+    service.sources[user] = Source(user, 'iLink')
+    def incoming(ident):
+        value = message(user, '[已接收图片附件]', ident)
+        value[2]['has_text'] = False
+        return value
+    service.enqueue(incoming('first'))
+    first = service.private_timers[user]
+    assert module.ILINK_MEDIA_MERGE_SECONDS == 20
+    assert 19.9 < first.when() - asyncio.get_running_loop().time() <= 20
+    service.enqueue(incoming('second'))
+    assert first.cancelled() and service.private_timers[user].when() >= first.when()
+    assert service.pending.empty() and len(service.private_buffers[user]) == 2
+    service.clear_private(user)
+
+
+async def test_ilink_media_timeout_submits_without_following_text(service, monkeypatch):
+    monkeypatch.setattr(module, 'ILINK_MEDIA_MERGE_SECONDS', .03)
+    user = 'ilink:peer'
+    service.sources[user] = Source(user, 'iLink')
+    service.ilinks['default'] = SimpleNamespace(send=AsyncMock(return_value=('sent', None)))
+    waiting = asyncio.create_task(service.next_event())
+    media = message(user, '[已接收文件：drawing.pdf]', 'media')
+    media[2].update(has_text=False, attachments=[dict(kind='file', name='drawing.pdf', path='drawing.pdf')])
+    service.enqueue(media)
+    await service.handle(await asyncio.wait_for(waiting, .5))
+    assert len(service.adapter.calls) == 1
+    assert service.adapter.calls[0][1].input_attachments[0].name == 'drawing.pdf'
+    assert not service.private_buffers and not service.private_timers

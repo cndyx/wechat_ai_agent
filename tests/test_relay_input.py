@@ -9,7 +9,6 @@ from tests.helpers import message
 
 async def reply(service, user, text, ident):
     service.enqueue(message(user, text, ident))
-    service.flush_private(user)
     await service.dispatch(await service.next_event())
 
 

@@ -211,59 +211,35 @@ async def test_relay_explicit_has_progress_but_silent_review_does_not(service):
     await service.handle(event(service))
     assert callbacks[-1] is not None
     assert len(service.bot.calls) == 2  # Even short turns forward completed commentary.
+    assert '正在处理中：\n短任务进度' in service.bot.calls[0][1]
     await service.handle(group_event(service, '群内背景'))
     service.group_deadlines['test@chatroom'] = 0
     await service.handle(await service.next_event())
     assert callbacks[-1] is None
 
 
-async def test_interface_directives_do_not_replace_pending_progress():
+async def test_interface_directives_are_not_forwarded_as_progress():
     sent = []
     async def send(text): sent.append(text)
     progress = Progress(send)
-    await progress.update('正在处理，请稍候。')
+    await progress.update('正在检查图纸')
     await progress.update('::browser-complete{title="Checked Excel"}')
-    await asyncio.sleep(.025)
     await progress.close()
-    assert sent == ['正在处理，请稍候。']
+    assert sent == ['正在检查图纸']
 
 
-async def test_long_ilink_turn_without_commentary_sends_pending_notice_then_final(service, monkeypatch):
-    from unittest.mock import AsyncMock
+async def test_ilink_without_commentary_sends_only_final(service):
     from agent_bridge.relay.settings import Source
-    from agent_bridge.relay import progress as module
-    class FastNotice(Progress):
-        def start_notice(self, delay=.01): super().start_notice(delay)
-    monkeypatch.setattr(module, 'Progress', FastNotice)
     user = 'ilink:first:peer'
     service.sources[user] = Source(user, 'iLink', ilink_account='first')
-    notice_sent = asyncio.Event()
-    async def sent(peer, text, token):
-        if text.startswith('进度：'): notice_sent.set()
-        return 'sent', None
-    bot = SimpleNamespace(send=AsyncMock(side_effect=sent))
+    bot = SimpleNamespace(send=AsyncMock(return_value=('sent', None)))
     service.ilinks['first'] = bot
     original = service.adapter.run
     async def run(native, request, on_progress=None):
-        await asyncio.wait_for(notice_sent.wait(), 1)
+        await asyncio.sleep(5.1)
+        bot.send.assert_not_awaited()
         return await original(native, request)
     service.adapter.run = run
     service.enqueue(('test', user, dict(kind='文本', content='检查。', sender='peer', origin='ilink', context_token='ctx')))
     await service.handle(await service.next_event())
-    assert [call.args for call in bot.send.await_args_list] == [
-        ('peer', '进度：正在处理，请稍候。', 'ctx'), ('peer', '回答', 'ctx')]
-
-
-async def test_real_progress_prevents_generic_notice_and_short_turn_stays_quiet():
-    sent = []
-    async def send(text): sent.append(text)
-    progress = Progress(send)
-    progress.start_notice(.02)
-    await progress.update('正在检查加载项')
-    await asyncio.sleep(.03)
-    await progress.close()
-    assert sent == ['正在检查加载项']
-    progress = Progress(send)
-    progress.start_notice(.02)
-    await progress.close()
-    assert sent == ['正在检查加载项']
+    bot.send.assert_awaited_once_with('peer', '回答', 'ctx')

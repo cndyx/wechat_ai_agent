@@ -23,16 +23,16 @@ def test_windows_paths_braces_and_plain_text():
     assert channel_text(text) == text
 
 
-@pytest.mark.parametrize('progress', [False, True])
-async def test_ilink_formats_before_chunking(service, progress):
+@pytest.mark.parametrize('progress,prefix', [(False, ''), (True, ''), (True, '正在处理中：')])
+async def test_ilink_formats_before_chunking_without_repeating_progress_title(service, progress, prefix):
     user = 'ilink:peer'
     service.sources[user] = Source(user, 'Test')
     client = SimpleNamespace(send=AsyncMock(return_value=('sent', None)))
     service.ilinks['default'] = client
-    text = '长正文' * 400 + MARKER
+    text = prefix + '长正文' * 400 + MARKER
     await service.send_reply(text, '', 'id', user, {'origin': 'ilink', 'context_token': 'token'}, progress=progress)
     sent = ''.join(call.args[1] for call in client.send.await_args_list)
-    assert sent == ('进度：' if progress else '') + channel_text(text)
+    assert sent == ('正在处理中：' if progress and not prefix else '') + channel_text(text)
     assert ':codex-file-citation' not in sent and 'Z:/' not in sent
 
 

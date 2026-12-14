@@ -30,6 +30,7 @@ async def test_poll_filters_source_and_self_deduplicates_and_saves_cursor(tmp_pa
     await client.close()
     assert len(events) == 1 and events[0][1] == 'ilink:peer'
     assert events[0][2]['content'] == '你好。'
+    assert events[0][2]['has_text'] is True
     assert json.loads(client.path.read_text())['cursor'] == 'cursor'
     assert 'secret-context' not in client.path.read_text()
 
@@ -80,21 +81,54 @@ async def test_text_reference_is_separate_from_current_message(tmp_path, quoted)
             {'type': 1, 'text_item': {'text': '这笔金额对吗？'}, 'ref_msg': quoted}]), 'event')
         assert data['content'] == '这笔金额对吗？\n[引用背景] 此前订单\n金额 100 元'
         assert data['attachments'] == []
+        assert data['has_text'] is True
     finally:
         await client.close()
 
 
-async def test_ilink_merge_routes_only_back_to_ilink_and_redacts_context(service, tmp_path):
+async def test_voice_transcript_counts_as_text_but_media_and_quotes_do_not(tmp_path):
+    client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient())
+    client.download = AsyncMock(side_effect=[
+        dict(kind='image', name='photo.png', path='photo.png'),
+        dict(kind='file', name='drawing.pdf', path='drawing.pdf'),
+        ValueError('download failed'),
+    ])
+    async def parse(item):
+        return await client.message_data(dict(from_user_id='peer', context_token='context',
+            item_list=[item]), 'event')
+    try:
+        transcript = await parse({'type': 3, 'voice_item': {'text': '检查图纸'}})
+        assert transcript['has_text'] is True and transcript['content'] == '[语音转写] 检查图纸'
+        for kind in [2, 4, 2]:
+            media = await parse({'type': kind})
+            assert media['has_text'] is False
+        assert not media['attachments'] and '下载或解密失败' in media['content']
+        quote = await parse({'type': 1, 'text_item': {'text': ''}, 'ref_msg': {'title': '引用内容'}})
+        assert quote['has_text'] is False and '[引用背景] 引用内容' in quote['content']
+        voice = await parse({'type': 3, 'voice_item': {}})
+        assert voice['has_text'] is False
+    finally:
+        await client.close()
+
+
+async def test_ilink_text_submits_pending_media_and_uses_latest_reply_context(service, tmp_path):
     service.sources['ilink:peer'] = Source('ilink:peer', 'iLink 微信')
     service.ilinks['default'] = type('Bot', (), {'send': AsyncMock(return_value=('sent', None))})()
     service.history = MessageHistory(tmp_path / 'journal.jsonl', 'test-account')
-    for ident, text, token in [('a', '背景', 'older'), ('b', '回答。', 'new-context')]:
-        service.enqueue((ident, 'ilink:peer', dict(kind='文本', content=text,
-            sender='peer', origin='ilink', context_token=token)))
+    service.enqueue(('a', 'ilink:peer', dict(kind='文本', content='[已接收图片附件]',
+        sender='peer', origin='ilink', context_token='older', has_text=False,
+        attachments=[dict(kind='image', name='photo.png', path='photo.png')])))
+    timer = service.private_timers['ilink:peer']
+    assert service.pending.empty()
+    service.enqueue(('b', 'ilink:peer', dict(kind='文本', content='检查图片',
+        sender='peer', origin='ilink', context_token='new-context', has_text=True)))
+    assert timer.cancelled() and service.pending.qsize() == 1
+    assert not service.private_buffers and not service.private_timers
     await service.handle(await service.next_event())
     assert service.bot.calls == []
     service.ilinks['default'].send.assert_awaited_once_with('peer', '回答', 'new-context')
-    assert service.adapter.calls[0][1].prompt == '背景\n\n回答。'
+    assert service.adapter.calls[0][1].prompt.startswith('[已接收图片附件]\n\n检查图片')
+    assert service.adapter.calls[0][1].input_attachments[0].name == 'photo.png'
     assert service.adapter.calls[0][1].transport_instructions == ""
     assert service.sessions.get('ilink:peer') == 'test-thread'
     assert 'new-context' not in (tmp_path / 'journal.jsonl').read_text(encoding='utf-8')
@@ -123,6 +157,7 @@ async def test_file_decrypt_preserves_display_name_without_path_traversal(tmp_pa
     path = Path(result['attachments'][0]['path'])
     assert path.is_relative_to(tmp_path) and path.read_bytes() == b'file body'
     assert result['attachments'][0]['name'] == 'report.txt'
+    assert result['has_text'] is False
     await client.close()
 
 
@@ -153,14 +188,17 @@ async def test_same_peer_on_two_accounts_has_independent_buffer_context_and_repl
         user = f'ilink:{account}:peer'
         service.sources[user] = Source(user, account, ilink_account=account)
         service.ilinks[account] = type('Bot', (), {'send': AsyncMock(return_value=('sent', None))})()
-        service.enqueue((account, user, dict(kind='文本', content=account, sender='peer',
-            origin='ilink', context_token=account + '-context')))
+        service.enqueue((account + '-media', user, dict(kind='文本', content=account + '资料', sender='peer',
+            origin='ilink', context_token=account + '-old', has_text=False)))
     assert len(service.private_buffers) == 2
     for account in ['first', 'second']:
-        service.flush_private(f'ilink:{account}:peer')
+        service.enqueue((account, f'ilink:{account}:peer', dict(kind='文本', content=account, sender='peer',
+            origin='ilink', context_token=account + '-context', has_text=True)))
         await service.handle(await service.next_event())
         service.ilinks[account].send.assert_awaited_once_with('peer', '回答', account + '-context')
-    assert [request.prompt for _, request in service.adapter.calls] == ['first', 'second']
+        if account == 'first': assert 'ilink:second:peer' in service.private_buffers
+    assert [request.prompt for _, request in service.adapter.calls] == ['first资料\n\nfirst', 'second资料\n\nsecond']
+    assert not service.private_buffers and not service.private_timers
     assert service.adapter.created == ['ilink:first:peer', 'ilink:second:peer']
     assert service.bot.calls == []
 

@@ -17,7 +17,7 @@ def setup(service):
     return user
 
 
-async def test_running_task_receives_combined_supplement_without_second_run(service):
+async def test_running_task_receives_each_ilink_text_immediately_without_second_run(service):
     user = setup(service)
     started, finish = asyncio.Event(), asyncio.Event()
     async def run(native, request, **kwargs):
@@ -28,10 +28,13 @@ async def test_running_task_receives_combined_supplement_without_second_run(serv
     original = service.dispatch(message(user, '建模', 'original'))
     await started.wait()
     service.enqueue(message(user, '检测镜头不管', 'change1'))
-    assert not service.adapter.steer.await_count
+    assert service.pending.qsize() == 1 and not service.private_timers
+    await service.dispatch(await service.next_event())
+    service.adapter.steer.assert_awaited_once_with('original', '检测镜头不管', ())
     service.enqueue(message(user, '其余继续。', 'change2'))
     await service.dispatch(await service.next_event())
-    service.adapter.steer.assert_awaited_once_with('original', '检测镜头不管\n\n其余继续。', ())
+    assert service.adapter.steer.await_count == 2
+    service.adapter.steer.assert_awaited_with('original', '其余继续。', ())
     assert len(service.adapter.calls) == 1 and not original.done()
     assert service.live_requests[user]['data']['context_token'] == 'change2'
     finish.set(); await original
@@ -80,13 +83,24 @@ async def test_steer_includes_files_and_personal_background(service):
     assert not service.personal_context
 
 
-async def test_question_answer_respects_manual_collection(service):
+async def test_ilink_question_answer_is_submitted_immediately(service):
+    user = setup(service)
+    future = asyncio.get_running_loop().create_future()
+    service.input_waiters[user] = dict(future=future, owner=None, options=[], data={}, question='q')
+    service.enqueue(message(user, '改为检查尺寸', 'answer'))
+    assert service.pending.qsize() == 1 and not service.private_timers
+    await service.dispatch(await service.next_event())
+    assert future.result() == '改为检查尺寸'
+    assert not service.adapter.calls
+
+
+async def test_ilink_question_answer_respects_manual_collection(service):
     user = setup(service)
     future = asyncio.get_running_loop().create_future()
     service.input_waiters[user] = dict(future=future, owner=None, options=[], data={}, question='q')
     service.enqueue(message(user, '。', 'start'))
     service.enqueue(message(user, '先不建模', 'a'))
-    assert not future.done() and not service.private_timers
+    assert not future.done() and service.pending.empty() and not service.private_timers
     service.enqueue(message(user, '改为检查尺寸。', 'b'))
     await service.dispatch(await service.next_event())
     assert future.result() == '先不建模\n\n改为检查尺寸。'

@@ -202,22 +202,24 @@ async def test_clear_ilink_removes_bound_context_and_batches_only(service, tmp_p
     await run_event(service, personal_event(service, username='wxid_other', content='别人的资料', local_id=2))
     service.sessions.bind('ilink:first:peer', 'existing-chat')
     service.enqueue(ilink('已排队。', 'queued'))
-    service.enqueue(ilink('。', 'start'))
-    service.enqueue(ilink('收集中', 'buffer'))
+    media = ilink('[图片]', 'buffer')
+    media[2]['has_text'] = False
+    service.enqueue(media)
+    timer = service.private_timers['ilink:first:peer']
     service.enqueue(personal_event(service, content='还在排队', local_id=3))
     service.enqueue(ilink('/clear', 'clear'))
-    assert not service.private_collecting and not service.private_buffers
+    assert timer.cancelled() and not service.private_buffers and not service.private_timers
     assert 'wxid_test' not in service.personal_context
     assert service.personal_context['wxid_other'][0]['text'] == '别人的资料'
     assert service.pending.qsize() == 1
     # Messages arriving after /clear must survive its delayed acknowledgement.
     service.enqueue(ilink('清除后的内容', 'after'))
     await service.handle(await service.next_event())
-    assert service.private_buffers['ilink:first:peer'][0][2]['content'] == '清除后的内容'
     assert not service.adapter.calls
     assert service.sessions.get('ilink:first:peer') == 'existing-chat'
     assert '已清空' in service.ilinks['first'].send.call_args.args[1]
-    service.clear_private('ilink:first:peer')
+    await service.handle(await service.next_event())
+    assert service.adapter.calls[-1][1].prompt == '清除后的内容'
 
 
 async def test_personal_clear_is_readonly_and_not_staged(service, tmp_path):

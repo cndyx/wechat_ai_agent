@@ -26,6 +26,7 @@ from .cc import split_copies, named_targets
 log = logging.getLogger(__name__)
 GROUP_IDLE_SECONDS = 180
 PRIVATE_MERGE_SECONDS = 5
+ILINK_MEDIA_MERGE_SECONDS = 20
 NO_REPLY = "[[NO_REPLY]]"
 CC_NOTICE = '【Bridge 提示】这是一条来自其他人对话抄送消息。如需回复此抄送内容，请务必引用本条消息。\n\n'
 
@@ -551,8 +552,12 @@ class Service:
             if data['kind'] == '文本' and content.endswith('。'):
                 self.flush_private(user)
             elif user not in self.private_collecting:
-                self.private_timers[user] = asyncio.get_running_loop().call_later(
-                    PRIVATE_MERGE_SECONDS, self.flush_private, user)
+                if data.get('origin') == 'ilink' and data.get('has_text', data['kind'] == '文本'):
+                    self.flush_private(user)
+                else:
+                    delay = ILINK_MEDIA_MERGE_SECONDS if data.get('origin') == 'ilink' else PRIVATE_MERGE_SECONDS
+                    self.private_timers[user] = asyncio.get_running_loop().call_later(
+                        delay, self.flush_private, user)
         else:
             self.pending.put_nowait(event)
 
@@ -795,10 +800,8 @@ class Service:
                     input_attachments=attachments)
                 from .progress import Progress
                 progress = Progress(lambda text: self.send_reply(text,
-                    f"来源：{source.label}\n任务：{event_id[:12]}\n进度：\n", event_id, user, data, source, progress=True))
+                    f"来源：{source.label}\n任务：{event_id[:12]}\n正在处理中：\n", event_id, user, data, source, progress=True))
                 try:
-                    if data.get('origin') == 'ilink' and not silent_review:
-                        progress.start_notice()
                     kwargs = {} if silent_review else {'on_progress': progress.update}
                     if not silent_review and isinstance(adapter, CodexAdapter):
                         kwargs['on_user_input'] = lambda params: self.request_input(params, event_id, user, data, source)
@@ -921,7 +924,7 @@ class Service:
             files = list(unique.values())
         text = channel_text(text)
         async with self.send_lock:
-            parts = split_text(('进度：' if progress and not text.startswith('进度') else '') + text, 1800) if text.strip() or not files else []
+            parts = split_text(('正在处理中：' if progress and not text.startswith('正在处理中：') else '') + text, 1800) if text.strip() or not files else []
             for part in parts:
                 status, error = await client.send(peer, part, data.get('context_token'))
                 self.record('progress' if progress else 'delivery', event_id=event_id,
@@ -1083,7 +1086,7 @@ class Service:
             if self.settings.daily_briefing:
                 from .daily import DailyBriefing
                 self.daily = DailyBriefing(self.settings, progress_sender=lambda text, run_id:
-                    self.deliver(text, f'每日简报助手\n任务：{run_id[:12]}\n进度：\n', run_id, record_kind='progress'))
+                    self.deliver(text, f'每日简报助手\n任务：{run_id[:12]}\n正在处理中：\n', run_id, record_kind='progress'))
                 self.daily.initialize(self.history.header['recorded_at'])
             from .media import MediaReader
             self.media = MediaReader(db, self.settings.state_dir / 'media', forward_instructions=self.settings.added('forward_record'))
