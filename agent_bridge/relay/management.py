@@ -17,13 +17,51 @@ HELP = '''指令菜单
 /whoami 当前账号与绑定
 /bind 获取绑定指令；复制到个人微信私聊中发送
 /clear 清空私聊待提交消息及绑定个微暂存内容，不重置对话
+/new 重置对话，私聊会收到使用提示和问候
 引用新群通知或来源回复后：
 /enable 接入群聊
 /prompt 查看提示词；/prompt set 内容 设置；/prompt default 恢复默认
-/new 重置对应 Codex 对话
-/newall 管理员重置全部 iLink 对话并通知所有人
+/newall 管理员重置全部 iLink 对话，逐人发送重置通知和使用提示
 提示词中 <DP> 引用公司私聊默认，<DPG> 引用群聊默认，<GPT> 引用通用助手。
 群内使用指令请 @机器人。'''
+
+
+def bound_personal_sources(service, user):
+    return [s for s in service.sources.values() if s.conversation.startswith('wxid_') and s.reply_to == user]
+
+
+def personal_chat(nickname, bound=False):
+    if nickname:
+        return f"「{nickname}」"
+    return "已绑定的个人微信私聊" if bound else "已接入的个人微信私聊"
+
+
+def private_help(origin, *, bound=False, nickname=""):
+    def heading(icon, label):
+        # iLink can display the literal text, so the heading must work without Markdown.
+        return f"{icon}【{label}】\n━━━━━━━━━━" if origin == 'ilink' else f"**{label}**"
+
+    usage = "打字或发语音提问、下指令。"
+    batch = (heading("📎", "批量处理图片和文件") + "\n"
+             "可连续发图或文件，发文字指令后一起处理。\n"
+             "停顿 10 秒会提示已收数量，可继续添加。")
+
+    sections = [heading("📌", "使用提示") + "\n" + usage, batch]
+    if origin == 'ilink':
+        chat = personal_chat(nickname, bound)
+        if bound:
+            forwarding = f"把资料转发给{chat}，回这里提问。"
+        else:
+            forwarding = (f"发 /bind，把完整绑定指令发给{chat}。\n"
+                          f"绑定后，把资料转发给{chat}，回这里提问。")
+        sections.append(heading("📥", "想转发资料进来？") + "\n" + forwarding
+                        + "\n注：暂不支持读取合并转发中的文件。")
+    sections.append(heading("⚡", "常用指令") + "\n"
+                    "/new 新建对话\n"
+                    "/clear 清空待提交内容\n"
+                    "/prompt set 内容　设置提示词\n"
+                    "/help 全部指令")
+    return "\n\n".join(sections)
 
 
 def save_source(service, source):
@@ -75,14 +113,16 @@ def quote_target(service, body):
 
 def incoming(service, frame):
     body = frame.get('body') or {}
-    if body.get('msgtype') != 'text': return None
     private = body.get('chattype') == 'single'
+    media = private and body.get('msgtype') in ('image', 'file', 'mixed', 'voice')
+    if not media and body.get('msgtype') != 'text': return None
     if not private and (body.get('chattype') != 'group' or body.get('chatid') != service.settings.aibot.chat_id):
         return None
     sender = (body.get('from') or {}).get('userid', '')
     msgid = body.get('msgid', '')
-    text = (body.get('text') or {}).get('content', '')
-    if not all(isinstance(x, str) and x.strip() for x in (sender, msgid, text)): return None
+    text = '' if media else (body.get('text') or {}).get('content', '')
+    if not all(isinstance(x, str) and x.strip() for x in (sender, msgid)): return None
+    if not media and (not isinstance(text, str) or not text.strip()): return None
     content = re.sub(r'(?<!\S)@\S+\s*', '', text).strip() if not private else text.strip()
     if not private and not re.search(r'(?:^|\s)@\S+', text): return None
     if not private and not content.startswith('/'): return None
@@ -144,13 +184,25 @@ async def command(service, event):
         elif name == '/bind':
             if data['origin'] != 'ilink':
                 raise ValueError('请先在 iLink 中发送 /bind，再将返回的指令发送到已接入的个人微信私聊。')
-            result = f'请在已接入的个人微信私聊中发送：\n/bind {user}\n发送后在这里使用 /status 查看绑定结果。'
+            chat = personal_chat(service.self_nickname)
+            if argument:
+                raise ValueError(f'请把这条绑定指令发给{chat}。')
+            # Only the recipient's contact QR belongs here, never an iLink login QR.
+            qr = next((p for ext in ('png', 'jpg', 'jpeg')
+                       if (p := service.settings.state_dir / f'wechat-contact-qr.{ext}').is_file()), None)
+            guide = f'请复制下一条指令，发给{chat}。\n回这里发 /status 查看绑定结果。'
+            if await service.send_reply(guide, '', event_id, user, data, source) != 'sent':
+                return
+            status = await service.send_reply(f'/bind {user}', '', event_id, user, data, source)
+            if status == 'sent' and qr and data.get('context_token'):
+                await service.send_reply('', '', event_id, user, data, source, generated=(str(qr),))
+            return
         elif name == '/status':
             result = ('监听运行中；正在处理：' + (service.active_user or '无')) if not source else (
                 f'来源：{source.label}\n来源ID：{user}\nCodex：{service.sessions.get(user) or source.session_id or "尚未创建"}\n'
                 f'提示词：{"独立" if source.instructions.strip() else "群聊默认" if user.endswith("@chatroom") else "私聊默认"}')
             if data.get('origin') == 'ilink':
-                bound = [s for s in service.sources.values() if s.conversation.startswith('wxid_') and s.reply_to == user]
+                bound = bound_personal_sources(service, user)
                 count = sum(len(service.personal_context.get(s.conversation, [])) for s in bound)
                 result += ('\n绑定来源：' + '、'.join(s.label for s in bound) + f'\n个人微信背景：{count} 条待提交') if bound else '\n尚未绑定个人微信，请发送 /bind。'
         elif name == '/enable':

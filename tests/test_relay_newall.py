@@ -2,7 +2,7 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from agent_bridge.relay.management import command
+from agent_bridge.relay.management import command, private_help
 from agent_bridge.relay.settings import Source
 
 
@@ -15,7 +15,7 @@ def setup(service):
         service.sessions.bind(user, 'old-' + user)
     service.sessions.bind('group@chatroom', 'keep-group')
     service.adapter.archive_session = AsyncMock()
-    service.send_reply = AsyncMock(return_value='sent')
+    service.ilinks['default'] = SimpleNamespace(send=AsyncMock(return_value=('sent', None)))
     return users
 
 
@@ -28,19 +28,38 @@ async def test_only_admin_can_reset_all(service):
     await command(service, request(other))
     assert service.sessions.get(admin) and service.sessions.get(other)
     service.adapter.archive_session.assert_not_awaited()
-    assert '仅管理员' in service.send_reply.call_args.args[0]
+    assert '仅管理员' in service.ilinks['default'].send.await_args.args[1]
 
 
 async def test_reset_all_notifies_once_each_and_preserves_non_ilink(service):
     users = setup(service)
-    await command(service, request(users[0]))
+    service.self_nickname = 'DX助理'
+    event = request(users[0])
+    event[2]['context_token'] = 'admin-only'
+    send = service.ilinks['default'].send
+    await command(service, event)
     assert all(service.sessions.get(u) is None for u in users)
     assert service.sessions.get('group@chatroom') == 'keep-group'
     assert service.adapter.archive_session.await_count == 2
-    notices = [c for c in service.send_reply.call_args_list if c.args[0] == '管理员已经重置所有对话。']
-    assert [c.args[3] for c in notices] == users
+    admin, other, summary = send.await_args_list
+    prefix = '管理员已经重置所有对话。\n\n'
+    assert admin.args == ('admin', prefix + private_help('ilink', bound=True, nickname='DX助理'), 'admin-only')
+    assert other.args == ('other', prefix + private_help('ilink', nickname='DX助理'), None)
+    assert summary.args[0] == 'admin' and '2/2' in summary.args[1]
     assert not service.reset_tasks
     assert not service.adapter.calls
+
+
+async def test_reset_all_reports_unsent_guides_to_admin(service):
+    admin, other = setup(service)
+    send = service.ilinks['default'].send
+    send.side_effect = [('unknown', 'timeout'), ('failed', 'rejected'), ('sent', None)]
+    await command(service, request(admin))
+    assert send.await_count == 3
+    peer, summary, _ = send.await_args.args
+    assert peer == 'admin' and '0/2' in summary
+    assert '发送未确认：' + admin in summary
+    assert '发送失败：' + other in summary
 
 
 async def test_newall_interrupts_active_ilink_without_waiting_for_worker_lock(service):
@@ -63,5 +82,6 @@ async def test_reset_failure_does_not_broadcast_success(service):
     admin, other = setup(service)
     service.reset_conversation = AsyncMock(side_effect=[True, False])
     await command(service, request(admin))
-    assert service.send_reply.await_count == 1
-    assert '部分重置失败' in service.send_reply.call_args.args[0]
+    send = service.ilinks['default'].send
+    assert send.await_count == 1
+    assert '部分重置失败' in send.await_args.args[1]

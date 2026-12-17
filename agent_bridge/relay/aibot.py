@@ -100,8 +100,35 @@ class BotSender:
         self.ready = False
         self.client.disconnect()
 
-    def on_text(self, handler):
-        self.client.on('message.text', handler)
+    def on_message(self, handler):
+        for kind in ('text', 'image', 'file', 'mixed', 'voice'):
+            self.client.on('message.' + kind, handler)
+
+    async def private_media(self, body, directory):
+        from .media import store_attachment
+        items = (body.get('mixed') or {}).get('msg_item', []) if body['msgtype'] == 'mixed' else [body]
+        lines, attachments = [], []
+        has_text = False
+        for index, item in enumerate(items):
+            kind = item.get('msgtype')
+            part = item.get(kind) or {}
+            if kind in ('text', 'voice'):
+                text = (part.get('content') or '').strip()
+                if text:
+                    lines.append(('[语音转写] ' if kind == 'voice' else '') + text)
+                    has_text = True
+            elif kind in ('image', 'file'):
+                try:
+                    url = part['url']
+                    if not url.startswith('https://'):
+                        raise ValueError('Invalid WeCom attachment URL')
+                    plain, name = await self.client.download_file(url, part.get('aeskey'))
+                    attachment = await asyncio.to_thread(store_attachment, directory, index, plain, kind, name)
+                    attachments.append(attachment)
+                except Exception as exc:
+                    log.warning('WeCom attachment unavailable: type=%s', type(exc).__name__)
+                    lines.append('[图片/文件：下载或解密失败，未读取内容]')
+        return dict(content='\n'.join(lines), attachments=attachments, has_text=has_text)
 
 
 def quoted_instruction(frame, chat_id):

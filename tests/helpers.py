@@ -35,7 +35,7 @@ class Sender:
 
     async def start(self): pass
 
-    def on_text(self, callback): pass
+    def on_message(self, callback): pass
 
     def close(self): pass
 
@@ -104,7 +104,7 @@ async def configure(service):
     bot = BotSender(service.settings.aibot, Client(ack={'errcode': 0}))
     await bot.start()
     service.bot = bot
-    bot.on_text(service.ingest_wecom)
+    bot.on_message(service.ingest_wecom)
     service.sessions.bind('wxid_test', 'original-thread')
     return bot
 

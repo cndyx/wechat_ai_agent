@@ -3,109 +3,179 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import json
 from pathlib import Path
 import secrets
 import sys
 
-from PySide6.QtCore import QLockFile, QProcess, QProcessEnvironment, Qt, QTimer, QUrl
+from PySide6.QtCore import QLockFile, QSignalBlocker, QProcess, QProcessEnvironment, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QCheckBox, QDialog, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
+    QCheckBox, QDialog, QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
     QPushButton, QScrollArea, QSpinBox, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
-    QMenu, QSystemTrayIcon, QStackedWidget, QSizePolicy, QAbstractItemView)
+    QMenu, QSystemTrayIcon, QFrame, QSizePolicy, QAbstractItemView)
 
 from .panel_control import PanelControl, python_executable, save_environment, user_environment
-from .settings import Settings, AddedPrompts, ADDED_PROMPT_LABELS
+from .panel_avatars import load_avatars
+from .panel_models import list_models
+from .panel_prompts import PromptBrowser, UsageLabel, help_icon
+from .panel_window import PanelWindow
+from .panel_style import STYLE, ICONS, nav_icon, source_icon
+from .settings import Settings, AddedPrompts, BotSettings
 from .log_view import log_text, recent_activity
 
 
-class RelayPanel(QMainWindow):
+class RelayPanel(PanelWindow):
     def __init__(self, config):
         super().__init__()
         self.control = PanelControl(config)
         self.pool = ThreadPoolExecutor(max_workers=1)
+        self.assets = ThreadPoolExecutor(max_workers=2)
+        self.model_future = self.avatar_future = None
+        self.models = None
+        self.avatars = None
         self.future = None
         self.status_future = None
         self.callback = None
         self.dirty = False
+        self.prompt_changed = False
         self.loading = True
         self.probe = None
         self.running = False
         self.tray = None
         self.quitting = False
         self.activate_path = Path(str(self.control.config) + '.panel.activate')
-        self.setWindowTitle('Agent Bridge · 消息桥接管理')
-        self.resize(1080, 800)
-        self.setMinimumSize(900, 680)
-        root = QWidget(); self.setCentralWidget(root)
-        layout = QVBoxLayout(root); layout.setContentsMargins(20, 16, 20, 14); layout.setSpacing(10)
-        header = QHBoxLayout()
-        title = QLabel('Agent Bridge'); title.setObjectName('title'); header.addWidget(title)
-        subtitle = QLabel('消息桥接管理'); subtitle.setObjectName('hint'); header.addWidget(subtitle)
-        header.addStretch(); self.badge = QLabel('正在读取状态'); self.badge.setObjectName('badge'); header.addWidget(self.badge)
-        layout.addLayout(header)
-        route = QLabel('连接个人微信、iLink 与企业微信，统一管理来源、会话和回复。')
-        route.setWordWrap(True); route.setObjectName('hint'); layout.addWidget(route)
-        self.tabs = QTabWidget(); layout.addWidget(self.tabs, 1)
-        self.build_overview(); self.build_sources(); self.build_destination(); self.build_agent(); self.build_added_prompts(); self.build_daily(); self.build_logs()
-        self.notice = QLabel('就绪'); self.notice.setWordWrap(True); self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.notice.setObjectName('notice'); layout.addWidget(self.notice)
+        self.setWindowTitle('DX 助理 · Agent Bridge 管理面板')
+        self.resize(1150, 782)
+        self.setMinimumSize(940, 650)
+        root = QWidget()
+        self.setCentralWidget(root)
+        shell = QHBoxLayout(root)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        sidebar = QFrame()
+        sidebar.setObjectName('sidebar')
+        sidebar.setFixedWidth(200)
+        shell.addWidget(sidebar)
+        canvas = QWidget()
+        canvas.setObjectName('canvas')
+        shell.addWidget(canvas, 1)
+        self.watch_frame(sidebar, canvas)
+        layout = QVBoxLayout(canvas)
+        layout.setContentsMargins(22, 17, 22, 8)
+        layout.setSpacing(7)
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName('pages')
+        layout.addWidget(self.tabs, 1)
+        self.build_overview()
+        self.build_channels()
+        self.build_sources()
+        self.build_added_prompts()
+        self.build_agent()
+        self.build_daily()
+        self.build_logs()
+        self.tabs.tabBar().hide()
+        self.build_sidebar(sidebar)
+        self.prompt_shortcut = QShortcut(QKeySequence('Ctrl+K'), self)
+        self.prompt_shortcut.activated.connect(self.show_prompts)
         footer = QHBoxLayout()
-        self.save_state = QLabel('已保存'); footer.addWidget(self.save_state)
-        path = QLabel(self.control.config.name); path.setToolTip(str(self.control.config)); path.setObjectName('hint')
-        footer.addWidget(path, 1)
+        self.save_state = QLabel('已保存')
+        footer.addWidget(self.save_state)
+        self.notice = self.hint(self.control.config.name)
+        self.notice.setObjectName('notice')
+        self.notice.setToolTip(str(self.control.config))
+        self.notice.setTextFormat(Qt.PlainText)
+        self.notice.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        footer.addWidget(self.notice, 1)
+        self.reload_button = self.button('重新加载', self.reload_config)
+        self.reload_button.setToolTip('从磁盘重新读取配置，不重启 Bridge')
+        footer.addWidget(self.reload_button)
         self.save_button = self.button('保存配置', self.save)
         self.restart_button = self.button('保存并重启', self.restart); self.restart_button.setObjectName('primary')
         footer.addWidget(self.save_button); footer.addWidget(self.restart_button); layout.addLayout(footer)
         self.save_shortcut = QShortcut(QKeySequence.Save, self); self.save_shortcut.activated.connect(self.save)
-        self.save_button.setToolTip('Ctrl+S · 新增来源、名称和出口可直接保存生效')
+        self.save_button.setToolTip('Ctrl+S · 新增来源、名称和出口可直接保存生效。提示词和模型请使用“保存并重启”。')
         self.restart_button.setToolTip('保存全部设置并重新启动服务')
-        self.setStyleSheet('''
-            QWidget {font-family:"Microsoft YaHei UI";font-size:13px;color:#243647;background:#f5f7fa;}
-            QLabel {background:transparent;} QLabel#title {font-size:25px;font-weight:700;color:#122b3b;}
-            QLabel#heading {font-size:16px;font-weight:600;color:#173b49;padding-top:4px;}
-            QLabel#badge {padding:7px 14px;border-radius:12px;background:#e8edf2;color:#526575;}
-            QLabel#badge[state="running"] {background:#dff3eb;color:#12654b;}
-            QLabel#badge[state="error"] {background:#fde9e7;color:#a5352c;}
-            QLabel#badge[state="starting"] {background:#fff1d9;color:#8c5b10;}
-            QLabel#hint {color:#687b8c;font-size:12px;}
-            QLabel#notice {color:#456073;padding:6px 0;}
-            QLabel#metric {font-size:23px;font-weight:600;color:#173b49;}
-            QWidget#card {background:#fff;border:1px solid #dce4eb;border-radius:9px;}
-            QScrollArea {border:0;} QScrollArea>QWidget>QWidget {background:#fff;}
-            QTabWidget::pane {border:1px solid #dce4eb;border-radius:8px;background:#fff;}
-            QTabBar::tab {padding:11px 13px;margin-right:3px;background:transparent;border-bottom:3px solid transparent;color:#637787;}
-            QTabBar::tab:selected {border-bottom:3px solid #0f766e;color:#0f766e;font-weight:600;}
-            QTabBar::tab:hover {background:#eaf2f2;}
-            QLineEdit,QPlainTextEdit,QTableWidget,QSpinBox,QComboBox {background:#fff;border:1px solid #ced9e2;border-radius:5px;padding:7px;selection-background-color:#c9e9e3;selection-color:#183d39;}
-            QLineEdit:focus,QPlainTextEdit:focus,QTableWidget:focus,QComboBox:focus {border:1px solid #198779;}
-            QLineEdit:disabled,QPlainTextEdit:disabled,QComboBox:disabled {background:#f1f4f6;color:#8b98a4;}
-            QTableWidget {alternate-background-color:#f7f9fb;gridline-color:#edf1f5;}
-            QTableWidget::item {padding:4px;border-bottom:1px solid #edf1f5;}
-            QHeaderView::section {background:#eff4f7;color:#526b7d;padding:9px;border:0;font-weight:600;}
-            QPushButton {background:#fff;border:1px solid #ced9e2;border-radius:6px;padding:8px 13px;}
-            QPushButton:hover {background:#e9f4f1;border-color:#72ada2;} QPushButton:pressed {background:#d9ebe7;}
-            QPushButton:disabled {color:#98a5b5;background:#f1f4f6;border-color:#e2e7ec;}
-            QPushButton#primary {background:#0f766e;color:#fff;border:1px solid #0f766e;}
-            QPushButton#primary:hover {background:#0b655e;} QPushButton#primary:disabled {background:#e4edec;border-color:#e4edec;color:#98a5b5;}
-            QCheckBox {spacing:8px;background:transparent;padding:4px 0;}
-            QCheckBox::indicator {width:15px;height:15px;border:1px solid #9bacba;border-radius:3px;background:#fff;}
-            QCheckBox::indicator:checked {background:#0f766e;border-color:#0f766e;image:url("CHECK_ICON");}
-            QCheckBox::indicator:disabled {background:#edf1f4;border-color:#d2dce4;}
-            QMenu {background:#fff;border:1px solid #ced9e2;padding:5px;}
-            QMenu::item {padding:8px 22px;} QMenu::item:selected {background:#e9f4f1;}
-        '''.replace('CHECK_ICON', (Path(__file__).resolve().parents[1] / 'assets/check.svg').as_posix()))
+        self.setStyleSheet(STYLE)
         self.populate(self.control.read())
         self.timer = QTimer(self); self.timer.setInterval(500); self.timer.timeout.connect(self.poll); self.timer.start()
         self.ticks = 0
         self.refresh()
 
+    def build_sidebar(self, sidebar):
+        nav = QVBoxLayout(sidebar)
+        nav.setContentsMargins(12, 22, 12, 8)
+        nav.setSpacing(4)
+        brand = QHBoxLayout()
+        brand.setContentsMargins(10, 0, 0, 6)
+        logo = QLabel('DX')
+        logo.setObjectName('monogram')
+        logo.setFixedSize(40, 40)
+        logo.setAlignment(Qt.AlignCenter)
+        logo.setAttribute(Qt.WA_TransparentForMouseEvents)
+        brand.addWidget(logo)
+        text = QVBoxLayout()
+        text.setSpacing(0)
+        for label, style in (('DX 助理', 'brand'), ('Agent Bridge', 'brandTag')):
+            item = QLabel(label)
+            item.setObjectName(style)
+            item.setAttribute(Qt.WA_TransparentForMouseEvents)
+            text.addWidget(item)
+        brand.addSpacing(6)
+        brand.addLayout(text, 1)
+        nav.addLayout(brand)
+        self.nav_buttons = {}
+        groups = {'运行概览': '消息接入', 'Bridge 附加提示词': '提示词与模型', '每日简报': '日常运行'}
+        for i in range(self.tabs.count()):
+            title = self.tabs.tabText(i)
+            if title in groups:
+                nav.addSpacing(17)
+                group = QLabel(groups[title])
+                group.setObjectName('navSection')
+                nav.addWidget(group)
+            button = QPushButton(nav_icon(ICONS[title]), '  ' + title)
+            button.setIconSize(QSize(18, 18))
+            button.setAccessibleName(title)
+            button.setObjectName('nav')
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.clicked.connect(lambda checked=False, index=i: self.tabs.setCurrentIndex(index))
+            self.nav_buttons[title] = button
+            nav.addWidget(button)
+        nav.addStretch()
+        self.badge = QLabel('正在读取状态')
+        self.badge.setObjectName('badge')
+        self.badge.setWordWrap(True)
+        self.badge.setAlignment(Qt.AlignCenter)
+        nav.addWidget(self.badge)
+        jump = QPushButton('搜索提示词     Ctrl+K')
+        jump.setObjectName('nav')
+        jump.clicked.connect(self.show_prompts)
+        nav.addWidget(jump)
+        nav.addLayout(self.window_buttons())
+        self.tabs.currentChanged.connect(self.page_changed)
+        self.page_changed(0)
+
+    def page_changed(self, index):
+        title = self.tabs.tabText(index)
+        self.nav_buttons[title].setChecked(True)
+        if title == '模型与角色' and self.models is None:
+            self.refresh_models()
+        if title == '来源与会话' and self.avatars is None:
+            self.refresh_avatars()
+
+    def show_prompts(self):
+        self.tabs.setCurrentIndex(self.prompt_index)
+        self.prompts.search.setFocus()
+        self.prompts.search.selectAll()
+
     def button(self, text, action):
         button = QPushButton(text); button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed); button.clicked.connect(action); return button
 
     def page(self, title):
-        body = QWidget(); box = QVBoxLayout(body); box.setContentsMargins(20, 16, 20, 18); box.setSpacing(12)
+        body = QWidget(); body.setObjectName('pageBody')
+        box = QVBoxLayout(body); box.setContentsMargins(16, 14, 16, 14); box.setSpacing(11)
         scroll = QScrollArea(); scroll.setWidgetResizable(True); scroll.setWidget(body)
         self.tabs.addTab(scroll, title)
         return box
@@ -114,9 +184,19 @@ class RelayPanel(QMainWindow):
     def hint(text):
         label = QLabel(text); label.setWordWrap(True); label.setObjectName('hint'); return label
 
-    def section(self, box, title, description=''):
-        label = QLabel(title); label.setObjectName('heading'); box.addWidget(label)
-        if description: box.addWidget(self.hint(description))
+    def section(self, box, title, description='', *, tooltip=''):
+        row = QHBoxLayout()
+        label = QLabel(title)
+        label.setObjectName('heading')
+        row.addWidget(label)
+        if description:
+            if tooltip or '\n' in description:
+                row.addWidget(help_icon(tooltip or description))
+            row.addWidget(self.hint(description) if tooltip else UsageLabel(description), 1)
+        else:
+            row.addStretch()
+        box.addLayout(row)
+        return row
 
     @staticmethod
     def form():
@@ -140,7 +220,9 @@ class RelayPanel(QMainWindow):
     def changed(self, *args):
         if not self.loading:
             try:
-                self.dirty = self.form_data() != self.saved_form
+                form = self.form_data()
+                self.dirty = form != self.saved_form
+                self.prompt_changed = any(form[k] != self.saved_form[k] for k in ('model', 'added_prompts', *self.roles.editors))
             except ValueError:
                 self.dirty = True
             self.filter_sources()
@@ -159,62 +241,102 @@ class RelayPanel(QMainWindow):
         self.start_button = self.button('启动服务', self.start); self.start_button.setObjectName('primary')
         self.stop_button = self.button('停止服务', self.stop)
         row.addWidget(self.start_button); row.addWidget(self.stop_button)
-        row.addWidget(self.button('检查已保存配置', self.check)); row.addStretch(); box.addLayout(row)
-        self.summary = self.hint('正在读取服务状态…'); box.addWidget(self.summary)
+        row.addWidget(self.button('检查已保存配置', self.check))
+        row.addStretch()
+        self.prompt_button = self.button('Bridge 附加提示词', self.show_prompts)
+        row.addWidget(self.prompt_button)
+        box.addLayout(row)
         self.section(box, '最近活动')
         self.activity = QPlainTextEdit(); self.activity.setReadOnly(True); self.activity.setMinimumHeight(100); self.activity.setMaximumHeight(180)
         self.activity.setPlaceholderText('收到请求后，这里显示处理进度与发送结果。'); box.addWidget(self.activity, 1)
-        self.section(box, '工作目录')
+        paths = QHBoxLayout()
+        heading = QLabel('工作目录')
+        heading.setObjectName('heading')
+        paths.addWidget(heading)
+        paths.addStretch()
+        cache = self.button('打开附件缓存', lambda: self.open_path(self.control.settings().state_dir / 'media'))
+        cache.setObjectName('link')
+        paths.addWidget(cache)
+        box.addLayout(paths)
         form = self.form()
-        self.account = self.action_field(form, '微信账号目录', self.choose_account)
         self.workdir = self.action_field(form, 'Codex 工作目录', self.choose_workdir)
         self.state_dir = self.action_field(form, '数据目录', lambda: self.open_path(self.state_dir.text()), '打开')
         box.addLayout(form)
         box.addWidget(self.hint('关闭面板后服务继续运行。停止或重启会清空待处理的内存消息，请在空闲时操作。'))
-        row = QHBoxLayout()
-        row.addWidget(self.button('打开附件缓存', lambda: self.open_path(self.control.settings().state_dir / 'media')))
-        row.addStretch(); box.addLayout(row)
 
     def build_sources(self):
         box = self.page('来源与会话')
-        self.section(box, '接入来源', '管理个人微信、iLink 和企微会话。双击单元格编辑，右键复制 ID。')
+        self.section(box, '接入来源', '双击单元格编辑，右键复制 ID。灰色的消息出口 ID 和 Codex 会话 ID 由服务自动提供。\n'
+                     '消息入口 ID 标识消息来源。消息出口 ID 留空使用默认路由，个人微信私聊可填 iLink，群聊可填企微。\n'
+                     '独立提示词留空使用默认角色，支持 <DP>、<DPG> 和 <GPT>。')
         toolbar = QHBoxLayout()
-        self.source_search = QLineEdit(); self.source_search.setPlaceholderText('搜索名称、会话 ID 或消息出口')
+        self.source_search = QLineEdit(); self.source_search.setPlaceholderText('搜索名称、消息入口 ID、消息出口 ID 或 Codex 会话 ID')
         self.source_search.setClearButtonEnabled(True); self.source_search.textChanged.connect(self.filter_sources)
         toolbar.addWidget(self.source_search, 1)
         self.source_count = self.hint(''); toolbar.addWidget(self.source_count)
         toolbar.addWidget(self.button('新增来源', lambda: self.add_source({})))
-        self.ilink_login = self.button('接入 iLink', self.login_ilink); self.ilink_login.setObjectName('primary')
-        toolbar.addWidget(self.ilink_login); toolbar.addWidget(self.button('查找微信会话', self.search_contacts))
+        toolbar.addWidget(self.button('渠道接入', lambda: self.nav_buttons['渠道接入'].click()))
         box.addLayout(toolbar)
         self.sources = QTableWidget(0, 5)
-        self.sources.setHorizontalHeaderLabels(['会话 ID', '显示名称', '消息出口', 'Codex 会话', '独立提示词'])
+        self.sources.setHorizontalHeaderLabels(['消息入口 ID', '显示名称', '消息出口 ID', 'Codex 会话 ID', '独立提示词'])
         self.sources.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.sources.horizontalHeader().setStretchLastSection(True)
-        self.sources.setColumnWidth(0, 205); self.sources.setColumnWidth(1, 125); self.sources.setColumnWidth(2, 185)
+        self.sources.horizontalHeader().moveSection(1, 0)
+        self.sources.setIconSize(QSize(30, 30))
+        self.sources.setColumnWidth(0, 164); self.sources.setColumnWidth(1, 162); self.sources.setColumnWidth(2, 165)
         self.sources.setColumnWidth(3, 185); self.sources.setMinimumHeight(240)
         self.sources.setAlternatingRowColors(True); self.sources.setWordWrap(False)
         self.sources.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.sources.setSelectionMode(QAbstractItemView.SingleSelection)
         self.sources.setContextMenuPolicy(Qt.CustomContextMenu)
         self.sources.customContextMenuRequested.connect(self.source_menu)
-        self.sources.verticalHeader().setDefaultSectionSize(40); self.sources.verticalHeader().setVisible(False)
+        self.sources.verticalHeader().setDefaultSectionSize(44); self.sources.verticalHeader().setVisible(False)
         self.sources.setShowGrid(False)
         self.sources.itemSelectionChanged.connect(self.update_buttons)
-        self.sources.itemChanged.connect(self.changed); box.addWidget(self.sources, 1)
+        self.sources.itemChanged.connect(self.source_changed)
+        box.addWidget(self.sources, 1)
         row = QHBoxLayout()
         self.source_prompt_button = self.button('编辑提示词', self.edit_source_instructions)
+        self.source_preview = self.button('预览提示词', self.preview_role)
         self.remove_source_button = self.button('移除来源', self.remove_source)
         self.move_up_button = self.button('上移', lambda: self.move_source(-1))
         self.move_down_button = self.button('下移', lambda: self.move_source(1))
-        for button in (self.source_prompt_button, self.remove_source_button, self.move_up_button, self.move_down_button): row.addWidget(button)
+        for button in (self.source_prompt_button, self.source_preview, self.remove_source_button,
+                       self.move_up_button, self.move_down_button):
+            row.addWidget(button)
         self.session_button = QPushButton('会话操作'); menu = QMenu(self.session_button)
         self.session_actions = []
         for label, action in (('重置 Codex 会话', self.reset_session), ('检查会话占用', lambda: self.session_access(False)), ('解除会话占用', lambda: self.session_access(True))):
             item = menu.addAction(label); item.triggered.connect(action); self.session_actions.append(item)
         self.session_button.setMenu(menu); row.addWidget(self.session_button)
         row.addStretch(); box.addLayout(row)
-        box.addWidget(self.hint('出口留空使用默认路由；灰色出口与会话 ID 由服务自动提供。个人微信私聊可填写 iLink 出口，群聊可填写企微出口。\n独立提示词留空使用默认，支持 <DP> / <DPG> / <GPT>。群消息静默 3 分钟后处理，触发前缀可立即处理。'))
+        form = self.form()
+        self.accounts_file = self.action_field(form, '公司账号映射 YAML', self.edit_accounts, '编辑…')
+        box.addLayout(form)
+
+    def refresh_avatars(self):
+        if self.avatar_future is None:
+            self.avatar_future = self.assets.submit(load_avatars, self.control.settings().state_dir, self.raw.get('sources', []))
+
+    def set_avatar(self, row):
+        user = self.sources.item(row, 0).text().strip()
+        label = self.sources.item(row, 1)
+        with QSignalBlocker(self.sources):
+            label.setIcon(source_icon(label.text(), (self.avatars or {}).get(user)))
+
+    def set_prompt_editable(self, row):
+        prompt = self.sources.item(row, 4)
+        personal = self.sources.item(row, 0).text().strip().startswith('wxid_')
+        with QSignalBlocker(self.sources):
+            flags = prompt.flags()
+            prompt.setFlags(flags & ~Qt.ItemIsEditable if personal else flags | Qt.ItemIsEditable)
+
+    def source_changed(self, item):
+        if not self.loading and item.column() == 0:
+            self.set_prompt_editable(item.row())
+        if not self.loading and item.column() in (0, 1):
+            self.set_avatar(item.row())
+        self.changed()
 
     def filter_sources(self, *_):
         query = self.source_search.text().strip().casefold()
@@ -224,6 +346,8 @@ class RelayPanel(QMainWindow):
             self.sources.setRowHidden(row, not match); visible += match
         total = self.sources.rowCount()
         self.source_count.setText(f'{visible} / {total} 个来源' if query else f'{total} 个来源')
+        count = sum(self.sources.item(i, 0).text().startswith('ilink:') for i in range(total))
+        self.ilink_count.setText(f'{count} 个来源')
         self.update_buttons()
 
     def login_ilink(self):
@@ -284,84 +408,135 @@ class RelayPanel(QMainWindow):
         if code == 0 and self.ilink_peer and self.ilink_account:
             self.accept_ilink_login(self.ilink_account, self.ilink_peer)
             self.ilink_dialog.accept()
-            self.notice.setText('iLink 登录已保存并加入来源列表。新增服务点击“保存配置”即可接入；已有服务重新登录后需保存并重启。')
+            self.nav_buttons['来源与会话'].click()
+            self.notice.setText('iLink 登录已保存。点击“保存配置”后，新账号首次接入会自动发送使用提示和问候。已有服务重新登录后需保存并重启。')
         else: self.ilink_note.setText('登录未完成或二维码已过期，请关闭后重试。')
         process.deleteLater(); self.update_buttons()
 
-    def build_destination(self):
-        box = self.page('企业微信')
-        self.section(box, '群目标与账号', '管理群接收群聊回复和每日简报；各来源的消息出口可单独设置。')
-        form = self.form(); self.bot_form = form
-        self.chat_id = self.field(form, '企微管理群 ID')
-        self.chat_id.setPlaceholderText('填写已绑定的群 ID，或使用下方识别绑定')
-        self.accounts_file = self.action_field(form, '公司账号映射 YAML', self.edit_accounts, '编辑…')
-        self.discover_groups = QCheckBox('发现新个人微信群时通知管理群')
-        self.discover_groups.stateChanged.connect(self.changed); form.addRow(self.discover_groups)
-        box.addLayout(form)
-        self.bind_button = self.button('识别并绑定企业微信群', self.bind_group)
-        self.cancel_bind = self.button('取消绑定', self.cancel_binding); self.cancel_bind.setEnabled(False)
-        row = QHBoxLayout(); row.addWidget(self.bind_button); row.addWidget(self.cancel_bind); row.addStretch(); box.addLayout(row)
-        self.binding_note = self.hint('先保存机器人凭据并停止服务，再在目标群发送测试码完成绑定。')
-        self.binding_note.setTextInteractionFlags(Qt.TextSelectableByMouse); box.addWidget(self.binding_note)
+    def build_channels(self):
+        box = self.page('渠道接入')
+        row = self.section(box, 'iLink', '扫码接入微信私聊，保存配置后生效。\n原账号重新登录后，请保存并重启。')
+        self.ilink_count = self.hint('')
+        row.addWidget(self.ilink_count)
+        self.ilink_login = self.button('接入 iLink', self.login_ilink)
+        self.ilink_login.setObjectName('primary')
+        row.addWidget(self.ilink_login)
 
-        self.section(box, '机器人凭据', '凭据单独保存到当前 Windows 用户环境变量，重启服务后生效。')
+        self.divider(box)
+        row = self.section(box, '个人微信 Bot', '个人微信小号，需要小号在本机微信常驻。能接受微信转发和接入群聊。',
+                           tooltip='只读模式下不会通过个人微信发送消息。\n可设置其他消息出口，私聊使用 iLink，群聊使用企微。')
+        row.addWidget(self.button('查找微信会话', self.search_contacts))
         form = self.form()
-        self.bot_env = self.field(form, 'Bot ID 环境变量', 'WECOM_BOT_ID')
-        self.secret_env = self.field(form, 'Secret 环境变量', 'WECOM_BOT_SECRET')
-        self.bot_value = QLineEdit(); self.bot_value.setEchoMode(QLineEdit.Password); self.bot_value.setPlaceholderText('留空保留已有值')
-        self.secret_value = QLineEdit(); self.secret_value.setEchoMode(QLineEdit.Password); self.secret_value.setPlaceholderText('留空保留已有值')
-        form.addRow('设置 Bot ID', self.bot_value); form.addRow('设置 Secret', self.secret_value)
+        self.account = self.action_field(form, '微信账号目录', self.choose_account)
+        mode = QHBoxLayout()
+        mode.setSpacing(10)
+        self.wechat_mode = QComboBox()
+        self.wechat_mode.setAccessibleName('个人微信接入模式')
+        self.wechat_mode.addItem('只读', False)
+        self.wechat_mode.setFixedWidth(125)
+        mode.addWidget(self.wechat_mode)
+        mode.addSpacing(10)
+        mode.addWidget(QLabel('群聊触发前缀'))
+        self.group_prefix = QLineEdit('/ai')
+        self.group_prefix.setAccessibleName('群聊触发前缀')
+        self.group_prefix.setToolTip('群聊静默 3 分钟后处理，使用触发前缀可立即处理。')
+        self.group_prefix.setFixedWidth(100)
+        self.group_prefix.textChanged.connect(self.changed)
+        mode.addWidget(self.group_prefix)
+        mode.addStretch()
+        form.addRow('接入模式', mode)
+        form.itemAt(0, QFormLayout.LabelRole).widget().setMinimumWidth(95)
+        self.discover_groups = QCheckBox('发现新个人微信群时通知企微管理群')
+        self.discover_groups.stateChanged.connect(self.changed)
+        form.addRow('', self.discover_groups)
         box.addLayout(form)
-        self.credentials_status = self.hint(''); box.addWidget(self.credentials_status)
-        self.credentials_button = self.button('保存凭据', self.save_credentials)
-        row = QHBoxLayout(); row.addWidget(self.credentials_button); row.addStretch(); box.addLayout(row)
-        box.addWidget(self.hint('企微私聊自动接入。管理群引用来源回复并 @机器人可继续追问；未引用的 @请求进入已启用的每日简报对话。'))
+
+        self.divider(box)
+        row = self.section(box, '企业微信 Bot', '企微私聊自动接入，管理群接收群聊回复和每日简报。\n'
+                           '引用来源回复并 @机器人可追问，其他 @请求进入已启用的每日简报对话。\n'
+                           '绑定群聊前请保存凭据并停止服务。')
+        self.bind_button = self.button('识别并绑定群聊', self.bind_group)
+        self.cancel_bind = self.button('取消绑定', self.cancel_binding)
+        self.cancel_bind.setEnabled(False)
+        row.addWidget(self.bind_button)
+        row.addWidget(self.cancel_bind)
+        self.binding_note = self.hint('')
+        self.binding_note.hide()
+        self.binding_note.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        box.addWidget(self.binding_note)
+        form = self.form()
+        self.chat_id = self.field(form, '企微管理群 ID')
+        form.labelForField(self.chat_id).setMinimumWidth(95)
+        self.chat_id.setPlaceholderText('填写已绑定的群 ID，或点击识别并绑定群聊')
+        self.bot_value = QLineEdit()
+        self.secret_value = QLineEdit()
+        for label, editor in (('设置 Bot ID', self.bot_value), ('设置 Secret', self.secret_value)):
+            editor.setEchoMode(QLineEdit.Password)
+            editor.setPlaceholderText('留空保留已有值')
+            form.addRow(label, editor)
+        box.addLayout(form)
+        row = QHBoxLayout()
+        self.credentials_status = self.hint('')
+        self.credentials_status.setWordWrap(False)
+        row.addWidget(self.credentials_status)
+        row.addSpacing(12)
+        row.addWidget(UsageLabel('保存凭据后请重启服务。'), 1)
+        self.credentials_button = self.button('保存企微凭据', self.save_credentials)
+        row.addWidget(self.credentials_button)
+        box.addLayout(row)
         box.addStretch()
 
+    @staticmethod
+    def divider(box):
+        line = QFrame()
+        line.setObjectName('divider')
+        line.setFixedHeight(1)
+        box.addWidget(line)
+
     def build_agent(self):
-        box = self.page('Codex 与附件')
-        self.section(box, '模型与触发', '模型任务持续执行至完成；需要中止时在对应会话发送 /new。')
-        form = self.form(); self.group_prefix = self.field(form, '群聊触发前缀', '/ai')
-        self.group_prefix.setMaximumWidth(200)
-        self.group_prefix.setToolTip('所有个人微信群统一使用；私聊和 iLink 不使用前缀。')
-        self.model = self.field(form, '模型'); self.model.setPlaceholderText('留空使用默认模型')
-        box.addLayout(form)
-        self.section(box, '默认提示词', '来源独立提示词可引用下方角色内容；公共桥接协议始终附加。修改后保存并重启生效。')
-        prompt_tabs = QTabWidget(); prompt_tabs.setDocumentMode(True); box.addWidget(prompt_tabs, 1)
-        for attr, title, hint in (
-            ('private_instructions', '公司私聊 <DP>', 'iLink / 企业微信私聊默认使用；独立提示词可替换角色内容。'),
-            ('instructions', '群聊 <DPG>', '群聊及每日简报默认使用。'),
-            ('general_instructions', '通用助手 <GPT>', '用于非公司业务，在会话独立提示词中引用 <GPT>。'),
-        ):
-            page = QWidget(); content = QVBoxLayout(page)
-            content.setContentsMargins(12, 12, 12, 12); content.setSpacing(8)
-            content.addWidget(self.hint(hint))
-            editor = QPlainTextEdit(); editor.setMinimumHeight(160)
-            editor.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            editor.setAccessibleName(title + '默认提示词'); editor.textChanged.connect(self.changed)
-            setattr(self, attr, editor); content.addWidget(editor, 1); prompt_tabs.addTab(page, title)
-        box.addWidget(self.hint('附件：个微读取本地图片、文件和转发缓存；iLink 接收图片、文件及平台提供的语音转写，并交付生成的图片与文件。\nCodex 使用完全访问、免审批；个人微信保持只读。'))
+        box = self.page('模型与角色')
+        row = self.section(box, '模型', '切换后请保存并重启。\n模型列表来自 Bridge 使用的 Codex CLI。'
+                           '任务持续执行至完成，需要中止时在对应会话发送 /new。')
+        self.model = QComboBox()
+        self.model.setAccessibleName('Codex 模型')
+        self.model.setMinimumWidth(225)
+        self.model.currentIndexChanged.connect(self.changed)
+        row.insertWidget(2, self.model, 2)
+        self.model_refresh = self.button('刷新列表', self.refresh_models)
+        row.addWidget(self.model_refresh)
+        row.addWidget(self.button('Bridge 附加提示词', self.show_prompts))
+        self.roles = PromptBrowser(self.changed, roles=True)
+        for key, editor in self.roles.editors.items():
+            setattr(self, key, editor)
+        box.addWidget(self.roles, 1)
+        box.addWidget(self.hint('Codex 使用完全访问权限，执行操作无需审批。'))
+
+    def refresh_models(self):
+        if self.model_future is None:
+            self.model_refresh.setEnabled(False)
+            self.model_refresh.setText('读取中…')
+            self.model_future = self.assets.submit(list_models)
+
+    def set_model(self, selected):
+        with QSignalBlocker(self.model):
+            self.model.clear()
+            self.model.addItem('跟随 CLI 默认', '')
+            for model in self.models or ():
+                self.model.addItem(model, model)
+            if selected and self.model.findData(selected) < 0:
+                self.model.addItem(selected + '（当前配置）', selected)
+            self.model.setCurrentIndex(self.model.findData(selected))
 
     def build_added_prompts(self):
-        box = self.page('附加提示词')
-        self.section(box, '按场景编辑', '选择场景后编辑附加说明，留空关闭该项；修改后保存并重启生效。')
-        self.added_editors = {}
-        self.added_choice = QComboBox(); self.added_choice.addItems(list(ADDED_PROMPT_LABELS.values()))
-        self.added_choice.setAccessibleName('附加提示词场景')
-        form = self.form(); form.addRow('应用场景', self.added_choice); box.addLayout(form)
-        self.added_stack = QStackedWidget(); box.addWidget(self.added_stack, 1)
-        for name in ADDED_PROMPT_LABELS:
-            editor = QPlainTextEdit(); editor.setMinimumHeight(280)
-            editor.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            editor.setPlaceholderText('留空关闭此场景的附加说明')
-            editor.setAccessibleName(ADDED_PROMPT_LABELS[name]); editor.textChanged.connect(self.changed)
-            self.added_editors[name] = editor; self.added_stack.addWidget(editor)
-        self.added_choice.currentIndexChanged.connect(self.added_stack.setCurrentIndex)
-        box.addWidget(self.hint('<DP> 公司私聊默认 · <DPG> 群聊默认 · <GPT> 通用助手。消息正文、引用内容、附件路径和简报范围由程序填入。'))
+        self.prompt_index = self.tabs.count()
+        box = self.page('Bridge 附加提示词')
+        self.prompts = PromptBrowser(self.changed)
+        self.added_editors = self.prompts.editors
+        box.addWidget(self.prompts, 1)
 
     def build_logs(self):
         box = self.page('运行日志')
-        self.section(box, '运行日志', '按来源、任务 ID 或关键词定位处理记录。暂停只停止自动更新，仍可手动刷新和切换文件。')
+        self.section(box, '运行日志', '显示最近约 40 KB，每 2 秒自动更新。\n暂停期间仍可手动刷新和切换文件。')
         self.log_kind = QComboBox(); self.log_kind.addItems(['relay.log', 'relay.stderr.log', 'relay.stdout.log'])
         self.log_kind.currentIndexChanged.connect(self.refresh_logs)
         row = QHBoxLayout(); row.addWidget(self.log_kind); row.addWidget(self.button('刷新', self.refresh_logs))
@@ -380,7 +555,6 @@ class RelayPanel(QMainWindow):
         self.log_refresh_requested = False
         self.log_view_text = ''
         self.logs = QPlainTextEdit(); self.logs.setReadOnly(True); box.addWidget(self.logs, 1)
-        self.log_status = self.hint('最近约 40 KB · 每 2 秒自动更新'); box.addWidget(self.log_status)
 
     def refresh_logs(self, *_):
         self.log_refresh_requested = True
@@ -395,7 +569,7 @@ class RelayPanel(QMainWindow):
 
     def build_daily(self):
         box = self.page('每日简报')
-        self.section(box, '每日简报', '汇总已接入来源，使用独立 Codex 对话，结果发送到企微管理群。')
+        self.section(box, '每日简报', '用独立 Codex 对话汇总各来源消息，结果发至企微管理群。')
         self.daily_enabled = QCheckBox('启用每日简报')
         self.daily_enabled.toggled.connect(self.changed); box.addWidget(self.daily_enabled)
         self.daily_status = QLabel(); self.daily_status.setWordWrap(True)
@@ -411,12 +585,12 @@ class RelayPanel(QMainWindow):
         settings_box = QVBoxLayout(self.daily_settings); settings_box.setContentsMargins(0, 0, 0, 0); settings_box.setSpacing(10)
         self.daily_enabled.toggled.connect(self.daily_settings.setEnabled)
         self.daily_settings.setEnabled(self.daily_enabled.isChecked())
-        self.section(settings_box, '生成计划')
+        self.section(settings_box, '生成计划', '服务运行时到点生成，忙碌时延后。\n报告保存成功后清除已纳入的待总结消息，生成期间的新消息留待下次。')
         form = self.form()
         self.daily_time = self.field(form, '北京时间 HH:MM', '20:00')
         self.daily_time.setPlaceholderText('留空仅手动生成'); self.daily_time.setMaximumWidth(200)
         settings_box.addLayout(form)
-        self.section(settings_box, '附加资料与要求', '本 bridge 的所有来源自动纳入，技能入口由角色提示词指定；可补充其他 bridge 的消息档案。')
+        self.section(settings_box, '附加资料与要求', '自动纳入本 Bridge 的所有来源，可补充其他 Bridge 的消息档案。\n技能入口由角色提示词指定。')
         form = self.form()
         self.daily_histories = QPlainTextEdit(); self.daily_histories.setMinimumHeight(64); self.daily_histories.setMaximumHeight(100)
         self.daily_histories.setPlaceholderText('其他 bridge 的 messages.jsonl 路径，每行一个')
@@ -426,7 +600,6 @@ class RelayPanel(QMainWindow):
         self.daily_instructions.textChanged.connect(self.changed)
         form.addRow('独立提示词', self.daily_instructions); settings_box.addLayout(form)
         box.addWidget(self.daily_settings)
-        box.addWidget(self.hint('服务运行时到点生成，忙碌时延后。报告保存成功后清除本轮已纳入的待总结消息；生成期间的新消息留待下次。'))
         box.addStretch()
 
     def generate_briefing(self):
@@ -440,7 +613,7 @@ class RelayPanel(QMainWindow):
         self.account.setText(raw.get('account', ''))
         self.workdir.setText(raw.get('working_directory', 'agent-workspace'))
         self.state_dir.setText(raw.get('state_dir', 'relay-data'))
-        self.model.setText(raw.get('model') or '')
+        self.set_model(raw.get('model') or '')
         legacy = next((s.get('prefix') for s in raw.get('sources', []) if s.get('conversation', '').endswith('@chatroom') and s.get('prefix')), '/ai')
         self.group_prefix.setText(raw.get('group_prefix', legacy))
         self.instructions.setPlainText(raw.get('instructions', Settings.instructions))
@@ -456,16 +629,32 @@ class RelayPanel(QMainWindow):
         self.daily_instructions.setPlainText(daily.get('instructions', ''))
         self.daily_time.setText(daily.get('time', '20:00'))
         self.daily_histories.setPlainText('\n'.join(daily.get('additional_histories', [])))
+        self.avatars = None
+        if self.avatar_future is not None:
+            self.avatar_future.cancel()
+            self.avatar_future = None
+        current = self.sources.item(self.sources.currentRow(), 0)
+        selected_id = current.text() if current else None
         self.sources.setRowCount(0)
-        for item in raw.get('sources', []): self.add_source(item)
+        selected_row = 0
+        for i, item in enumerate(raw.get('sources', [])):
+            self.add_source(item)
+            if item['conversation'] == selected_id:
+                selected_row = i
+        if self.sources.rowCount():
+            self.sources.selectRow(selected_row)
         bot = raw.get('aibot', {})
         self.chat_id.setText(bot.get('chat_id', ''))
-        self.bot_env.setText(bot.get('bot_id_env', 'WECOM_BOT_ID'))
-        self.secret_env.setText(bot.get('secret_env', 'WECOM_BOT_SECRET'))
+        self.bot_id_key = bot.get('bot_id_env', BotSettings.bot_id_env)
+        self.bot_secret_key = bot.get('secret_env', BotSettings.secret_env)
         self.credential_status()
         self.saved_form = self.form_data()
-        self.loading = False; self.dirty = False
+        self.prompts.mark_saved(self.saved_form['added_prompts'])
+        self.roles.mark_saved(self.saved_form)
+        self.loading = False; self.dirty = self.prompt_changed = False
         self.filter_sources()
+        if self.nav_buttons['来源与会话'].isChecked():
+            self.refresh_avatars()
 
     def add_source(self, source):
         self.sources.blockSignals(True)
@@ -480,15 +669,20 @@ class RelayPanel(QMainWindow):
         session.setData(Qt.UserRole, source.get('session_id', ''))
         session.setData(Qt.UserRole + 1, session.text())
         self.sources.item(row, 0).setData(Qt.UserRole, source.get('ilink_account', ''))
+        self.set_avatar(row)
+        self.set_prompt_editable(row)
         self.sources.blockSignals(False)
-        if not self.loading: self.source_search.clear()
-        self.sources.selectRow(row); self.changed()
+        if not self.loading:
+            self.source_search.clear()
+            self.sources.selectRow(row)
+            self.changed()
 
     def source_menu(self, pos):
         item = self.sources.itemAt(pos)
         if item is None: return
         row = item.row(); menu = QMenu(self)
-        for col, label in ((0, '复制会话 ID'), (2, '复制出口 ID'), (3, '复制 Codex 会话 ID')):
+        for col in (0, 2, 3):
+            label = '复制' + self.sources.horizontalHeaderItem(col).text()
             value = self.sources.item(row, col).text()
             action = menu.addAction(label); action.setEnabled(bool(value))
             action.triggered.connect(lambda checked=False, text=value: QApplication.clipboard().setText(text))
@@ -507,34 +701,82 @@ class RelayPanel(QMainWindow):
             self.sources.blockSignals(False)
         self.changed()
 
-    def edit_source_instructions(self):
+    def prompt_row(self):
         row = self.sources.currentRow()
-        if row < 0: return
-        value, ok = QInputDialog.getMultiLineText(self, '独立提示词',
-            '留空按会话类型使用默认；<DP> 公司私聊，<DPG> 群聊，<GPT> 通用助手。', self.sources.item(row, 4).text())
-        if ok: self.sources.item(row, 4).setText(value)
+        if row < 0 or not self.sources.item(row, 0).text().strip().startswith('wxid_'):
+            return row
+        target = self.sources.item(row, 2).text().strip()
+        if not target.startswith('ilink:'):
+            return -1
+        return next((i for i in range(self.sources.rowCount())
+                     if self.sources.item(i, 0).text().strip() == target), -1)
+
+    def role_preview(self):
+        """Resolve the selected route with unsaved role edits, without opening a session."""
+        row = self.prompt_row()
+        if row < 0:
+            return '此私聊仅接收资料，尚未绑定 iLink 会话。'
+        user = self.sources.item(row, 0).text().strip()
+        settings = replace(self.control.settings(), instructions=self.instructions.toPlainText(),
+                           private_instructions=self.private_instructions.toPlainText(),
+                           general_instructions=self.general_instructions.toPlainText(),
+                           added_prompts=AddedPrompts(**self.prompt_values()))
+        return settings.prompt_for(user, self.sources.item(row, 4).text())
+
+    def preview_role(self):
+        if self.sources.currentRow() < 0:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle('提示词预览 · ' + self.sources.item(self.sources.currentRow(), 1).text())
+        dialog.resize(720, 545)
+        layout = QVBoxLayout(dialog)
+        content = QPlainTextEdit()
+        content.setReadOnly(True)
+        content.setPlainText(self.role_preview())
+        layout.addWidget(content, 1)
+        row = QHBoxLayout()
+        row.addWidget(UsageLabel('会话身份与场景文字在运行时加入。'), 1)
+        row.addWidget(self.button('关闭', dialog.accept))
+        layout.addLayout(row)
+        dialog.exec()
+
+    def edit_source_instructions(self):
+        row = self.prompt_row()
+        if row < 0:
+            self.notice.setText('此私聊仅接收资料，请先绑定 iLink 会话。')
+            return
+        title = '独立提示词 · ' + self.sources.item(row, 1).text()
+        if row != self.sources.currentRow():
+            title += '（绑定的 iLink）'
+        value, ok = QInputDialog.getMultiLineText(self, title,
+            '留空使用默认角色，可引用 <DP>、<DPG>、<GPT>。', self.sources.item(row, 4).text())
+        if ok:
+            self.sources.item(row, 4).setText(value)
 
     def remove_source(self):
         if self.sources.currentRow() >= 0:
             self.sources.removeRow(self.sources.currentRow()); self.changed()
 
+    def prompt_values(self):
+        return {name: editor.toPlainText() for name, editor in self.added_editors.items()}
+
     def form_data(self):
         raw = dict(self.raw)
         raw.pop("timeout", None)
-        raw.update(personal_wechat_send=False, account=self.account.text().strip(),
+        raw.update(personal_wechat_send=self.wechat_mode.currentData(), account=self.account.text().strip(),
             working_directory=self.workdir.text().strip(), state_dir=self.state_dir.text().strip(),
-            group_prefix=self.group_prefix.text().strip(), model=self.model.text().strip() or None, instructions=self.instructions.toPlainText(),
+            group_prefix=self.group_prefix.text().strip(), model=self.model.currentData() or None, instructions=self.instructions.toPlainText(),
             private_instructions=self.private_instructions.toPlainText(), general_instructions=self.general_instructions.toPlainText(), discover_groups=self.discover_groups.isChecked())
         if self.accounts_file.text().strip(): raw['accounts_file'] = self.accounts_file.text().strip()
         else: raw.pop('accounts_file', None)
-        raw['added_prompts'] = {name: editor.toPlainText() for name, editor in self.added_editors.items()}
+        raw['added_prompts'] = self.prompt_values()
         raw['sources'] = []
         for row in range(self.sources.rowCount()):
             values = [self.sources.item(row, col).text().strip() for col in range(4)]
             if not any(values) and not self.sources.item(row, 4).text().strip():
                 continue
             if not values[0] or not values[1]:
-                raise ValueError(f'来源第 {row + 1} 行：请填写会话 ID 和显示名称。')
+                raise ValueError(f'来源第 {row + 1} 行：请填写消息入口 ID 和显示名称。')
             source = dict(conversation=values[0], label=values[1])
             outlet = self.sources.item(row, 2)
             destination = outlet.data(Qt.UserRole) if outlet.text() == outlet.data(Qt.UserRole + 1) else values[2]
@@ -546,7 +788,7 @@ class RelayPanel(QMainWindow):
             if value: source['session_id'] = value
             if self.sources.item(row, 4).text().strip(): source['instructions'] = self.sources.item(row, 4).text()
             raw['sources'].append(source)
-        raw['aibot'] = dict(chat_id=self.chat_id.text().strip(), bot_id_env=self.bot_env.text().strip(), secret_env=self.secret_env.text().strip())
+        raw['aibot'] = dict(raw.get('aibot', {}), chat_id=self.chat_id.text().strip())
         if self.daily_enabled.isChecked():
             raw['daily_briefing'] = dict(time=self.daily_time.text().strip(),
                 additional_histories=[line.strip() for line in self.daily_histories.toPlainText().splitlines() if line.strip()])
@@ -564,9 +806,26 @@ class RelayPanel(QMainWindow):
         self.update_buttons()
 
     def poll(self):
+        if self.model_future is not None and self.model_future.done():
+            future, self.model_future = self.model_future, None
+            self.model_refresh.setEnabled(True)
+            self.model_refresh.setText('刷新列表')
+            try:
+                self.models = future.result()
+                self.set_model(self.model.currentData())
+            except Exception as exc:
+                self.notice.setText(f'无法读取 Codex CLI 模型列表，已保留当前选择。{exc}')
+        if self.avatar_future is not None and self.avatar_future.done():
+            future, self.avatar_future = self.avatar_future, None
+            self.avatars = {} if future.exception() else future.result()
+            for row in range(self.sources.rowCount()):
+                self.set_avatar(row)
         if self.activate_path.exists():
+            target = self.activate_path.read_text(encoding='utf-8').strip()
             self.activate_path.unlink(missing_ok=True)
             self.show_panel()
+            if target == 'prompts':
+                self.show_prompts()
         if self.status_future is not None and self.status_future.done():
             future = self.status_future
             self.status_future = None
@@ -591,16 +850,21 @@ class RelayPanel(QMainWindow):
         self.ilink_login.setEnabled(free)
         self.start_button.setEnabled(free and not self.running)
         self.stop_button.setEnabled(free and self.running)
+        self.reload_button.setEnabled(free)
         self.save_button.setEnabled(free)
         self.save_shortcut.setEnabled(free)
         self.restart_button.setEnabled(free)
         self.bind_button.setEnabled(free and not self.running)
         self.daily_button.setEnabled(free and self.running and self.daily_enabled.isChecked())
-        self.save_state.setText('● 未保存修改' if self.dirty else '已保存')
+        state = '● 未保存修改' if self.dirty else '已保存'
+        if self.dirty and self.running and self.prompt_changed:
+            state += ' · 需保存并重启'
+        self.save_state.setText(state)
         self.save_state.setStyleSheet('color:#9b6617;' if self.dirty else 'color:#687b8c;')
         row = self.sources.currentRow()
         selected = row >= 0 and not self.sources.isRowHidden(row) and bool(self.sources.selectedItems())
         self.source_prompt_button.setEnabled(selected)
+        self.source_preview.setEnabled(selected)
         self.remove_source_button.setEnabled(selected)
         filtered = bool(self.source_search.text().strip())
         self.move_up_button.setEnabled(selected and not filtered and row > 0)
@@ -634,7 +898,6 @@ class RelayPanel(QMainWindow):
         self.service_metric.setText(state)
         self.source_metric.setText(str(len(self.raw.get('sources', []))))
         self.session_metric.setText(str(len(snapshot['bindings'])))
-        self.summary.setText('新增来源、名称和消息出口可直接保存生效；其余配置修改需保存并重启。')
         self.set_log(self.activity, recent_activity(snapshot['log']), newest_first=True)
         kind = snapshot.get('view_kind', self.log_kind.currentText())
         if kind != self.log_kind.currentText():
@@ -663,17 +926,16 @@ class RelayPanel(QMainWindow):
                 default = user if user.startswith(('ilink:', 'wecom:')) else 'wecom:' + self.chat_id.text().strip() if user.endswith('@chatroom') else ''
                 value = outlet.data(Qt.UserRole) or default
                 outlet.setText(value); outlet.setData(Qt.UserRole + 1, value)
-            outlet.setToolTip(outlet.text() or '暂存，尚未绑定 iLink；可粘贴 iLink 会话 ID')
+            outlet.setToolTip(outlet.text() or '尚未绑定 iLink，可粘贴对应 iLink 的消息入口 ID')
             outlet.setForeground(QColor('#8795a2' if not outlet.data(Qt.UserRole) and outlet.text() == outlet.data(Qt.UserRole + 1) else '#243647'))
             for col in (0, 1, 4):
-                cell = self.sources.item(row, col); cell.setToolTip(cell.text())
+                cell = self.sources.item(row, col)
+                cell.setToolTip('使用绑定的 iLink 提示词' if col == 4 and user.startswith('wxid_') else cell.text())
         self.loading = was; self.filter_sources()
 
     def render_logs(self, *_):
         self.set_log(self.logs, log_text(self.log_view_text, self.log_search.text().strip(),
             self.log_errors.isChecked(), self.log_raw.isChecked()) or '暂无匹配日志')
-        mode = '已暂停自动更新' if self.log_pause.isChecked() else '每 2 秒自动更新'
-        self.log_status.setText(f'{self.log_kind.currentText()} · 最近约 40 KB · {mode}')
 
     @staticmethod
     def set_log(widget, text, newest_first=False):
@@ -681,30 +943,47 @@ class RelayPanel(QMainWindow):
         bar = widget.verticalScrollBar(); bottom = bar.value() >= bar.maximum(); old = bar.value()
         widget.setPlainText(text); bar.setValue(old if newest_first else bar.maximum() if bottom else old)
 
+    def reload_config(self):
+        if self.dirty and QMessageBox.question(self, '重新加载配置', '放弃面板中未保存的修改并读取磁盘配置？',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.populate(self.control.read())
+        self.notice.setText('已重新加载配置。')
+
     def saved(self, _=None):
-        self.raw = self.control.read(); self.saved_form = self.saving_form
+        self.raw = self.control.read()
+        if self.raw.get('sources') != self.saved_form['sources']:
+            self.avatars = None
+            if self.nav_buttons['来源与会话'].isChecked():
+                self.refresh_avatars()
+        self.saved_form = self.saving_form
+        self.roles.mark_saved(self.saved_form)
+        self.prompts.mark_saved(self.saved_form['added_prompts'])
         self.changed()
-        self.notice.setText('配置已保存；仍有后续修改尚未保存。' if self.dirty else '配置已保存；运行中的服务会自动接入新增来源，应用结果见运行日志。')
+        if self.dirty:
+            self.notice.setText('配置已保存，仍有后续修改尚未保存。')
+        else:
+            self.notice.setText('配置已保存，已请求重启服务。' if self.restarting else '配置已保存。')
 
     def save(self):
-        if self.control.read() != self.raw:
-            self.notice.setText('配置已由企微指令更新，请重新打开面板后再修改，避免覆盖新来源。'); return
-        try:
-            raw = self.form_data()
-        except ValueError as exc:
-            self.notice.setText(str(exc)); return
-        self.saving_form = raw
-        self.task(lambda: self.control.save(raw), self.saved)
+        self.save_config(restart=False)
 
     def restart(self):
+        self.save_config(restart=True)
+
+    def save_config(self, *, restart):
         if self.control.read() != self.raw:
-            self.notice.setText('配置已由企微指令更新，请重新打开面板后再修改，避免覆盖新来源。'); return
+            self.notice.setText('磁盘配置已更新。请先保留需要的修改，再点击“重新加载”。')
+            return
         try:
             raw = self.form_data()
         except ValueError as exc:
-            self.notice.setText(str(exc)); return
+            self.notice.setText(str(exc))
+            return
         self.saving_form = raw
-        self.task(lambda: self.control.save_restart(raw), self.saved)
+        self.restarting = restart
+        action = self.control.save_restart if restart else self.control.save
+        self.task(lambda: action(raw), self.saved)
 
     def start(self):
         if self.dirty:
@@ -732,7 +1011,7 @@ class RelayPanel(QMainWindow):
         if not path:
             self.notice.setText('请先填写公司账号映射 YAML 路径并保存。'); return
         original = path.read_text(encoding='utf-8') if path.exists() else 'people: []\n'
-        value, ok = QInputDialog.getMultiLineText(self, '公司账号表', '姓名、wechat_id、wecom_userid；消息出口在来源列表设置。保存后重启可接入新增来源。', original)
+        value, ok = QInputDialog.getMultiLineText(self, '公司账号表', '姓名、wechat_id、wecom_userid。消息出口 ID 在来源列表设置。保存后重启可接入新增来源。', original)
         if not ok: return
         if path.exists() and path.read_text(encoding='utf-8') != original:
             self.notice.setText('账号表已被自主绑定更新，请重新打开后编辑。'); return
@@ -783,15 +1062,17 @@ class RelayPanel(QMainWindow):
             if ok:
                 r = results[labels.index(label)]; user = r['username']
                 self.add_source(dict(conversation=user, label=r.get('remark') or r.get('nick_name') or user))
+                self.nav_buttons['来源与会话'].click()
         self.task(search, select); self.notice.setText('正在只读查找微信会话…')
 
     def credential_status(self):
-        a = bool(user_environment(self.bot_env.text())); b = bool(user_environment(self.secret_env.text()))
-        self.credentials_status.setText(f"已保存凭据：Bot ID {'已配置' if a else '未配置'}，Secret {'已配置' if b else '未配置'}。值不回显、不写入 YAML。")
+        a = bool(user_environment(self.bot_id_key)); b = bool(user_environment(self.bot_secret_key))
+        self.credentials_status.setText(f"Bot ID {'已配置' if a else '未配置'}  ·  Secret {'已配置' if b else '未配置'}")
 
     def save_credentials(self):
         try:
-            for name, value in ((self.bot_env.text().strip(), self.bot_value.text().strip()), (self.secret_env.text().strip(), self.secret_value.text().strip())):
+            for name, value in ((self.bot_id_key, self.bot_value.text().strip()),
+                                (self.bot_secret_key, self.secret_value.text().strip())):
                 if value: save_environment(name, value)
             self.bot_value.clear(); self.secret_value.clear(); self.credential_status()
             self.notice.setText('凭据已保存，重启服务后生效。')
@@ -800,14 +1081,15 @@ class RelayPanel(QMainWindow):
     def bind_group(self):
         if self.control.processes():
             self.notice.setText('请先停止服务再绑定，避免机器人重复连接。'); return
-        if not user_environment(self.bot_env.text()) or not user_environment(self.secret_env.text()):
+        if not user_environment(self.bot_id_key) or not user_environment(self.bot_secret_key):
             self.notice.setText('请先保存 Bot ID 和 Secret。'); return
+        self.binding_note.show()
         code = 'bridge-' + secrets.token_hex(4)
         self.binding_note.setText(f'正在连接。请在目标企业微信群 @机器人 并发送：{code}\n匹配后会发送一条连接测试消息；等待最多 5 分钟。')
         self.probe = QProcess(self); self.probe.setWorkingDirectory(str(self.control.root))
         env = QProcessEnvironment.systemEnvironment()
-        env.insert('WECOM_BOT_ID', user_environment(self.bot_env.text()))
-        env.insert('WECOM_BOT_SECRET', user_environment(self.secret_env.text())); env.insert('PYTHONIOENCODING', 'utf-8')
+        env.insert('WECOM_BOT_ID', user_environment(self.bot_id_key))
+        env.insert('WECOM_BOT_SECRET', user_environment(self.bot_secret_key)); env.insert('PYTHONIOENCODING', 'utf-8')
         self.probe.setProcessEnvironment(env)
         self.probe_output = self.control.config.parent / '.agent-bridge-panel-target.json'
         self.probe_output.unlink(missing_ok=True)
@@ -848,6 +1130,9 @@ class RelayPanel(QMainWindow):
         self.tray.setToolTip('Agent Bridge · ' + self.badge.text())
         menu = QMenu(self)
         menu.addAction('打开管理面板', self.show_panel)
+        prompts = menu.addAction('Bridge 附加提示词')
+        prompts.triggered.connect(self.show_panel)
+        prompts.triggered.connect(self.show_prompts)
         menu.addSeparator()
         menu.addAction('退出面板（服务继续运行）', self.exit_panel)
         self.tray.setContextMenu(menu)
@@ -875,6 +1160,7 @@ class RelayPanel(QMainWindow):
         if self.dirty and QMessageBox.question(self, '未保存修改', '关闭面板并放弃未保存的修改？正在运行的服务将继续运行。') != QMessageBox.Yes:
             event.ignore(); return
         self.cancel_binding(); self.timer.stop(); self.pool.shutdown(wait=False)
+        self.assets.shutdown(wait=False, cancel_futures=True)
         if self.tray is not None: self.tray.hide()
         QApplication.instance().setQuitOnLastWindowClosed(True)
         event.accept()
@@ -883,17 +1169,20 @@ class RelayPanel(QMainWindow):
 def main():
     parser = argparse.ArgumentParser(description='企微回复管理面板')
     parser.add_argument('--config', default='config.wecom.yaml')
+    parser.add_argument('--prompts', action='store_true', help='直接打开 Bridge 附加提示词')
     args = parser.parse_args()
     app = QApplication.instance() or QApplication(sys.argv)
     config = Path(args.config).resolve()
     lock = QLockFile(str(config) + '.panel.lock')
     if not lock.tryLock(100):
-        Path(str(config) + '.panel.activate').touch()
+        Path(str(config) + '.panel.activate').write_text('prompts' if args.prompts else '', encoding='utf-8')
         return 0
     try:
         window = RelayPanel(config)
     except Exception as exc:
         QMessageBox.critical(None, '无法打开管理面板', str(exc)); return 1
+    if args.prompts:
+        window.show_prompts()
     window.enable_tray()
     window.show()
     return app.exec()

@@ -22,6 +22,34 @@ def test_codex_sdk_exports_expected_security_options() -> None:
     assert options["approval_mode"].value == "deny_all"
 
 
+@pytest.mark.parametrize("project_id", [None, "test-project"])
+async def test_codex_thread_project_preserves_start_options(monkeypatch, tmp_path, project_id):
+    from unittest.mock import AsyncMock
+    from openai_codex import AsyncCodex
+
+    client = AsyncCodex()
+    monkeypatch.setattr(client, "_ensure_initialized", AsyncMock())
+    start = AsyncMock(return_value=SimpleNamespace(thread=SimpleNamespace(id="created")))
+    monkeypatch.setattr(client._client, "thread_start", start)
+    adapter = CodexAdapter(CodexAdapterSettings(
+        model="configured-model", sandbox="full-access", approval_mode="never",
+        base_instructions="private role", project_id=project_id))
+    adapter._client = client
+    native = await adapter.create_session("source", str(tmp_path))
+    assert native.native_session_id == "created"
+    await adapter.resume_session(native)
+    start.assert_awaited_once()
+    params = start.await_args.args[0]
+    if not isinstance(params, dict):
+        params = params.model_dump(by_alias=True, exclude_none=True, mode="json")
+    expected = dict(cwd=str(tmp_path), model="configured-model", sandbox="danger-full-access",
+                    approvalPolicy="never", baseInstructions="private role")
+    if project_id:
+        expected["projectId"] = project_id
+    assert params == expected
+    await adapter.close()
+
+
 async def test_codex_stream_collects_delta_and_final_result() -> None:
     from openai_codex.generated.v2_all import (
         AgentMessageDeltaNotification,
@@ -270,7 +298,7 @@ async def test_codex_passes_images_and_medium_effort_to_new_or_resumed_threads(t
         "图片内容是什么",
         AgentContext("", (), incoming),
         "job-image",
-        input_attachments=(Attachment("image", path=str(image)),),
+        input_attachments=(Attachment("image", path=str(image)), Attachment("file", "表单.pdf", "0.pdf")),
     )
     adapter = CodexAdapter()
     adapter._client = Client()
@@ -283,6 +311,7 @@ async def test_codex_passes_images_and_medium_effort_to_new_or_resumed_threads(t
 
     await adapter.run(native, request)
 
-    assert isinstance(captured[0][0], TextInput)
+    assert len(captured[0]) == 2
+    assert isinstance(captured[0][0], TextInput) and captured[0][0].text == "图片内容是什么"
     assert isinstance(captured[0][1], LocalImageInput)
     assert captured[0][1].path == str(image)

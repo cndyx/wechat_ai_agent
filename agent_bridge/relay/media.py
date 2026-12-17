@@ -1,4 +1,4 @@
-"""Read local WeChat media using existing downloader; never drive the WeChat UI."""
+"""Prepare private chat attachments and read local WeChat media without driving the UI."""
 from __future__ import annotations
 
 import logging
@@ -12,6 +12,26 @@ from pathlib import Path
 from agent_bridge.models import Attachment
 
 log = logging.getLogger(__name__)
+
+
+def store_attachment(directory, index, plain, kind, filename):
+    """Use only a generated name on disk, with the original file name for display."""
+    if not plain or len(plain) > 30 * 1024 * 1024:
+        raise ValueError('Invalid attachment size')
+    directory.mkdir(parents=True, exist_ok=True)
+    if kind == 'image':
+        from PIL import Image
+        path = directory / f'{index}.png'
+        with Image.open(io.BytesIO(plain)) as image:
+            image.save(path, 'PNG')
+        name = path.name
+    else:
+        name = str(filename or 'file').replace('\\', '/').rsplit('/', 1)[-1]
+        suffix = Path(name).suffix
+        if len(suffix) > 12 or not suffix[1:].isalnum(): suffix = '.bin'
+        path = directory / (str(index) + suffix)
+        path.write_bytes(plain)
+    return dict(kind=kind, name=name, path=str(path.resolve()))
 
 
 def xml_root(text):
@@ -178,7 +198,9 @@ class MediaReader:
                 if not path:
                     return '[图片：本地缓存不可用，未读取图片内容]', ()
                 attachment = self._attachment(path, directory, 'image')
-                return '[图片：已作为图片附件提供；使用本地最佳可用版本，可能是缩略图]', (attachment,)
+                stem = Path(path).stem
+                label = '[原图]' if stem.endswith('_h') else '[缩略图]' if stem.endswith('_thumb') else '[图片]'
+                return label, (attachment,)
             root = xml_root(data['content'])
             if kind == '位置':
                 location = root.find('location')
@@ -247,7 +269,7 @@ class MediaReader:
                 if not path:
                     return f'[文件：{title}；本地未下载或校验未通过，正文未读取]', ()
                 attachment = self._attachment(path, directory, 'file', title)
-                return f'[文件：{title}；已接收，提供本地路径供按需读取，尚未解析正文]', (attachment,)
+                return '[文件]', (attachment,)
             lines = [f'[卡片：{title}；类型{subtype or "未知"}]']
             for label, tag in [('说明', 'des'), ('内容', 'content'), ('链接', 'url')]:
                 value = (app.findtext(tag) or '').strip()

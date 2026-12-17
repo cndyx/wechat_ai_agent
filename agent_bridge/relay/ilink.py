@@ -20,6 +20,34 @@ log = logging.getLogger(__name__)
 BASE_URL = 'https://ilinkai.weixin.qq.com'
 CDN_URL = 'https://novac2c.cdn.weixin.qq.com/c2c/download'
 ENTROPY = b'AgentBridge/ilink/v1'
+REFERENCE_LIMIT = 512
+
+
+class ILinkRejected(ConnectionError):
+    """Only numeric reply codes may reach the sender."""
+
+
+def _safe_error(result, credentials, body):
+    value = result.get('errmsg') or result.get('err_msg') or result.get('message') or result.get('msg')
+    if not isinstance(value, str):
+        return '-'
+    # Some diagnostics echo fields from the original request.
+    pending = [credentials, body]
+    fields = []
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str) and item:
+            fields.append(item)
+    for field in sorted(fields, key=len, reverse=True):
+        value = value.replace(field, '[redacted]')
+    value = re.sub(r'(?is)(?:\{|\b(?:[\w.-]*[_-])?(?:token|secret|key|ticket|authorization|cookie|'
+                   r'''password|user_id|body|text|content|param)["']?\s*[:=：]).*''', '[redacted]', value)
+    value = re.sub(r'(?i)https?://\S+|\bbearer\s+\S+|[\w.-]+@\S+|[a-z0-9_+/%=-]{24,}|\d{7,}', '[redacted]', value)
+    return ' '.join(re.sub(r'[\x00-\x1f]', ' ', value).split())[:200]
 
 
 def attachment_kind(path):
@@ -74,8 +102,37 @@ def store_account(root, value):
                 account = 'default'
         except Exception as exc:
             log.warning('Existing iLink login unreadable: type=%s', type(exc).__name__)
-    save_login(account_directory(root, account), value)
+    directory = account_directory(root, account)
+    first_login = not (directory / 'login.dpapi').exists()
+    save_login(directory, value)
+    path = directory / 'cursor.json'
+    if first_login and not path.exists():
+        try:
+            write_json(path, dict(bot_id=value['ilink_bot_id'], cursor='',
+                                  welcome=conversation_id(account, value['ilink_user_id'])))
+        except OSError:
+            log.warning('iLink welcome save failed: account=%s', account)
     return dict(account=account, peer=value['ilink_user_id'])
+
+
+def take_welcome(root, credentials, account, allowed) -> str:
+    """Consume the first QR login only when its exact source is enabled."""
+    path = Path(root) / 'cursor.json'
+    peer = credentials.get('ilink_user_id')
+    bot_id = credentials.get('ilink_bot_id')
+    if not peer or not bot_id or not path.exists():
+        return ''
+    user = conversation_id(account, peer)
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+        if user not in allowed or state.get('bot_id') != bot_id or state.get('welcome') != user:
+            return ''
+        del state['welcome']
+        write_json(path, state)
+    except (OSError, ValueError):
+        log.warning('iLink welcome unavailable: account=%s', account)
+        return ''
+    return user
 
 
 async def login(root, on_qr):
@@ -115,18 +172,80 @@ class ILinkClient:
         self.cursor = state.get('cursor', '') if state.get('bot_id') == self.credentials['ilink_bot_id'] else ''
         self.seen = {}
         self.ready = False
+        # The daily briefing consumes its journal. Keep recent quote targets separately.
+        self.reference_path = self.root / 'references.json'
+        self.references = {}
+        try:
+            records = json.loads(self.reference_path.read_text(encoding='utf-8'))
+            if isinstance(records, dict):
+                self.references = {
+                    key: row for key, row in list(records.items())[-REFERENCE_LIMIT:]
+                    if isinstance(row, dict) and isinstance(row.get('text'), str)
+                }
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            log.warning('iLink reference cache unreadable: type=%s', type(exc).__name__)
+
+    def _reference_key(self, peer, message_id):
+        # iLink may encode a uint64 as a JSON number or a decimal string.
+        identity = str(message_id)
+        if not re.fullmatch(r'[1-9][0-9]{0,19}', identity):
+            return None
+        parts = [self.account, self.credentials['ilink_bot_id'], peer, identity]
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+    def _remember_text(self, peer, message_id, text, *, sent):
+        key = self._reference_key(peer, message_id)
+        if not key or not text.strip():
+            return
+        self.references[key] = dict(text=text, sent=sent)
+        if len(self.references) > REFERENCE_LIMIT:
+            self.references.pop(next(iter(self.references)))
+        try:
+            write_json(self.reference_path, self.references)
+        except Exception as exc:
+            # A cache failure must never turn an acknowledged send into a failed delivery.
+            log.warning('iLink reference cache save failed: type=%s', type(exc).__name__)
 
     async def post(self, endpoint, body, timeout=20):
         headers = {'AuthorizationType': 'ilink_bot_token',
             'Authorization': 'Bearer ' + self.credentials['bot_token'],
             'X-WECHAT-UIN': base64.b64encode(str(secrets.randbits(32)).encode()).decode()}
-        response = await self.client.post(self.base + '/ilink/bot/' + endpoint,
-            json={**body, 'base_info': {'channel_version': 'agent-bridge/1.0'}}, headers=headers, timeout=timeout)
+        try:
+            response = await self.client.post(self.base + '/ilink/bot/' + endpoint,
+                json={**body, 'base_info': {'channel_version': 'agent-bridge/1.0'}}, headers=headers, timeout=timeout)
+        except httpx.RequestError as exc:
+            if endpoint in ('sendmessage', 'getuploadurl'):
+                log.warning('iLink request failed: account=%s endpoint=%s type=%s',
+                            self.account, endpoint, type(exc).__name__)
+            raise
+        try:
+            result = response.json()
+        except ValueError:
+            result = None
+        valid = isinstance(result, dict)
+        if not valid:
+            result = {}
+        codes = {}
+        for key in ('ret', 'errcode'):
+            if key in result:
+                if re.fullmatch(r'-?[0-9]{1,10}', str(result[key])):
+                    codes[key] = int(result[key])
+                else:
+                    valid = False
+        if response.is_success and valid and not any(codes.values()):
+            return result
+        kind = 'rejected' if any(codes.values()) else 'invalid_response'
+        if not response.is_success:
+            kind = 'HTTPStatusError'
+        log.warning('iLink request failed: account=%s endpoint=%s http=%s type=%s ret=%s errcode=%s errmsg=%s',
+                    self.account, endpoint, response.status_code, kind, codes.get('ret', '-'),
+                    codes.get('errcode', '-'), _safe_error(result, self.credentials, body))
         response.raise_for_status()
-        result = response.json()
-        if result.get('ret', 0) != 0 or result.get('errcode', 0) != 0:
-            raise ConnectionError('iLink request rejected')
-        return result
+        if kind == 'rejected':
+            raise ILinkRejected('ilink_rejected ' + ' '.join(f'{k}={v}' for k, v in codes.items()))
+        raise ConnectionError('Invalid iLink response')
 
     async def typing_ticket(self, peer, context_token=None):
         result = await self.post('getconfig', {'ilink_user_id': peer,
@@ -183,13 +302,16 @@ class ILinkClient:
             self.ready = False
 
     async def message_data(self, msg, event_id):
-        lines, attachments = [], []
+        peer = msg['from_user_id']
+        lines, attachments, original_text = [], [], []
+        verified_quotes = set()
         has_text = False
         for index, item in enumerate(msg.get('item_list', [])):
             kind = item.get('type')
             if kind == 1:
                 text = (item.get('text_item') or {}).get('text', '')
                 lines.append(text)
+                original_text.append(text)
                 has_text = has_text or bool(text.strip())
             elif kind == 3 and (item.get('voice_item') or {}).get('text'):
                 lines.append('[语音转写] ' + item['voice_item']['text'])
@@ -198,7 +320,6 @@ class ILinkClient:
                 try:
                     attachment = await self.download(item, event_id, index)
                     attachments.append(attachment)
-                    lines.append('[已接收图片附件]' if kind == 2 else '[已接收文件：' + attachment['name'] + ']')
                 except Exception as exc:
                     log.warning('iLink attachment unavailable: type=%s', type(exc).__name__)
                     lines.append('[图片/文件：下载或解密失败，未读取内容]')
@@ -206,12 +327,19 @@ class ILinkClient:
                 lines.append('[不支持的 iLink 附件：未读取内容]')
             quote = item.get('ref_msg') or {}
             if quote:
-                quoted = ((quote.get('message_item') or {}).get('text_item') or {}).get('text') or quote.get('title', '')
-                if quoted:
-                    lines.append('[引用背景] ' + quoted)
-        return dict(kind='文本', content='\n'.join(lines), sender=msg['from_user_id'], origin='ilink',
+                cached = self.references.get(self._reference_key(peer, quote.get('svr_id')), {})
+                inline = ((quote.get('message_item') or {}).get('text_item') or {}).get('text') or ''
+                quoted = inline if inline.strip() else cached.get('text') or quote.get('title') or ''
+                lines.append('[引用背景] ' + (quoted if quoted.strip() else '[未能获取引用原文]'))
+                if cached.get('sent') is True and cached['text'] == quoted:
+                    verified_quotes.add(quoted)
+        self._remember_text(peer, msg.get('message_id'), '\n'.join(original_text), sent=False)
+        data = dict(kind='文本', content='\n'.join(lines), sender=peer, origin='ilink',
             context_token=msg['context_token'], attachments=attachments, has_text=has_text,
             create_time=msg.get('create_time_ms', 0) / 1000)
+        if len(verified_quotes) == 1:
+            data['verified_quote'] = verified_quotes.pop()
+        return data
 
     async def download(self, item, event_id, index):
         from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -235,36 +363,24 @@ class ILinkClient:
         padded = decryptor.update(b''.join(chunks)) + decryptor.finalize()
         unpadder = PKCS7(128).unpadder()
         plain = unpadder.update(padded) + unpadder.finalize()
-        directory = self.root / 'media' / event_id
-        directory.mkdir(parents=True, exist_ok=True)
-        if item['type'] == 2:
-            from PIL import Image
-            import io
-            path = directory / f'{index}.png'
-            with Image.open(io.BytesIO(plain)) as image:
-                image.save(path, 'PNG')
-            name, kind = path.name, 'image'
-        else:
-            name = str(value.get('file_name') or 'file').replace('\\', '/').rsplit('/', 1)[-1]
-            # Keep the original display name, but never use it as a disk path.
-            suffix = Path(name).suffix
-            if len(suffix) > 12 or not suffix[1:].isalnum(): suffix = '.bin'
-            path = directory / (str(index) + suffix)
-            path.write_bytes(plain)
-            kind = 'file'
-        return dict(kind=kind, name=name, path=str(path.resolve()))
+        from .media import store_attachment
+        return store_attachment(self.root / 'media' / event_id, index, plain,
+                                'image' if item['type'] == 2 else 'file', value.get('file_name'))
 
     async def send(self, peer, text, context_token=None):
         try:
-            await self.post('sendmessage', {'msg': {'from_user_id': '', 'to_user_id': peer,
+            result = await self.post('sendmessage', {'msg': {'from_user_id': '', 'to_user_id': peer,
                 'client_id': 'bridge-' + secrets.token_hex(12), 'message_type': 2, 'message_state': 2,
                 'item_list': [{'type': 1, 'text_item': {'text': text}}],
                 **({'context_token': context_token} if context_token else {})}})
-            return 'sent', None
+        except ILinkRejected as exc:
+            return 'failed', str(exc)
         except Exception:
             return 'unknown', 'ilink_delivery_unconfirmed'
+        self._remember_text(peer, result.get('message_id'), text, sent=True)
+        return 'sent', None
 
-    async def send_file(self, peer, path, context_token):
+    async def send_file(self, peer, path, context_token, *, sent_images=None):
         if not context_token:
             return 'failed', 'missing_context_token'
         stage = 'read'
@@ -274,6 +390,11 @@ class ILinkClient:
             path = Path(path)
             is_image = attachment_kind(path) == 'image'
             plain = await asyncio.to_thread(path.read_bytes)
+            digest = None
+            if is_image and sent_images is not None:
+                digest = hashlib.sha256(plain).digest()
+                if digest in sent_images:
+                    return 'skipped', None
             key, filekey = secrets.token_bytes(16), secrets.token_hex(16)
             padder = PKCS7(128).padder()
             padded = padder.update(plain) + padder.finalize()
@@ -303,8 +424,16 @@ class ILinkClient:
             await self.post('sendmessage', {'msg': {'from_user_id': '', 'to_user_id': peer,
                 'client_id': 'bridge-' + secrets.token_hex(12), 'message_type': 2, 'message_state': 2,
                 'context_token': context_token, 'item_list': [item]}})
+            if digest is not None:
+                sent_images.add(digest)
             return 'sent', None
+        except ILinkRejected as exc:
+            return 'failed', f'{stage}:{exc}'
         except Exception as exc:
+            if stage in ('read', 'upload') or isinstance(exc, ValueError):
+                log.warning('iLink request failed: account=%s endpoint=%s http=%s type=%s',
+                            self.account, stage, exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else '-',
+                            type(exc).__name__)
             return 'unknown' if stage == 'send' else 'failed', stage + ':' + type(exc).__name__
 
     async def close(self):

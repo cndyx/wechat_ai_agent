@@ -69,7 +69,8 @@ async def test_same_user_work_stays_ordered_while_waiting(service):
 async def test_new_cancels_waiting_question_and_cleans_gate(service):
     user = 'ilink:a'; service.sources[user] = Source(user, user)
     service.send_reply = AsyncMock(return_value='sent')
-    service.reset_conversation = AsyncMock()
+    original_handle = service.handle
+    service.reset_conversation = AsyncMock(return_value=True)
     asked = asyncio.Event()
     async def handle(event):
         asked.set()
@@ -78,9 +79,13 @@ async def test_new_cancels_waiting_question_and_cleans_gate(service):
     service.handle = handle
     task = service.dispatch(message(user, 'task'))
     await asked.wait(); await asyncio.sleep(0)
+    service.handle = original_handle
     service.enqueue(message(user, '/new', 'reset'))
+    reset = service.reset_tasks[user]
     await asyncio.gather(task, return_exceptions=True)
-    await service.reset_tasks[user]
+    await reset
+    await asyncio.wait_for(asyncio.gather(*service.running_tasks), 1)
+    assert len(service.adapter.calls) == 1
     assert not service.input_waiters and not service.processing_lock.locked()
     service.reset_conversation.assert_awaited_once()
 
@@ -111,7 +116,8 @@ async def test_sdk_question_does_not_block_reader_and_preserves_request_id():
 async def test_cancelling_waiter_does_not_unlock_another_running_chat(service):
     for user in ('ilink:a', 'ilink:b'): service.sources[user] = Source(user, user)
     service.send_reply = AsyncMock(return_value='sent')
-    service.reset_conversation = AsyncMock()
+    original_handle = service.handle
+    service.reset_conversation = AsyncMock(return_value=True)
     asked, other_started, release_other = asyncio.Event(), asyncio.Event(), asyncio.Event()
     async def handle(event):
         if event[1] == 'ilink:a':
@@ -126,11 +132,16 @@ async def test_cancelling_waiter_does_not_unlock_another_running_chat(service):
     await asked.wait(); await asyncio.sleep(0)
     second = service.dispatch(message('ilink:b', 'task'))
     await other_started.wait()
+    service.handle = original_handle
     service.enqueue(message('ilink:a', '/new', 'reset'))
+    reset = service.reset_tasks['ilink:a']
     await asyncio.gather(first, return_exceptions=True)
-    await service.reset_tasks['ilink:a']
+    await reset
     assert service.processing_lock.locked() and service.lock_owner is second
+    assert not service.adapter.calls
     release_other.set(); await second
+    await asyncio.wait_for(asyncio.gather(*service.running_tasks), 1)
+    assert len(service.adapter.calls) == 1
     assert not service.processing_lock.locked()
 
 

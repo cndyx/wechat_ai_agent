@@ -78,9 +78,34 @@ async def test_steer_includes_files_and_personal_background(service):
     event[2]['attachments'] = [dict(kind='file', name='图纸.pdf', path='local.pdf')]
     assert await service.route_active(event)
     args = service.adapter.steer.await_args.args
-    assert '客户新要求' in args[1] and 'local.pdf' in args[1]
+    assert args[1].splitlines() == [
+        '按新图处理', '[已接收文件：图纸.pdf | local.pdf]', '', '📎 用户预先发送的资料: {', '    客户新要求', '}']
     assert args[2] == (Attachment('file', '图纸.pdf', 'local.pdf'),)
     assert not service.personal_context
+
+
+async def test_text_only_answer_lists_personal_image_inside_background(service):
+    user = setup(service)
+    future = asyncio.get_running_loop().create_future()
+    service.input_waiters[user] = dict(future=future, options=[], data={}, question='q')
+    service.sources['wxid_other'] = Source('wxid_other', '甲', reply_to=user)
+    photo = Attachment('image', '现场.jpg', 'img.jpg')
+    service.personal_context['wxid_other'] = [dict(message_id='wx', text='[图片]', attachments=(photo,))]
+    assert await service.route_active(message(user, '用这一张', 'answer'))
+    prompt = future.result()
+    assert prompt.count('img.jpg') == 1
+    assert prompt.splitlines() == [
+        '用这一张', '', '📎 用户预先发送的资料: {', '    [已接收图片：现场.jpg | img.jpg]', '}']
+
+
+async def test_text_only_question_keeps_image_access(service):
+    user = setup(service)
+    future = asyncio.get_running_loop().create_future()
+    service.input_waiters[user] = dict(future=future, options=[], data={}, question='q')
+    answer = message(user, '看这张图', 'answer')
+    answer[2]['attachments'] = [dict(kind='image', name='照片.png', path='img.png')]
+    assert await service.route_active(answer)
+    assert future.result() == '[已接收图片：照片.png | img.png]\n看这张图'
 
 
 async def test_ilink_question_answer_is_submitted_immediately(service):
@@ -94,17 +119,44 @@ async def test_ilink_question_answer_is_submitted_immediately(service):
     assert not service.adapter.calls
 
 
-async def test_ilink_question_answer_respects_manual_collection(service):
+@pytest.mark.parametrize('waiting_for_answer', [True, False])
+async def test_ilink_attachment_reminder_does_not_answer_or_steer_until_text(service, monkeypatch, waiting_for_answer):
+    monkeypatch.setattr('agent_bridge.relay.service.ATTACHMENT_REMINDER_SECONDS', .01)
     user = setup(service)
-    future = asyncio.get_running_loop().create_future()
-    service.input_waiters[user] = dict(future=future, owner=None, options=[], data={}, question='q')
-    service.enqueue(message(user, '。', 'start'))
-    service.enqueue(message(user, '先不建模', 'a'))
-    assert not future.done() and service.pending.empty() and not service.private_timers
-    service.enqueue(message(user, '改为检查尺寸。', 'b'))
+    service.live_requests[user] = dict(adapter=service.adapter, event_id='original', data={})
+    if waiting_for_answer:
+        future = asyncio.get_running_loop().create_future()
+        service.input_waiters[user] = dict(future=future, owner=None, options=[], data={}, question='q')
+    reminded = asyncio.Event()
+
+    def on_reply(*args, **kwargs):
+        reminded.set()
+        return 'sent'
+
+    service.send_reply.side_effect = on_reply
+    media = message(user, '', 'media')
+    media[2].update(has_text=False, attachments=[dict(kind='file', name='图纸.pdf', path='local.pdf')])
+    service.enqueue(media)
+    await asyncio.wait_for(reminded.wait(), 1)
+    service.send_reply.assert_awaited_once()
+    assert service.pending.empty() and not service.adapter.calls
+    service.adapter.steer.assert_not_awaited()
+    if waiting_for_answer:
+        assert not future.done()
+
+    service.enqueue(message(user, '改为检查尺寸', 'answer'))
+    assert service.pending.qsize() == 1
     await service.dispatch(await service.next_event())
-    assert future.result() == '先不建模\n\n改为检查尺寸。'
-    assert not service.adapter.calls
+    if waiting_for_answer:
+        content = future.result()
+        service.adapter.steer.assert_not_awaited()
+    else:
+        service.adapter.steer.assert_awaited_once()
+        task, content, attachments = service.adapter.steer.await_args.args
+        assert task == 'original' and attachments == (Attachment('file', '图纸.pdf', 'local.pdf'),)
+    assert content == '[已接收文件：图纸.pdf | local.pdf]\n改为检查尺寸'
+    assert service.live_requests[user]['data']['context_token'] == 'answer'
+    assert not service.adapter.calls and not service.private_buffers
 
 
 async def test_prepare_finishes_after_original_task_ended(service):

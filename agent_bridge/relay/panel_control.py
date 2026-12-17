@@ -76,7 +76,7 @@ class PanelControl:
         try:
             settings = load(temporary, validate_credentials=credentials)
             if any(not (s.conversation.startswith(('wxid_', 'ilink:', 'wecom:')) or s.conversation.endswith('@chatroom')) for s in settings.sources):
-                raise ValueError('面板请使用会话 ID；可用“查找微信会话”选择联系人或群')
+                raise ValueError('请填写消息入口 ID，或用“查找微信会话”选择联系人或群')
             Sessions(settings.state_dir / 'sessions.json', settings.account)
             return settings
         finally:

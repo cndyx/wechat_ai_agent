@@ -26,6 +26,7 @@ class CodexAdapterSettings:
     sandbox: str = "workspace-write"
     approval_mode: str = "deny_all"
     base_instructions: str | None = None
+    project_id: str | None = None
 
 
 class CodexAdapter:
@@ -87,21 +88,37 @@ class CodexAdapter:
     ) -> NativeSession:
         client = await self._get_client()
         options = self._sdk_options()
-        thread = await client.thread_start(
-            cwd=working_directory,
-            model=model or self.settings.model,
-            **options,
-        )
+        model = model or self.settings.model
+        if self.settings.project_id:
+            # SDK 0.177.4 exposes projectId on the wire, not on AsyncCodex.thread_start.
+            # It must be set at creation, before the first turn persists a rollout.
+            from openai_codex import AsyncThread
+            from openai_codex.api import ThreadStartParams, _approval_mode_settings, _sandbox_mode
+
+            await client._ensure_initialized()
+            policy, reviewer = _approval_mode_settings(options["approval_mode"])
+            params = ThreadStartParams(
+                cwd=working_directory, model=model, base_instructions=options["base_instructions"],
+                approval_policy=policy, approvals_reviewer=reviewer, sandbox=_sandbox_mode(options["sandbox"]),
+            ).model_dump(by_alias=True, exclude_none=True, mode="json")
+            params["projectId"] = self.settings.project_id
+            started = await client._client.thread_start(params)
+            thread = AsyncThread(client, started.thread.id)
+        else:
+            thread = await client.thread_start(cwd=working_directory, model=model, **options)
         self._threads[thread.id] = thread
-        self._thread_models[thread.id] = model or self.settings.model
+        self._thread_models[thread.id] = model
         return NativeSession(
             id=new_id("native"),
             unified_session_id=unified_session_id,
             provider=self.provider,
             native_session_id=thread.id,
             working_directory=working_directory,
-            model=model or self.settings.model,
+            model=model,
         )
+
+    async def name_session(self, native_id: str, name: str) -> None:
+        await self._threads[native_id].set_name(name)
 
     async def archive_session(self, native_id: str) -> None:
         client = await self._get_client()
@@ -123,20 +140,25 @@ class CodexAdapter:
         self._threads.pop(native_id, None)
         self._thread_models.pop(native_id, None)
 
-    async def resume_session(self, native: NativeSession) -> None:
+    async def resume_session(self, native: NativeSession, *, unarchive: bool = True) -> None:
         if native.native_session_id in self._threads:
             return
         client = await self._get_client()
         options = dict(cwd=native.working_directory,
                        model=native.model or self.settings.model,
                        **self._sdk_options())
+        if not unarchive:
+            # Startup only needs the live thread handle, not a copy of its history.
+            options["include_turns"] = False
         try:
             thread = await client.thread_resume(native.native_session_id, **options)
         except Exception as exc:
             if not self._is_archived_session_error(exc):
                 raise
-            unarchive = getattr(client, "thread_unarchive", None)
-            if unarchive is None:
+            if not unarchive:
+                return
+            unarchive_thread = getattr(client, "thread_unarchive", None)
+            if unarchive_thread is None:
                 raise RuntimeError(
                     f"Codex session {native.native_session_id} 已归档，当前 SDK 不支持自动解档"
                 ) from exc
@@ -144,7 +166,7 @@ class CodexAdapter:
                 "Codex session 已归档，自动解档后重试: session=%s",
                 native.native_session_id,
             )
-            await unarchive(native.native_session_id)
+            await unarchive_thread(native.native_session_id)
             thread = await client.thread_resume(native.native_session_id, **options)
         self._threads[native.native_session_id] = thread
         self._thread_models[native.native_session_id] = (

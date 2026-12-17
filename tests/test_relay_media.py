@@ -1,6 +1,5 @@
 from pathlib import Path
 from types import SimpleNamespace
-import json
 import hashlib
 
 import pytest
@@ -33,17 +32,22 @@ def test_reject_unsupported_xml(xml):
         xml_root(xml)
 
 
-def test_file_and_image_export_pass_exact_identity(tmp_path):
+@pytest.mark.parametrize('filename,marker', [
+    ('local_thumb.png', '[缩略图]'), ('local.png', '[图片]'), ('local_h.png', '[原图]')])
+def test_file_and_image_export_pass_exact_identity(tmp_path, filename, marker):
     calls = []
     def download(user, local_id, **kwargs):
         calls.append((user, local_id, kwargs['shard']))
-        path = Path(kwargs['save_dir']) / 'local.png'
+        if kind == '图片':
+            assert kwargs['tier'] == 'best'
+        path = Path(kwargs['save_dir']) / filename
         Image.new('RGB', (2, 2)).save(path)
         return str(path)
     reader = MediaReader(None, tmp_path, SimpleNamespace(download_image=download, download_file=download))
     reader.keys = (b'0' * 16, 0)
     for kind, content, expected in [('图片', '', 'image'), ('文件/链接/卡片', card(6), 'file')]:
         text, attachments = reader.prepare(expected, 'group', dict(kind=kind, content=content, local_id=7, shard='shard2'))
+        assert text == (marker if expected == 'image' else '[文件]')
         assert len(attachments) == 1 and attachments[0].kind == expected
         assert Path(attachments[0].path).is_file()
     assert calls == [('group', 7, 'shard2')] * 2
@@ -88,7 +92,8 @@ async def test_group_media_reaches_next_request(service, tmp_path):
     assert len(request.input_attachments) == 1
     assert request.input_attachments[0].kind == 'image'
     assert 'sensitive raw xml' not in request.prompt
-    assert json.dumps(request.input_attachments[0].path) in request.prompt
+    assert request.input_attachments[0].path not in request.prompt
+    assert '已作为图片附件提供' not in request.prompt
 
 
 @pytest.mark.parametrize('encrypted,thumbnail', [(False, False), (True, False), (False, True)])
@@ -230,4 +235,5 @@ async def test_file_cards_use_existing_downloader_and_reach_group_model(service,
     assert attachment.name == '气割.zip'
     assert Path(attachment.path).read_bytes() == path.read_bytes()
     assert row['content'] == xml  # Compatibility changes only a metadata copy.
-    assert '已接收' in request.prompt
+    assert request.prompt.count(f'[已接收文件：气割.zip | {attachment.path}]') == 1
+    assert '尚未解析正文' not in request.prompt

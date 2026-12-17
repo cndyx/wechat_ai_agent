@@ -9,6 +9,8 @@ import time
 
 import psutil
 
+from .window_maintenance import WindowMaintenance
+
 log = logging.getLogger(__name__)
 ALERT_AFTER = 30 * 60
 CHECK_INTERVAL = 30
@@ -44,6 +46,7 @@ class HealthMonitor:
     def __init__(self, service):
         self.service = service
         self.outages = Outages()
+        self.windows = WindowMaintenance(service.settings)
         self.request_errors = set()
         self.contexts = {}  # Only administrator iLink reply contexts, never persisted.
 
@@ -111,9 +114,12 @@ class HealthMonitor:
             self.outages.notified.update(due)
 
     async def run(self):
-        while True:
-            try:
-                await self.check()
-            except Exception as exc:
-                log.error('Health monitor failed: type=%s', type(exc).__name__)
-            await asyncio.sleep(CHECK_INTERVAL)
+        try:
+            while True:
+                try:
+                    await self.check()
+                except Exception as exc:
+                    log.error('Health monitor failed: type=%s', type(exc).__name__)
+                await asyncio.sleep(CHECK_INTERVAL)
+        finally:
+            await self.windows.close()

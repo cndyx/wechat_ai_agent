@@ -1,5 +1,26 @@
 """Text-only copies to existing iLink conversations, addressed by exact name."""
+import os
+from pathlib import Path
 import re
+
+
+CC_NOTICE = '【Bridge 抄送】请引用本条消息追问。\n'
+
+
+def source_hint(quote):
+    """Locate the original Codex turn without resuming or forwarding its session."""
+    if not quote.startswith(CC_NOTICE):
+        return ''
+    match = re.match(r'来源：[^\n]+\n源对话 ID：([a-zA-Z0-9_-]+)\n\n', quote[len(CC_NOTICE):])
+    if not match:
+        return ''
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    filename = f'rollout-*-{match[1]}.jsonl'
+    for folder, pattern in [('sessions', '*/*/*/' + filename), ('archived_sessions', filename)]:
+        path = next((home / folder).glob(pattern), None)
+        if path:
+            return f'\n[Bridge 已核对抄送来源] 如需反查，只读查找与本条抄送直接相关的原对话片段：{path}'
+    return ''
 
 
 def _without_code(text):

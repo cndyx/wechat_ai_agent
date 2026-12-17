@@ -233,10 +233,10 @@ def test_blank_source_row_ignored_but_partial_row_reported(config, monkeypatch):
         assert window.form_data()['sources'] == before
         row = window.sources.rowCount() - 1
         window.sources.item(row, 1).setText('未完成的来源')
-        with pytest.raises(ValueError, match='会话 ID 和显示名称'):
+        with pytest.raises(ValueError, match='消息入口 ID 和显示名称'):
             window.form_data()
         window.restart()
-        assert '会话 ID 和显示名称' in window.notice.text()
+        assert '消息入口 ID 和显示名称' in window.notice.text()
         assert window.future is None
 
 
@@ -265,10 +265,12 @@ def test_source_filter_preserves_configuration_and_new_source_is_visible(config,
 
 def test_reverting_form_edits_restores_clean_state(config, monkeypatch):
     with panel_window(config[0], monkeypatch) as window:
-        original = window.model.text()
-        window.model.setText('edited-model')
+        window.models = ['edited-model']
+        original = window.model.currentData()
+        window.set_model(original)
+        window.model.setCurrentIndex(window.model.findData('edited-model'))
         assert window.dirty
-        window.model.setText(original)
+        window.model.setCurrentIndex(window.model.findData(original))
         assert not window.dirty
 
         label = window.sources.item(0, 1)
@@ -285,24 +287,26 @@ def test_reverting_form_edits_restores_clean_state(config, monkeypatch):
 def test_save_completion_keeps_edits_made_during_save(config, monkeypatch, later_edit):
     path, _ = config
     with panel_window(path, monkeypatch) as window:
-        later_edit = later_edit if later_edit is not None else window.model.text()
+        window.models = ['saved-model', 'later-edit']
+        window.set_model(window.model.currentData())
+        later_edit = later_edit if later_edit is not None else window.model.currentData()
         pending = Future()
         submitted = []
         monkeypatch.setattr(window.pool, 'submit', lambda fn: submitted.append(fn) or pending)
         monkeypatch.setattr(window.control, 'save', lambda raw: path.write_text(
             yaml.safe_dump(raw, allow_unicode=True), encoding='utf-8'))
-        window.model.setText('saved-model')
+        window.model.setCurrentIndex(window.model.findData('saved-model'))
         window.save()
-        window.model.setText(later_edit)
+        window.model.setCurrentIndex(window.model.findData(later_edit))
 
         pending.set_result(submitted[0]())
         window.status_future = Future()
         window.status_future.set_result(dict(state='已停止', running=False, log='', bindings={}))
         window.poll()
         assert yaml.safe_load(path.read_text(encoding='utf-8'))['model'] == 'saved-model'
-        assert window.model.text() == later_edit
+        assert window.model.currentData() == later_edit
         assert window.dirty
-        window.model.setText('saved-model')
+        window.model.setCurrentIndex(window.model.findData('saved-model'))
         assert not window.dirty
 
 

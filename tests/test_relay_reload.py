@@ -97,16 +97,21 @@ async def test_ilink_adds_peer_and_account_without_reconnecting_existing(service
         await asyncio.gather(*service.ilink_tasks, return_exceptions=True)
 
 
-async def test_watcher_applies_saved_source(service, config):
+@pytest.mark.parametrize('during_startup', [True, False])
+async def test_watcher_applies_saved_source(service, config, during_startup):
     path, raw = config
     service.sources = {s.conversation: s for s in service.settings.sources}
     attached = asyncio.Event()
     loop = asyncio.get_running_loop()
     service.listener = SimpleNamespace(add_listener=lambda *a: loop.call_soon_threadsafe(attached.set))
+    added = [dict(conversation='wxid_new', label='New')]
+    if during_startup:
+        write_sources(path, raw, added)
     task = asyncio.create_task(service.watch_sources(None))
     await asyncio.sleep(0)
     try:
-        write_sources(path, raw, [dict(conversation='wxid_new', label='New')])
+        if not during_startup:
+            write_sources(path, raw, added)
         await asyncio.wait_for(attached.wait(), 3)
         assert 'wxid_new' in service.sources
     finally:

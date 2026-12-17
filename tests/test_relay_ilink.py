@@ -35,16 +35,68 @@ async def test_poll_filters_source_and_self_deduplicates_and_saves_cursor(tmp_pa
     assert 'secret-context' not in client.path.read_text()
 
 
-async def test_send_uses_event_context_and_does_not_retry(tmp_path):
+async def test_send_uses_event_context_and_does_not_retry(tmp_path, caplog):
     calls = []
     def response(req):
         calls.append(json.loads(req.content))
-        return httpx.Response(200, json={'ret': -1, 'errcode': -14})
+        return httpx.Response(200, json={'ret': -1, 'errcode': -14,
+            'errmsg': 'sendmessage failed: 发送超限\nsecret-token peer 回答 token=内容 context Bearer private https://test/hidden token=another',
+            'debug': 'raw-body'})
     client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(response)))
-    assert await client.send('peer', '回答', 'context') == ('unknown', 'ilink_delivery_unconfirmed')
+    assert await client.send('peer', '回答 token=内容', 'context') == ('failed', 'ilink_rejected ret=-1 errcode=-14')
+    assert 'account=default endpoint=sendmessage http=200 type=rejected ret=-1 errcode=-14 errmsg=sendmessage failed: 发送超限' in caplog.text
+    assert len(caplog.records[-1].message.splitlines()) == 1
+    assert not any(s in caplog.text for s in ('secret-token', 'peer', '回答', '内容', 'context', 'private', 'hidden', 'another', 'raw-body'))
     assert len(calls) == 1 and calls[0]['msg']['context_token'] == 'context'
     assert calls[0]['msg']['to_user_id'] == 'peer'
     await client.close()
+
+
+@pytest.mark.parametrize('reply,detail', [
+    (httpx.Response(403, json={'errcode': '40301', 'err_msg': '错误: 会话已过期 context_token=private'}),
+     'http=403 type=HTTPStatusError ret=- errcode=40301 errmsg=错误: 会话已过期'),
+    (httpx.Response(502, text='private'), 'http=502 type=HTTPStatusError'),
+    (httpx.Response(200, text='private'), 'http=200 type=invalid_response'),
+    (httpx.Response(200, json=['private']), 'http=200 type=invalid_response'),
+    (httpx.Response(200, json={'ret': 'private'}), 'http=200 type=invalid_response'),
+    (httpx.ReadTimeout('private'), 'type=ReadTimeout'),
+    (httpx.ConnectError('private'), 'type=ConnectError'),
+])
+async def test_unconfirmed_send_logs_only_safe_diagnostics(tmp_path, caplog, reply, detail):
+    def respond(req):
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ILinkClient(tmp_path, CREDS, http, account='second')
+        assert await client.send('peer', 'private') == ('unknown', 'ilink_delivery_unconfirmed')
+    assert 'account=second endpoint=sendmessage ' + detail in caplog.text
+    assert 'private' not in caplog.text
+
+
+@pytest.mark.parametrize('stage', ['getuploadurl', 'upload', 'sendmessage'])
+async def test_file_failures_log_stage_without_keys_or_content(tmp_path, caplog, stage):
+    path = tmp_path / 'private.pdf'
+    path.write_bytes(b'pdf')
+    calls = []
+    def respond(req):
+        name = req.url.path.rsplit('/', 1)[-1]
+        calls.append(name)
+        if name == stage:
+            if stage == 'upload':
+                return httpx.Response(503, text='private')
+            return httpx.Response(200, json={'errcode': -7, 'message': '文件过大 ' + req.content.decode()})
+        if name == 'getuploadurl':
+            return httpx.Response(200, json={'upload_full_url': 'https://cdn.test/upload?key=private'})
+        return httpx.Response(200, headers={'x-encrypted-param': 'private-download'})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = ILinkClient(tmp_path, CREDS, http)
+        status, code = await client.send_file('peer', path, 'private-token')
+    assert status == 'failed'
+    assert calls[-1] == stage and calls.count(stage) == 1
+    assert f'endpoint={stage} ' in caplog.text
+    assert ('http=503 type=HTTPStatusError' if stage == 'upload' else 'errcode=-7 errmsg=文件过大') in caplog.text
+    assert 'private' not in caplog.text + code
 
 
 @pytest.mark.parametrize('context', [None, 'context'])
@@ -82,8 +134,101 @@ async def test_text_reference_is_separate_from_current_message(tmp_path, quoted)
         assert data['content'] == '这笔金额对吗？\n[引用背景] 此前订单\n金额 100 元'
         assert data['attachments'] == []
         assert data['has_text'] is True
+        assert 'verified_quote' not in data
     finally:
         await client.close()
+
+
+async def parse_quote(client, reference, peer='peer', message_id=None, text='请核对'):
+    return await client.message_data(dict(from_user_id=peer, message_id=message_id,
+        context_token='private-context', item_list=[
+            {'type': 1, 'text_item': {'text': text}, 'ref_msg': reference}]), 'event')
+
+
+async def test_reference_by_server_id_after_restart_preserves_uint64_and_inline_priority(tmp_path):
+    message_id = 2**64 - 1
+    original = '抄送内容\n请查收完整正文'
+    ids = iter([message_id, str(message_id - 1)])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={'message_id': next(ids)}))) as http:
+        client = ILinkClient(tmp_path, CREDS, http)
+        assert await client.send('peer', original) == ('sent', None)
+        assert await client.send('peer', '普通回复', 'private-context') == ('sent', None)
+        restarted = ILinkClient(tmp_path, CREDS, http)
+        ref = {'svr_id': str(message_id)}
+        for quote in [ref, dict(ref, title='抄送内容…'), dict(ref, message_item={'text_item': {'text': original}})]:
+            data = await parse_quote(restarted, quote)
+            assert data['content'] == '请核对\n[引用背景] ' + original
+            assert data['verified_quote'] == original
+        inline = dict(ref, message_item={'text_item': {'text': '内联原文'}})
+        data = await parse_quote(restarted, inline)
+        assert data['content'] == '请核对\n[引用背景] 内联原文'
+        assert 'verified_quote' not in data
+        data = await parse_quote(restarted, None)
+        assert data['content'] == '请核对' and 'verified_quote' not in data
+        assert (await parse_quote(restarted, {'svr_id': message_id - 1}))['content'].endswith('普通回复')
+    saved = (tmp_path / 'references.json').read_text(encoding='utf-8')
+    assert 'private-context' not in saved and CREDS['bot_token'] not in saved
+
+
+async def test_reference_scoped_to_bot_account_and_peer_without_guessing(tmp_path):
+    async with httpx.AsyncClient() as http:
+        client = ILinkClient(tmp_path, CREDS, http)
+        client.post = AsyncMock(return_value={'message_id': '25'})
+        await client.send('peer', '仅限原对话')
+        other_bot = ILinkClient(tmp_path, dict(CREDS, ilink_bot_id='another-bot'), http)
+        other_account = ILinkClient(tmp_path, CREDS, http, account='second')
+        for bot, peer, msg_id in [(other_bot, 'peer', 25), (other_account, 'peer', 25),
+                                  (client, 'other-peer', 25), (client, 'peer', 26)]:
+            data = await parse_quote(bot, {'svr_id': msg_id}, peer=peer)
+            assert data['content'] == '请核对\n[引用背景] [未能获取引用原文]'
+            assert 'verified_quote' not in data
+        data = await parse_quote(client, {'svr_id': 26, 'title': '可用摘要'})
+        assert data['content'] == '请核对\n[引用背景] 可用摘要'
+
+
+async def test_reference_to_inbound_text_does_not_repeat_its_quote(tmp_path):
+    async with httpx.AsyncClient() as http:
+        client = ILinkClient(tmp_path, CREDS, http)
+        await parse_quote(client, {'title': '更早的内容'}, message_id=10, text='订单原文')
+        restarted = ILinkClient(tmp_path, CREDS, http)
+        data = await parse_quote(restarted, {'svr_id': '10'})
+        assert data['content'] == '请核对\n[引用背景] 订单原文'
+        assert 'verified_quote' not in data
+    saved = (tmp_path / 'references.json').read_text(encoding='utf-8')
+    assert '更早的内容' not in saved and 'private-context' not in saved
+
+
+async def test_reference_cache_recovers_from_invalid_file_and_evicts_oldest(tmp_path, monkeypatch):
+    from agent_bridge.relay import ilink
+    monkeypatch.setattr(ilink, 'REFERENCE_LIMIT', 2)
+    path = tmp_path / 'references.json'
+    path.write_text('{', encoding='utf-8')
+    async with httpx.AsyncClient() as http:
+        client = ILinkClient(tmp_path, CREDS, http)
+        for number in (1, 2, 3):
+            await parse_quote(client, None, message_id=number, text=f'消息 {number}')
+        assert len(json.loads(path.read_text(encoding='utf-8'))) == 2
+        restarted = ILinkClient(tmp_path, CREDS, http)
+        assert '未能获取' in (await parse_quote(restarted, {'svr_id': 1}))['content']
+        assert (await parse_quote(restarted, {'svr_id': 2}))['content'].endswith('消息 2')
+
+
+async def test_failed_delivery_is_not_cached_and_cache_failure_does_not_change_status(tmp_path, monkeypatch):
+    from agent_bridge.relay import ilink
+    replies = iter([{'ret': -1, 'message_id': 1}, {'ret': 0}, {'ret': 0, 'message_id': 2}])
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json=next(replies)))) as http:
+        client = ILinkClient(tmp_path, CREDS, http)
+        assert await client.send('peer', '失败') == ('failed', 'ilink_rejected ret=-1')
+        assert await client.send('peer', '无编号') == ('sent', None)
+        assert not (tmp_path / 'references.json').exists()
+        def fail_save(*args):
+            raise OSError('full')
+        monkeypatch.setattr(ilink, 'write_json', fail_save)
+        assert await client.send('peer', '发送成功') == ('sent', None)
+        assert '失败' not in (await parse_quote(client, {'svr_id': 1}))['content']
+        assert (await parse_quote(client, {'svr_id': 2}))['content'].endswith('发送成功')
 
 
 async def test_voice_transcript_counts_as_text_but_media_and_quotes_do_not(tmp_path):
@@ -102,6 +247,8 @@ async def test_voice_transcript_counts_as_text_but_media_and_quotes_do_not(tmp_p
         for kind in [2, 4, 2]:
             media = await parse({'type': kind})
             assert media['has_text'] is False
+            if media['attachments']:
+                assert media['content'] == ''
         assert not media['attachments'] and '下载或解密失败' in media['content']
         quote = await parse({'type': 1, 'text_item': {'text': ''}, 'ref_msg': {'title': '引用内容'}})
         assert quote['has_text'] is False and '[引用背景] 引用内容' in quote['content']
@@ -115,7 +262,7 @@ async def test_ilink_text_submits_pending_media_and_uses_latest_reply_context(se
     service.sources['ilink:peer'] = Source('ilink:peer', 'iLink 微信')
     service.ilinks['default'] = type('Bot', (), {'send': AsyncMock(return_value=('sent', None))})()
     service.history = MessageHistory(tmp_path / 'journal.jsonl', 'test-account')
-    service.enqueue(('a', 'ilink:peer', dict(kind='文本', content='[已接收图片附件]',
+    service.enqueue(('a', 'ilink:peer', dict(kind='文本', content='',
         sender='peer', origin='ilink', context_token='older', has_text=False,
         attachments=[dict(kind='image', name='photo.png', path='photo.png')])))
     timer = service.private_timers['ilink:peer']
@@ -127,7 +274,7 @@ async def test_ilink_text_submits_pending_media_and_uses_latest_reply_context(se
     await service.handle(await service.next_event())
     assert service.bot.calls == []
     service.ilinks['default'].send.assert_awaited_once_with('peer', '回答', 'new-context')
-    assert service.adapter.calls[0][1].prompt.startswith('[已接收图片附件]\n\n检查图片')
+    assert service.adapter.calls[0][1].prompt == '检查图片'
     assert service.adapter.calls[0][1].input_attachments[0].name == 'photo.png'
     assert service.adapter.calls[0][1].transport_instructions == ""
     assert service.sessions.get('ilink:peer') == 'test-thread'
@@ -136,9 +283,13 @@ async def test_ilink_text_submits_pending_media_and_uses_latest_reply_context(se
     service.enqueue(('reset', 'ilink:peer', dict(kind='文本', content='/new', sender='peer',
         origin='ilink', context_token='reset-context')))
     await service.reset_tasks['ilink:peer']
+    await asyncio.wait_for(asyncio.gather(*service.running_tasks), 1)
     service.adapter.archive_session.assert_awaited_once_with('test-thread')
-    assert service.sessions.get('ilink:peer') is None
-    assert service.ilinks['default'].send.call_args.args[0] == 'peer'
+    assert service.adapter.created == ['ilink:peer', 'ilink:peer']
+    assert service.sessions.get('ilink:peer') == 'test-thread'
+    assert not service.adapter.calls[-1][1].input_attachments
+    service.ilinks['default'].send.assert_awaited_with('peer', '回答', 'reset-context')
+    assert 'reset-context' not in (tmp_path / 'journal.jsonl').read_text(encoding='utf-8')
     assert service.bot.calls == []
 
 

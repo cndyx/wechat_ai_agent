@@ -56,7 +56,7 @@ async def test_upload_failure_never_sends_or_retries(tmp_path):
         requests.append(req)
         return httpx.Response(200, json={'ret': -2})
     client = ILinkClient(tmp_path, CREDS, httpx.AsyncClient(transport=httpx.MockTransport(respond)))
-    assert await client.send_file('peer', path, 'token') == ('failed', 'upload_url:ConnectionError')
+    assert await client.send_file('peer', path, 'token') == ('failed', 'upload_url:ilink_rejected ret=-2')
     assert len(requests) == 1
     await client.close()
 
@@ -105,3 +105,33 @@ async def test_attachment_marker_removed_and_file_sent_once(service, body):
         client.send.assert_awaited_once_with('peer', body + '\n\n', 'ctx')
     else:
         client.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize('first_fails', [False, True])
+async def test_only_successful_images_are_deduplicated_per_reply(service, tmp_path, first_fails):
+    a, b, copy = [tmp_path / name for name in ('a.png', 'b.png', 'copy.png')]
+    a.write_bytes(b'first')
+    b.write_bytes(b'other')
+    copy.write_bytes(a.read_bytes())
+    uploads, sends = [], []
+
+    def respond(req):
+        if req.url.path.endswith('getuploadurl'):
+            uploads.append(json.loads(req.content)['rawfilemd5'])
+            return httpx.Response(200, json={'upload_full_url': 'https://cdn.test/upload'})
+        if req.url.path.endswith('/upload'):
+            return httpx.Response(200, headers={'x-encrypted-param': 'download-ref'})
+        sends.append(json.loads(req.content)['msg']['item_list'][0]['type'])
+        return httpx.Response(200, json={'ret': -2 if first_fails and len(sends) == 1 else 0})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        service.ilinks['default'] = ILinkClient(tmp_path, CREDS, http)
+        data = dict(origin='ilink', context_token='ctx')
+        for event in ('one', 'two'):
+            status = await service.send_reply(f'[[FILE:{a}]]\n[[FILE:{b}]]', '', event, 'ilink:peer',
+                                              data, generated=[str(copy)])
+            assert status == ('failed' if first_fails and event == 'one' else 'sent')
+
+    expected = [a, b] + ([copy] if first_fails else []) + [a, b]
+    assert uploads == [hashlib.md5(p.read_bytes()).hexdigest() for p in expected]
+    assert sends == [2] * len(expected)

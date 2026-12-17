@@ -16,6 +16,21 @@ from agent_bridge.relay.text import split_text
 from tests.helpers import Adapter, Sender, event, personal_event, raw
 
 
+def test_codex_project_for_sources_and_daily_briefing(config):
+    from agent_bridge.relay.daily import DailyBriefing
+
+    path, data = config
+    assert load(path).codex_project_id is None
+    data.update(codex_project_id=" project-id ", daily_briefing={"time": "20:00"})
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    settings = load(path)
+    service = Service(settings, Sessions(settings.state_dir / "sessions.json", settings.account), sender=Sender())
+    service.sources = {s.conversation: s for s in settings.sources}
+    assert service.adapter_for("wxid_test").settings.project_id == "project-id"
+    assert service.adapter.settings.project_id == "project-id"
+    assert DailyBriefing(settings).adapter.settings.project_id == "project-id"
+
+
 def test_config_and_safe_cli_check(config, monkeypatch, capsys):
     path, _ = config
     settings = load(path)
@@ -27,7 +42,8 @@ def test_config_and_safe_cli_check(config, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("patch", [dict(personal_wechat_send=True), dict(account="REPLACE_ME"),
-    dict(unknown=True), dict(sources=[]), dict(working_directory="missing")])
+    dict(unknown=True), dict(sources=[]), dict(working_directory="missing"),
+    dict(codex_project_id=4), dict(codex_project_id="  ")])
 def test_bad_config_rejected(config, patch):
     path, data = config
     data.update(patch)
@@ -156,7 +172,6 @@ async def test_listener_startup_handoff_and_shutdown(service, monkeypatch):
     from types import ModuleType
     seen = []
     handled = asyncio.Event()
-    monkeypatch.setattr("agent_bridge.relay.service.PRIVATE_MERGE_SECONDS", .01)
     db = SimpleNamespace(get_self_info=lambda: {"username": "wxid_self"})
     monkeypatch.setattr(wechat_database, "open_wechat_database", lambda account: db)
 

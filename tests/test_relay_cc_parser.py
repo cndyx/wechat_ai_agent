@@ -12,20 +12,20 @@ from agent_bridge.relay.cc import split_copies
     '    [[CC:示例]]内容[[/CC]]',
 ])
 def test_code_examples_stay_in_body_and_do_not_send(example):
-    text = example + '\n[[CC:杨飞]]请核对[[/CC]]'
-    assert split_copies(text) == (example.strip(), [('杨飞', '请核对')], [])
+    text = example + '\n[[CC:李四]]请核对[[/CC]]'
+    assert split_copies(text) == (example.strip(), [('李四', '请核对')], [])
 
 
 def test_unclosed_code_fence_is_not_a_copy():
-    text = '示例：\n```\n[[CC:杨飞]]内容[[/CC]]'
+    text = '示例：\n```\n[[CC:李四]]内容[[/CC]]'
     assert split_copies(text) == (text, [], [])
 
 
 def test_broken_copy_preserves_answer_attachment_and_prior_complete_copy():
-    text = '已完成 [图纸](output.dxf)\n[[CC:杨飞]]已完成[[/CC]]\n[[CC:张三]]未闭合的抄送'
+    text = '已完成 [图纸](output.dxf)\n[[CC:李四]]已完成[[/CC]]\n[[CC:张三]]未闭合的抄送'
     body, copies, errors = split_copies(text)
     assert body == '已完成 [图纸](output.dxf)'
-    assert copies == [('杨飞', '已完成')]
+    assert copies == [('李四', '已完成')]
     assert errors
     assert '未闭合的抄送' not in body
 
@@ -43,5 +43,5 @@ def test_nested_copies_are_not_sent_but_outer_answer_survives():
 
 
 def test_copy_content_can_include_a_code_example():
-    assert split_copies('[[CC:杨飞]]请检查 `[[CC:示例]]文字[[/CC]]` 的格式[[/CC]]') == (
-        '', [('杨飞', '请检查 `[[CC:示例]]文字[[/CC]]` 的格式')], [])
+    assert split_copies('[[CC:李四]]请检查 `[[CC:示例]]文字[[/CC]]` 的格式[[/CC]]') == (
+        '', [('李四', '请检查 `[[CC:示例]]文字[[/CC]]` 的格式')], [])

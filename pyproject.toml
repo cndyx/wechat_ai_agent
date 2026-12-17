@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-session-bridge"
-version = "0.1.8.dev1"
+version = "1.0"
 description = "Read-only WeChat, WeCom bot and iLink bridge to Codex"
 readme = "README.md"
 requires-python = ">=3.10"

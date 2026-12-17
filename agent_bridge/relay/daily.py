@@ -29,7 +29,7 @@ class DailyBriefing:
         self.current_native = None
         self.request_path = self.directory / 'request'
         self.state = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
-        self.adapter = adapter or CodexAdapter(CodexAdapterSettings(model=settings.model,
+        self.adapter = adapter or CodexAdapter(CodexAdapterSettings(model=settings.model, project_id=settings.codex_project_id,
             sandbox='full-access', approval_mode='never', base_instructions=settings.prompt_for('daily-briefing', self.options.instructions)))
 
     async def reset_session(self):

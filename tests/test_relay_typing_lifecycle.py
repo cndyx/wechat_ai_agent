@@ -71,6 +71,7 @@ async def test_typing_stops_when_original_task_fails_or_is_cancelled(service, en
         await fail.wait()
         raise RuntimeError('model failure')
 
+    original_run = service.adapter.run
     service.adapter.run = run
     service.adapter.archive_session = AsyncMock()
     task = service.dispatch(message(user, '处理任务', 'original'))
@@ -79,13 +80,16 @@ async def test_typing_stops_when_original_task_fails_or_is_cancelled(service, en
         if ending == 'error':
             fail.set()
         elif ending == 'new':
+            service.adapter.run = original_run
             service.enqueue(message(user, '/new', 'reset'))
+            reset = service.reset_tasks[user]
         else:
             task.cancel()
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
-        reset = service.reset_tasks.get(user)
-        if reset:
+        if ending == 'new':
             await asyncio.wait_for(reset, 1)
+            await asyncio.wait_for(asyncio.gather(*service.running_tasks), 1)
+            assert len(service.adapter.calls) == 1
         assert states == [('peer', 'ticket', 1), ('peer', 'ticket', 2)]
         assert not service.live_requests and not service.processing_lock.locked()
         assert client.typing_ticket.await_count == 1

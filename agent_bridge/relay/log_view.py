@@ -2,8 +2,17 @@
 import json
 import re
 
+WINDOW_CHECK = re.compile(r'WeChat (SDK )?window check: (?:requested|targets)=(\d+) missing=(\d+)')
+
 REPLACEMENTS = [
+    ('WeChat SDK window maintenance failed: type=', '微信 SDK 补窗失败：'),
+    ('WeChat window inspection failed: type=', '微信窗口检查失败：'),
+    ('WeChat window maintenance started: session=', '微信窗口运维会话已启动：'),
+    ('WeChat window maintenance turn finished: session=', '微信窗口运维会话本轮结束：'),
+    ('WeChat window maintenance failed: type=', '微信窗口运维失败：'),
+    ('WeChat window maintenance deferred: main window unavailable, missing=', '微信主窗口不可用，暂缓补窗，缺少窗口数：'),
     ('iLink CC delivery:', 'iLink 抄送：'),
+    ('iLink request failed:', 'iLink 请求失败：'), ('iLink reset all:', 'iLink 全员重置：'),
     ('Source configuration applied:', '来源配置已热更新：'),
     ('Source configuration not applied:', '来源配置未应用：'),
     ('Personal binding saved:', '私聊出口绑定成功：'), ('Personal binding rejected:', '私聊出口绑定失败：'),
@@ -18,6 +27,9 @@ REPLACEMENTS = [
     ('Session reset failed:', '对话重置失败：'), ('Session reset:', '对话已重置：'),
     ('WeCom suppressed:', '无需回复：'), ('Media unavailable:', '附件不可读：'),
     ('WeCom followup queued:', '企微追问已接收：'), ('WeCom followup ignored:', '企微追问未接入：'),
+    ('iLink welcome save failed:', 'iLink 首次接入记录保存失败：'),
+    ('iLink welcome unavailable:', 'iLink 首次接入记录不可用：'),
+    ('Welcome incomplete:', '私聊问候未完成：'), ('mode=welcome', '私聊问候'),
     ('mode=explicit', '用户请求'), ('mode=idle_review', '群静默巡检'), ('mode=wecom_followup', '企微引用追问'),
     ('kind=progress', '进度消息'), ('kind=delivery', '回复消息'),
     ('status=sent', '发送成功'), ('status=failed', '发送失败'), ('status=unknown', '发送结果未知'),
@@ -30,13 +42,24 @@ REPLACEMENTS = [
 ]
 
 
+def _window_check(match):
+    sdk, count, missing = match.groups()
+    label = '微信 SDK 窗口复查' if sdk else '微信窗口检查'
+    result = '全部匹配' if missing == '0' else f'仍缺 {missing} 个'
+    return f'{label}：共 {count} 个，{result}'
+
+
 def readable(line):
+    line = WINDOW_CHECK.sub(_window_check, line)
     for before, after in REPLACEMENTS:
         line = line.replace(before, after)
     return line.rstrip()
 
 
 def abnormal(line):
+    check = WINDOW_CHECK.search(line)
+    if check and check[3] != '0':
+        return True
     return any(s in line for s in (' ERROR ', ' WARNING ', 'failed', 'status=unknown',
                                    'disconnected', 'Media unavailable'))
 
@@ -56,22 +79,26 @@ def log_text(text, keyword='', errors_only=False, raw=False):
 
 def recent_activity(text):
     tasks = {}
-    for line in text.splitlines():
+    sources = {}
+    for index, line in enumerate(text.splitlines()):
+        body = re.sub(r'^\S+ \S+ \w+ ', '', line)
+        if body.startswith(('WeChat SDK window ', 'WeChat window ')):
+            # Window events have no message ID. A finished turn is not proof of a match.
+            tasks[index] = f'{line[:19]}  |  个人微信\n{readable(body)}'
+            continue
         match = re.search(r'\bid=([^\s]+)', line)
         if not match:
             continue
         task = match[1]
         source_match = re.search(r' source=("(?:[^"\\]|\\.)*")', line)
-        source = tasks.get(task, ('', '来源未记录', ''))[1]
         if source_match:
             try:
-                source = json.loads(source_match[1])
+                sources[task] = json.loads(source_match[1])
             except ValueError:
                 pass
-        body = re.sub(r'^\S+ \S+ \w+ ', '', line)
         body = re.sub(r' source="(?:[^"\\]|\\.)*"', '', body)
         body = re.sub(r'\bid=[^\s]+ ?', '', body)
         tasks.pop(task, None)
-        tasks[task] = (line[:19], source, readable(body))
-    return '\n\n'.join(f'{time}  |  {source}  |  任务 {task}\n{body}'
-        for task, (time, source, body) in list(tasks.items())[-12:][::-1]) or '暂无处理记录'
+        source = sources.get(task, '来源未记录')
+        tasks[task] = f'{line[:19]}  |  {source}  |  任务 {task}\n{readable(body)}'
+    return '\n\n'.join(list(tasks.values())[-12:][::-1]) or '暂无处理记录'
