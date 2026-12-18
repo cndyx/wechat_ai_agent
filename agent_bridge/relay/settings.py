@@ -26,6 +26,13 @@ class Source:
     ilink_account: str = ""
     reply_to: str = ""
 
+    @property
+    def ilink_name(self) -> str:
+        label = self.label.strip()
+        if self.conversation.startswith('ilink:') and label.endswith(' iLink'):
+            return label.removesuffix(' iLink').strip()
+        return ''
+
 
 @dataclass(frozen=True)
 class BotSettings:
@@ -107,10 +114,20 @@ class Settings:
     accounts_file: Path | None = None
     discover_groups: bool = True
     added_prompts: AddedPrompts = AddedPrompts()
-    general_instructions: str = '你是通过微信与用户交流的Codex助手，帮助用户解答问题、处理任务。\n省略客套、复述和无关说明。'
+    general_instructions: str = '你是通过微信与用户交流的助手，帮助用户解答问题、处理任务。\n省略客套、复述和无关说明。'
 
     group_prefix: str = "/ai"
     codex_project_id: str | None = None
+    backend: str = 'codex'
+    opencode_model: str | None = None
+
+    @property
+    def backend_name(self):
+        return 'OpenCode' if self.backend == 'opencode' else 'Codex'
+
+    @property
+    def active_model(self):
+        return self.opencode_model if self.backend == 'opencode' else self.model
 
     def default_for(self, conversation: str) -> str:
         return self.instructions if conversation.endswith('@chatroom') or conversation == 'daily-briefing' else self.private_instructions
@@ -145,9 +162,16 @@ def load(path: str | Path, *, validate_credentials: bool = True) -> Settings:
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or raw.get("personal_wechat_send") is not False:
         raise ValueError("personal_wechat_send must explicitly be false")
-    allowed = {"personal_wechat_send", "account", "state_dir", "working_directory", "sources", "model", "instructions", "timeout", "aibot", "daily_briefing", "ilink", "private_instructions", "accounts_file", "discover_groups", "added_prompts", "general_instructions", "group_prefix", "codex_project_id"}
+    allowed = {"personal_wechat_send", "account", "state_dir", "working_directory", "sources", "model", "instructions", "timeout", "aibot", "daily_briefing", "ilink", "private_instructions", "accounts_file", "discover_groups", "added_prompts", "general_instructions", "group_prefix", "codex_project_id", "backend", "opencode_model"}
     if set(raw) - allowed:
         raise ValueError("Unknown relay configuration keys")
+    backend = raw.get('backend', 'codex')
+    if backend not in ('codex', 'opencode'):
+        raise ValueError('backend 必须为 codex 或 opencode')
+    opencode_model = raw.get('opencode_model')
+    if opencode_model is not None:
+        if not isinstance(opencode_model, str) or not re.fullmatch(r'[^/\s#]+/[^#\s]+(?:#[^#\s]+)?', opencode_model):
+            raise ValueError('OpenCode 模型格式为 provider/model 或 provider/model#variant')
     project_id = raw.get("codex_project_id")
     if project_id is not None and (not isinstance(project_id, str) or not project_id.strip()):
         raise ValueError("codex_project_id must be a non-empty project ID")
@@ -266,7 +290,8 @@ def load(path: str | Path, *, validate_credentials: bool = True) -> Settings:
                     (path.parent / raw['accounts_file']).resolve() if raw.get('accounts_file') else None,
                     raw.get('discover_groups', True), AddedPrompts(**added),
                     raw.get('general_instructions', Settings.general_instructions), group_prefix,
-                    codex_project_id=project_id.strip() if project_id else None)
+                    codex_project_id=project_id.strip() if project_id else None,
+                    backend=backend, opencode_model=opencode_model)
 
 
 def check_source_update(current: Settings, updated: Settings) -> None:

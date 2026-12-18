@@ -22,6 +22,18 @@ def test_codex_sdk_exports_expected_security_options() -> None:
     assert options["approval_mode"].value == "deny_all"
 
 
+async def test_bridge_codex_defaults_disable_questions_and_local_memories():
+    adapter = CodexAdapter()
+    client = await adapter._get_client()
+    try:
+        overrides = dict(kv.split("=", 1) for kv in client._client._sync.config.config_overrides)
+        assert overrides["features.default_mode_request_user_input"] == "false"
+        assert overrides["memories.use_memories"] == "false"
+        assert overrides["memories.generate_memories"] == "false"
+    finally:
+        await adapter.close()
+
+
 @pytest.mark.parametrize("project_id", [None, "test-project"])
 async def test_codex_thread_project_preserves_start_options(monkeypatch, tmp_path, project_id):
     from unittest.mock import AsyncMock

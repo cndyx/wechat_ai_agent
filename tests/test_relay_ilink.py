@@ -1,11 +1,13 @@
 import asyncio
 import base64
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 
+from agent_bridge import __version__
 from agent_bridge.relay.ilink import ILinkClient, checked_base
 from agent_bridge.relay.history import MessageHistory
 from agent_bridge.relay.settings import Source
@@ -19,6 +21,7 @@ async def test_poll_filters_source_and_self_deduplicates_and_saves_cursor(tmp_pa
     def response(req):
         nonlocal count
         assert req.headers['Authorization'] == 'Bearer secret-token'
+        assert json.loads(req.content)['base_info']['channel_version'] == f'agent-bridge/{__version__}'
         count += 1
         if count > 1: raise asyncio.CancelledError()
         return httpx.Response(200, json={'ret': 0, 'get_updates_buf': 'cursor',
@@ -304,12 +307,65 @@ async def test_file_decrypt_preserves_display_name_without_path_traversal(tmp_pa
     result = await client.message_data(dict(from_user_id='peer', context_token='context', item_list=[
         {'type': 4, 'file_item': {'file_name': '../../report.txt', 'media': {
             'aes_key': base64.b64encode(key).decode(), 'encrypt_query_param': 'param'}}}]), 'event')
-    from pathlib import Path
     path = Path(result['attachments'][0]['path'])
     assert path.is_relative_to(tmp_path) and path.read_bytes() == b'file body'
     assert result['attachments'][0]['name'] == 'report.txt'
     assert result['has_text'] is False
     await client.close()
+
+
+@pytest.mark.parametrize('extra', [0, 1, 16])
+async def test_streamed_attachment_limit_excludes_padding(tmp_path, monkeypatch, extra):
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from cryptography.hazmat.primitives.padding import PKCS7
+    from agent_bridge.relay import ilink
+
+    assert ilink.MAX_ATTACHMENT_MIB == 500
+    monkeypatch.setattr(ilink, 'MAX_ATTACHMENT_MIB', 1)
+    body = b'x' * (1024 * 1024 + extra)
+    key = b'a' * 16
+    pad = PKCS7(128).padder()
+    enc = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    data = enc.update(pad.update(body) + pad.finalize()) + enc.finalize()
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for start in range(0, len(data), 65537):
+                yield data[start:start + 65537]
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, stream=Stream()))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = ILinkClient(tmp_path, CREDS, http)
+        item = dict(type=4, file_item=dict(file_name='drawing.zip', aeskey=key.hex(),
+                                           media=dict(encrypt_query_param='param')))
+        result = await client.message_data(dict(from_user_id='peer', context_token='context',
+                                                item_list=[item]), 'event')
+    directory = tmp_path / 'media' / 'event'
+    if extra:
+        assert not result['attachments'] and '超过 1 MiB' in result['content']
+        assert not list(directory.iterdir())
+    else:
+        path = Path(result['attachments'][0]['path'])
+        assert path.read_bytes() == body and list(directory.iterdir()) == [path]
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'truncated'])
+async def test_incomplete_download_discards_partial_file(tmp_path, failure):
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'x' * (256 * 1024 + 1)
+            if failure == 'timeout':
+                raise httpx.ReadTimeout('timeout')
+
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, stream=Stream()))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = ILinkClient(tmp_path, CREDS, http)
+        item = dict(type=4, file_item=dict(file_name='drawing.zip', aeskey='ab' * 16,
+                                           media=dict(encrypt_query_param='param')))
+        result = await client.message_data(dict(from_user_id='peer', context_token='context',
+                                                item_list=[item]), 'event')
+    assert not result['attachments'] and not list((tmp_path / 'media' / 'event').iterdir())
+    assert ('下载超时' if failure == 'timeout' else '解密失败') in result['content']
 
 
 @pytest.mark.parametrize('url', ['http://ilinkai.weixin.qq.com', 'https://evil.test',

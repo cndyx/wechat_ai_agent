@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from agent_bridge.relay.cc import split_copies, named_targets
+from agent_bridge.relay.cc import split_copies, named_targets, source_hint
 from agent_bridge.relay.ilink import ILinkClient
 from agent_bridge.relay.log_view import log_text
 from agent_bridge.relay.settings import Source
@@ -15,9 +15,15 @@ from agent_bridge.models import ProviderRun
 from tests.helpers import CREDS, event
 
 
+def test_opencode_source_hint():
+    quote = CC_NOTICE + '来源：测试来源\n源对话 ID：ses_abc123\n\n通知正文'
+    assert 'opencode session export --standalone ses_abc123 ' in source_hint(quote)
+    assert not source_hint(quote.replace('ses_abc123', 'ses_abc123 & other'))
+
+
 def setup_target(service):
     target = 'ilink:second:peer'
-    service.sources[target] = Source(target, '李四 iLink 微信', ilink_account='second')
+    service.sources[target] = Source(target, '李四 iLink', ilink_account='second')
     service.ilinks['second'] = SimpleNamespace(send=AsyncMock(return_value=('sent', None)))
     return service.ilinks['second'].send
 
@@ -73,7 +79,7 @@ async def test_copy_rejection_preserves_codes_and_keeps_detail_local(service, tm
 
 async def test_ambiguous_name_and_no_retry(service):
     send = setup_target(service)
-    service.sources['ilink:other'] = Source('ilink:other', '李四 iLink 微信')
+    service.sources['ilink:other'] = Source('ilink:other', '李四 iLink')
     assert await service.send_model_reply('[[CC:李四]]正文[[/CC]]', '', 'a', 'wxid_test', {}) == 'failed'
     send.assert_not_awaited()
     del service.sources['ilink:other']
@@ -81,6 +87,14 @@ async def test_ambiguous_name_and_no_retry(service):
     assert await service.send_model_reply('[[CC:李四]]正文[[/CC]]', '', 'b', 'wxid_test', {}) == 'unknown'
     send.assert_awaited_once()
     assert '发送结果未确认' in service.bot.calls[-1][1]
+
+
+def test_short_ilink_label_as_copy_target(service):
+    service.sources['ilink:short'] = Source('ilink:short', '李四 iLink')
+    service.sources['ilink:auto'] = Source('ilink:auto', 'iLink 微信 2')
+    service.sources['ilink:legacy'] = Source('ilink:legacy', '李四 iLink 微信')
+    service.sources['ilink:other'] = Source('ilink:other', '其他')
+    assert named_targets(service.accounts, service.sources) == {'李四': {'ilink:short'}}
 
 
 def test_accounts_and_bound_private_use_exact_name(service):
@@ -155,7 +169,7 @@ async def test_copy_id_only_reaches_private_batch_with_original_thread(service, 
     path = rollouts / f'rollout-2026-12-15T15-17-24-{original_id}.jsonl'
     path.write_text('unrelated-private-text', encoding='utf-8')
     setup_target(service)
-    service.sources[sender] = Source(sender, '甲 iLink 微信')
+    service.sources[sender] = Source(sender, '甲 iLink')
     service.sessions.bind(sender, original_id)
     service.sessions.bind(recipient, 'receiver-thread')
     service.accounts.read = lambda: [dict(name='甲', ilink_conversation=sender)]

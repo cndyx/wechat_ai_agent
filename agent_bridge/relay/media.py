@@ -14,23 +14,37 @@ from agent_bridge.models import Attachment
 log = logging.getLogger(__name__)
 
 
-def store_attachment(directory, index, plain, kind, filename):
-    """Use only a generated name on disk, with the original file name for display."""
-    if not plain or len(plain) > 30 * 1024 * 1024:
+class AttachmentTooLarge(ValueError):
+    pass
+
+
+def store_attachment(directory, index, plain, kind, filename, *, limit_mib=30):
+    """Store bytes or move a decrypted temporary file, using a generated name on disk."""
+    staged = isinstance(plain, Path)
+    size = plain.stat().st_size if staged else len(plain)
+    if not size:
         raise ValueError('Invalid attachment size')
+    if size > limit_mib * 1024 * 1024:
+        raise AttachmentTooLarge(f'Attachment exceeds {limit_mib} MiB')
     directory.mkdir(parents=True, exist_ok=True)
     if kind == 'image':
         from PIL import Image
         path = directory / f'{index}.png'
-        with Image.open(io.BytesIO(plain)) as image:
-            image.save(path, 'PNG')
+        output = plain.with_suffix('.png') if staged else path
+        with Image.open(plain if staged else io.BytesIO(plain)) as image:
+            image.save(output, 'PNG')
+        if staged:
+            output.replace(path)
         name = path.name
     else:
         name = str(filename or 'file').replace('\\', '/').rsplit('/', 1)[-1]
         suffix = Path(name).suffix
         if len(suffix) > 12 or not suffix[1:].isalnum(): suffix = '.bin'
         path = directory / (str(index) + suffix)
-        path.write_bytes(plain)
+        if staged:
+            plain.replace(path)
+        else:
+            path.write_bytes(plain)
     return dict(kind=kind, name=name, path=str(path.resolve()))
 
 

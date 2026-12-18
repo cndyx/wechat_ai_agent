@@ -14,9 +14,8 @@ from pathlib import Path
 from textwrap import indent
 from uuid import uuid4
 
-from agent_bridge.agents.codex import CodexAdapter, CodexAdapterSettings
+from .backend import make_adapter, reply_text, reset_backend
 from agent_bridge.models import AgentContext, AgentRequest, ConversationType, NativeSession, UnifiedMessage, Attachment
-from agent_bridge.parsers.codex import CodexParser
 
 from .settings import Settings, Source, WELCOME_PROMPT
 from .sessions import Sessions
@@ -94,9 +93,8 @@ def accept(raw: dict, sources: dict[str, Source], self_id: str, account: str):
 class Service:
     def __init__(self, settings: Settings, sessions: Sessions, adapter=None, sender=None):
         self.settings, self.sessions = settings, sessions
-        self.adapter = adapter or CodexAdapter(CodexAdapterSettings(
-            model=settings.model, sandbox="full-access", approval_mode="never",
-            base_instructions=settings.prompt_for('daily-briefing'), project_id=settings.codex_project_id))
+        self.adapter = adapter or make_adapter(settings, settings.prompt_for('daily-briefing'))
+        self.server = getattr(self.adapter, 'server', None)
         self.bot = None
         self.ilinks = {}
         self.ilink_tasks = []
@@ -124,6 +122,7 @@ class Service:
         self.history = None
         self.daily = None
         self.source_adapters = {}
+        self.renamed_ilinks = set()
         self.injected_adapter = adapter
         self.active_task = None
         self.active_user = None
@@ -157,9 +156,7 @@ class Service:
                 identity = self.identity_for(user)
                 instructions += ('\n\n【Bridge 会话信息】\n会话所属人：' + identity.get('姓名', '未登记姓名')
                     + '\n渠道：' + identity['渠道'] + '\n渠道标识：' + identity['渠道标识'])
-            self.source_adapters[user] = CodexAdapter(CodexAdapterSettings(
-                model=self.settings.model, sandbox='full-access', approval_mode='never',
-                base_instructions=instructions, project_id=self.settings.codex_project_id))
+            self.source_adapters[user] = make_adapter(self.settings, instructions, server=self.server, title=source.label)
         return self.source_adapters[user]
 
     def identity_for(self, user, display_name=''):
@@ -167,6 +164,8 @@ class Service:
         if user.startswith('ilink:') and '姓名' not in identity:
             names = {self.accounts.identity(wxid).get('姓名') for wxid, source in self.sources.items()
                      if wxid.startswith('wxid_') and source.reply_to == user} - {None}
+            if not names and user in self.sources and self.sources[user].ilink_name:
+                names.add(self.sources[user].ilink_name)
             if len(names) == 1:
                 identity.pop('显示名', None)
                 identity['姓名'] = names.pop()
@@ -416,7 +415,7 @@ class Service:
     def attachment_lines(attachments, text_only):
         for item in attachments:
             if item.kind == 'image' and not text_only:
-                continue  # Codex receives the image directly.
+                continue  # Images are attached directly.
             kind = '图片' if item.kind == 'image' else '文件'
             name = ' '.join((item.name or Path(item.path).name).splitlines())
             yield f'[已接收{kind}：{name} | {item.path}]'
@@ -893,6 +892,12 @@ class Service:
                     if client is not None:
                         prefix = 'ilink:' if account == 'default' else 'ilink:' + account + ':'
                         typing_task = asyncio.create_task(typing(client, user.removeprefix(prefix), data.get('context_token')))
+                # Rebuild the owner prompt between turns, keeping the same conversation.
+                if user in self.renamed_ilinks:
+                    self.renamed_ilinks.remove(user)
+                    previous = self.source_adapters.pop(user, None)
+                    if previous:
+                        await previous.close()
                 adapter = self.adapter_for(user)
                 native_id = self.sessions.get(user)
                 if source.session_id and native_id and native_id != source.session_id:
@@ -903,8 +908,8 @@ class Service:
                 if followup and native_id != data['native_id']:
                     raise RuntimeError('Source session changed before followup')
                 if native_id:
-                    native = NativeSession(user, user, "codex", native_id,
-                        str(self.settings.working_directory), model=self.settings.model)
+                    native = NativeSession(user, user, self.settings.backend, native_id,
+                        str(self.settings.working_directory), model=self.settings.active_model)
                 else:
                     if self.inflight_native.get(user):
                         await adapter.archive_session(self.inflight_native[user])
@@ -942,7 +947,7 @@ class Service:
                     f"来源：{source.label}\n任务：{event_id[:12]}\n正在处理中：\n", event_id, user, data, source, progress=True))
                 try:
                     kwargs = {'on_progress': progress.update} if interactive else {}
-                    if interactive and isinstance(adapter, CodexAdapter):
+                    if interactive and getattr(adapter, 'supports_user_input', False):
                         kwargs['on_user_input'] = lambda params: self.request_input(params, event_id, user, data, source)
                     if not welcome and hasattr(adapter, 'steer'):
                         self.live_requests[user] = dict(adapter=adapter, event_id=event_id, data=data)
@@ -954,7 +959,7 @@ class Service:
                         if waiter and waiter['owner'] is asyncio.current_task():
                             waiter['future'].cancel()
                             self.input_waiters.pop(user, None)
-                    self.health.request_errors.discard("Codex 请求异常（恢复待确认）：" + user)
+                    self.health.request_errors.discard(self.settings.backend_name + " 请求异常（恢复待确认）：" + user)
                 finally:
                     await progress.close()
                 # An empty thread may not have a resumable rollout yet.
@@ -971,7 +976,7 @@ class Service:
                 if data.get('origin') == 'ilink':
                     images = generated_images(result, self.settings.state_dir / 'ilink' / 'generated')
                 text = ((getattr(result.final_result, 'final_response', None) or '') if images
-                        else CodexParser().parse_final(result).text)
+                        else reply_text(result))
                 self.record('reply', event_id=event_id, conversation=user,
                     label=source.label, content=text, session_id=native.native_session_id, images=images)
                 if text.strip() == NO_REPLY:
@@ -984,7 +989,7 @@ class Service:
             log.error("Reply failed: id=%s type=%s; resubmit manually", event_id[:12], reason)
             self.record('error', event_id=event_id, conversation=user, reason=reason)
             if isinstance(exc, (ConnectionError, OSError, TimeoutError)):
-                self.health.request_errors.add("Codex 请求异常（恢复待确认）：" + user)
+                self.health.request_errors.add(self.settings.backend_name + " 请求异常（恢复待确认）：" + user)
             if help_pending:
                 # The usage tip is still useful when the model cannot greet the user.
                 await self.send_welcome('', event_id, user, data, source)
@@ -1143,7 +1148,7 @@ class Service:
         try:
             log.info('Daily briefing started')
             event_id, text = await self.daily.generate()
-            self.health.request_errors.discard("Codex 每日简报请求异常（恢复待确认）")
+            self.health.request_errors.discard(self.settings.backend_name + " 每日简报请求异常（恢复待确认）")
             header = f"每日简报\n任务：{event_id}\n"
             self.daily.start_delivery()
             status = await self.send_model_reply(text, header, event_id, 'daily-briefing', {})
@@ -1154,7 +1159,7 @@ class Service:
                 self.daily.delivered('unknown')
             log.error('Daily briefing failed: type=%s; retry manually', type(exc).__name__)
             if isinstance(exc, (ConnectionError, OSError, TimeoutError)):
-                self.health.request_errors.add('Codex 每日简报请求异常（恢复待确认）')
+                self.health.request_errors.add(self.settings.backend_name + ' 每日简报请求异常（恢复待确认）')
 
     async def restore_bound_sessions(self):
         # Resume through the same client that will handle requests and /new.
@@ -1169,8 +1174,8 @@ class Service:
             async with limit:
                 try:
                     adapter = self.daily.adapter if user == 'daily-briefing' else self.adapter_for(user)
-                    native = NativeSession(user, user, 'codex', native_id,
-                                           str(self.settings.working_directory), model=self.settings.model)
+                    native = NativeSession(user, user, self.settings.backend, native_id,
+                                           str(self.settings.working_directory), model=self.settings.active_model)
                     await asyncio.wait_for(adapter.resume_session(native, unarchive=False), 20)
                 except Exception as exc:
                     reason = 'active writer' if 'active writer' in str(exc).lower() else type(exc).__name__
@@ -1240,6 +1245,8 @@ class Service:
         resolved = resolve_sources(db, updated.sources)
         added = set(resolved) - set(self.sources)
         for user, source in resolved.items():
+            if user in self.source_adapters and self.sources[user].ilink_name != source.ilink_name:
+                self.renamed_ilinks.add(user)
             self.sources[user] = source
             if user not in added:
                 continue
@@ -1285,6 +1292,7 @@ class Service:
             info = db.get_self_info()
             self.self_id = info["username"]
             self.self_nickname = " ".join((info.get("nick_name") or "").split())
+            self.settings = await reset_backend(self.settings, self.sessions)
             self.sources = resolve_sources(db, tuple(s for s in self.settings.sources
                 if s.ilink_account or self.settings.ilink or not s.conversation.startswith('ilink:')))
             from .management import save_source
@@ -1294,10 +1302,10 @@ class Service:
                     save_source(self, Source(wxid, person['name']))
             await self.reconcile_sessions()
             self.history = MessageHistory(self.settings.state_dir / 'messages.jsonl', self.settings.account)
-            self.record('service_start', sources=[{'conversation': u, 'label': s.label} for u, s in self.sources.items()])
+            self.record('service_start', backend=self.settings.backend, sources=[{'conversation': u, 'label': s.label} for u, s in self.sources.items()])
             if self.settings.daily_briefing:
                 from .daily import DailyBriefing
-                self.daily = DailyBriefing(self.settings, progress_sender=lambda text, run_id:
+                self.daily = DailyBriefing(self.settings, server=self.server, progress_sender=lambda text, run_id:
                     self.deliver(text, f'每日简报助手\n任务：{run_id[:12]}\n正在处理中：\n', run_id, record_kind='progress'))
                 self.daily.initialize(self.history.header['recorded_at'])
             await self.restore_bound_sessions()
@@ -1320,7 +1328,7 @@ class Service:
             if self.bot and self.settings.discover_groups:
                 from .management import discover
                 self.discovery_task = asyncio.create_task(discover(self, db))
-            log.info("Relay ready: sources=%d personal_wechat_sender=absent sandbox=full-access approval=never", len(self.sources))
+            log.info("Relay ready: sources=%d personal_wechat_sender=absent backend=%s", len(self.sources), self.settings.backend)
             while True:
                 event = await self.next_event()
                 self.dispatch(event)

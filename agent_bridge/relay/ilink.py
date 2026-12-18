@@ -10,17 +10,21 @@ import logging
 from pathlib import Path
 import secrets
 import re
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit, urlencode
 
 import httpx
 
+from agent_bridge import __version__
 from .history import write_json
+from .media import AttachmentTooLarge, store_attachment
 
 log = logging.getLogger(__name__)
 BASE_URL = 'https://ilinkai.weixin.qq.com'
 CDN_URL = 'https://novac2c.cdn.weixin.qq.com/c2c/download'
 ENTROPY = b'AgentBridge/ilink/v1'
 REFERENCE_LIMIT = 512
+MAX_ATTACHMENT_MIB = 500
 
 
 class ILinkRejected(ConnectionError):
@@ -214,7 +218,7 @@ class ILinkClient:
             'X-WECHAT-UIN': base64.b64encode(str(secrets.randbits(32)).encode()).decode()}
         try:
             response = await self.client.post(self.base + '/ilink/bot/' + endpoint,
-                json={**body, 'base_info': {'channel_version': 'agent-bridge/1.0'}}, headers=headers, timeout=timeout)
+                json={**body, 'base_info': {'channel_version': f'agent-bridge/{__version__}'}}, headers=headers, timeout=timeout)
         except httpx.RequestError as exc:
             if endpoint in ('sendmessage', 'getuploadurl'):
                 log.warning('iLink request failed: account=%s endpoint=%s type=%s',
@@ -322,7 +326,15 @@ class ILinkClient:
                     attachments.append(attachment)
                 except Exception as exc:
                     log.warning('iLink attachment unavailable: type=%s', type(exc).__name__)
-                    lines.append('[图片/文件：下载或解密失败，未读取内容]')
+                    if isinstance(exc, AttachmentTooLarge):
+                        reason = f'超过 {MAX_ATTACHMENT_MIB} MiB 上限'
+                    elif isinstance(exc, httpx.TimeoutException):
+                        reason = '下载超时'
+                    elif isinstance(exc, httpx.HTTPError):
+                        reason = '下载失败'
+                    else:
+                        reason = '下载或解密失败'
+                    lines.append(f'[图片/文件：{reason}，未读取内容]')
             else:
                 lines.append('[不支持的 iLink 附件：未读取内容]')
             quote = item.get('ref_msg') or {}
@@ -351,21 +363,29 @@ class ILinkClient:
             key = bytes.fromhex(key.decode())
         if len(key) != 16:
             raise ValueError('Invalid media key')
-        chunks, size = [], 0
-        async with self.client.stream('GET', CDN_URL, params={'encrypted_query_param': media['encrypt_query_param']}) as response:
-            response.raise_for_status()
-            async for chunk in response.aiter_bytes():
-                size += len(chunk)
-                if size > 30 * 1024 * 1024:
-                    raise ValueError('Attachment exceeds 30 MiB')
-                chunks.append(chunk)
+        directory = self.root / 'media' / event_id
+        directory.mkdir(parents=True, exist_ok=True)
         decryptor = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
-        padded = decryptor.update(b''.join(chunks)) + decryptor.finalize()
         unpadder = PKCS7(128).unpadder()
-        plain = unpadder.update(padded) + unpadder.finalize()
-        from .media import store_attachment
-        return store_attachment(self.root / 'media' / event_id, index, plain,
-                                'image' if item['type'] == 2 else 'file', value.get('file_name'))
+        # PKCS7 adds a full AES block at the limit. Check the exact plaintext size on save.
+        max_encrypted = MAX_ATTACHMENT_MIB * 1024 * 1024 + 16
+        params = {'encrypted_query_param': media['encrypt_query_param']}
+        with TemporaryDirectory(dir=directory) as temp:
+            plain = Path(temp) / 'content'
+            async with self.client.stream('GET', CDN_URL, params=params) as response:
+                response.raise_for_status()
+                if int(response.headers.get('content-length', 0)) > max_encrypted:
+                    raise AttachmentTooLarge()
+                size = 0
+                with plain.open('wb') as output:
+                    async for chunk in response.aiter_bytes(chunk_size=256 * 1024):
+                        size += len(chunk)
+                        if size > max_encrypted:
+                            raise AttachmentTooLarge()
+                        output.write(unpadder.update(decryptor.update(chunk)))
+                    output.write(unpadder.update(decryptor.finalize()) + unpadder.finalize())
+            return store_attachment(directory, index, plain, 'image' if item['type'] == 2 else 'file',
+                                    value.get('file_name'), limit_mib=MAX_ATTACHMENT_MIB)
 
     async def send(self, peer, text, context_token=None):
         try:

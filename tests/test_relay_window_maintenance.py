@@ -1,9 +1,11 @@
 import asyncio
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 from agent_bridge.relay import window_maintenance as maintenance
+from agent_bridge.relay.sessions import Sessions
 from agent_bridge.relay.settings import Source
 from agent_bridge.relay.wechat_windows import PENDING
 from tests.helpers import Adapter
@@ -82,6 +84,22 @@ async def test_only_remaining_images_use_private_thread_and_reuse_it(service, mo
     assert adapter.calls[-1][0].native_session_id == native.native_session_id
     assert not service.sessions.bindings and not service.bot.calls and not service.adapter.calls
     await restarted.close()
+
+
+async def test_opencode_window_maintenance_uses_configured_model_and_shared_server(service, monkeypatch):
+    settings = replace(service.settings, backend='opencode', opencode_model='example/model')
+    sessions = Sessions(settings.state_dir / 'wechat-window-session.json', settings.account)
+    sessions.bind(maintenance.THREAD, 'ses_window')
+    adapter, server = Adapter(), object()
+    factory = Mock(return_value=adapter)
+    monkeypatch.setattr(maintenance, 'make_adapter', factory)
+
+    monitor = maintenance.WindowMaintenance(settings, server=server)
+    assert factory.call_args.kwargs['server'] is server
+    await monitor.repair(TARGETS)
+    native, request = adapter.calls[0]
+    assert (native.provider, native.model, native.native_session_id) == ('opencode', 'example/model', 'ses_window')
+    assert maintenance.SKILL in request.prompt
 
 
 async def test_images_during_repair_are_serialized_and_deduplicated(service, monkeypatch):

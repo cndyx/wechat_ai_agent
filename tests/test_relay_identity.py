@@ -61,15 +61,61 @@ async def test_ordinary_private_body_does_not_repeat_identity(service, known_acc
     assert request.context.incoming.sender_id == sender
 
 
-def test_unknown_identity_uses_display_name_and_explicit_binding_only(service, known_accounts):
+def test_ilink_owner_falls_back_to_admin_label(service, known_accounts):
     assert service.accounts.identity('wecom:visitor', '现场访客') == {
         '渠道': '企业微信', '渠道标识': 'visitor', '显示名': '现场访客'}
     target = 'ilink:legacy:peer'
-    service.sources[target] = Source(target, '张三 iLink 微信')
-    assert service.identity_for(target) == {'渠道': 'iLink 微信', '渠道标识': target}
+    service.sources[target] = Source(target, '王五 iLink')
+    assert service.identity_for(target, '微信昵称') == {'渠道': 'iLink 微信', '渠道标识': target, '姓名': '王五'}
+    service.injected_adapter = None
+    assert '会话所属人：王五\n' in service.adapter_for(target).settings.base_instructions
     service.sources['wxid_test'] = replace(service.sources['wxid_test'], reply_to=target)
     assert service.identity_for(target)['姓名'] == '张三'
     assert service.identity_for('ilink:second:peer')['姓名'] == '李四'
+
+
+@pytest.mark.parametrize('label', ['iLink 微信', 'iLink 微信 2', '王五 iLink 微信', '王五'])
+def test_ilink_owner_requires_configured_name_suffix(service, label):
+    user = 'ilink:first:peer'
+    service.sources[user] = Source(user, label)
+    assert '姓名' not in service.identity_for(user, '微信昵称')
+
+
+def test_ilink_label_does_not_grant_admin(service, monkeypatch):
+    from agent_bridge.relay.management import is_admin
+    monkeypatch.setattr(service.accounts, 'read', lambda: [dict(name='王五', bridge_admin=True)])
+    user = 'ilink:first:peer'
+    service.sources[user] = Source(user, '王五 iLink')
+    assert service.identity_for(user)['姓名'] == '王五'
+    assert not is_admin(service, user, dict(origin='ilink'))
+
+
+async def test_ilink_rename_refreshes_prompt_before_next_turn(service, config, monkeypatch):
+    from agent_bridge.relay.settings import load
+    path, raw_config = config
+    user = 'ilink:first:peer'
+    raw_config['sources'].append(dict(conversation=user, label='iLink 微信 2', ilink_account='first'))
+    path.write_text(yaml.safe_dump(raw_config), encoding='utf-8')
+    service.settings = load(path)
+    service.sources = {s.conversation: s for s in service.settings.sources}
+    service.injected_adapter = None
+    service.sessions.bind(user, 'keep-thread')
+    old = service.adapter_for(user)
+    old.close = AsyncMock()
+    service.start_ilinks = AsyncMock()
+    service.send_reply = AsyncMock(return_value='sent')
+    raw_config['sources'][-1]['label'] = '王五 iLink'
+    path.write_text(yaml.safe_dump(raw_config), encoding='utf-8')
+    await service.reload_sources(None)
+    old.close.assert_not_awaited()
+
+    async def run(adapter, native, request, **kwargs):
+        return await service.adapter.run(native, request)
+    monkeypatch.setattr(type(old), 'run', run)
+    await service.handle(('msg', user, dict(kind='文本', origin='ilink', sender='peer', content='我的电脑')))
+    old.close.assert_awaited_once()
+    assert '会话所属人：王五\n' in service.adapter_for(user).settings.base_instructions
+    assert service.adapter.calls[0][0].native_session_id == 'keep-thread'
 
 
 async def test_group_background_and_request_keep_each_actual_sender(service, known_accounts):

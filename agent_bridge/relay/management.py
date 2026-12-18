@@ -199,7 +199,7 @@ async def command(service, event):
             return
         elif name == '/status':
             result = ('监听运行中；正在处理：' + (service.active_user or '无')) if not source else (
-                f'来源：{source.label}\n来源ID：{user}\nCodex：{service.sessions.get(user) or source.session_id or "尚未创建"}\n'
+                f'来源：{source.label}\n来源ID：{user}\n{service.settings.backend_name}：{service.sessions.get(user) or source.session_id or "尚未创建"}\n'
                 f'提示词：{"独立" if source.instructions.strip() else "群聊默认" if user.endswith("@chatroom") else "私聊默认"}')
             if data.get('origin') == 'ilink':
                 bound = bound_personal_sources(service, user)

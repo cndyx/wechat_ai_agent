@@ -4,6 +4,11 @@ account: REPLACE_WITH_FULL_ACCOUNT_DIRECTORY
 state_dir: relay-data
 working_directory: agent-workspace
 
+# 后端可选 codex 或 opencode。切换后端会重置所有会话，切回来也从新会话开始。
+backend: codex
+# model 供 Codex 使用。OpenCode 可从 opencode models --standalone 选择，省略则沿用本机默认。
+# opencode_model: "provider/model"  # 可选变体格式为 provider/model#variant
+
 aibot:
   chat_id: REPLACE_WITH_BOUND_GROUP_CHAT_ID
   bot_id_env: WECOM_BOT_ID

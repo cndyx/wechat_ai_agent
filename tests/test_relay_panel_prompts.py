@@ -1,6 +1,9 @@
 """Offline UI contracts for the Bridge prompt browser."""
 
 from concurrent.futures import Future
+from unittest.mock import AsyncMock
+
+import yaml
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QComboBox, QInputDialog
@@ -182,3 +185,72 @@ def test_personal_role_editor_uses_the_same_ilink_as_preview(config, monkeypatch
         assert panel.role_preview().startswith('新的独立角色')
         panel.sources.item(0, 0).setText('group@chatroom')
         assert panel.sources.item(0, 4).flags() & Qt.ItemIsEditable
+
+
+def test_backend_model_choices_and_stale_catalog(config, monkeypatch):
+    with panel_window(config[0], monkeypatch) as panel:
+        panel.populate(dict(panel.form_data(), model='codex-a', opencode_model='provider/b'))
+        reads = []
+
+        def query(fn):
+            request = Future()
+            request.set_running_or_notify_cancel()
+            reads.append(request)
+            return request
+
+        monkeypatch.setattr(panel.assets, 'submit', query)
+        panel.nav_buttons['模型与角色'].click()
+        assert panel.backend.currentData() == 'codex' and not panel.dirty
+        panel.backend.setCurrentIndex(panel.backend.findData('opencode'))
+        assert panel.model.currentData() == 'provider/b'
+        panel.resize(940, 650)
+        panel.show()
+        QApplication.processEvents()
+        assert not panel.tabs.currentWidget().horizontalScrollBar().maximum()
+        assert '切换后端并保存时会重置所有会话' in panel.permissions.text()
+        reads[0].set_result(['codex-z'])
+        reads[1].set_result(['provider/c', 'provider/b'])
+        panel.poll()
+        assert panel.model.findData('codex-z') == -1
+        panel.model.setCurrentIndex(panel.model.findData('provider/c'))
+        panel.backend.setCurrentIndex(panel.backend.findData('codex'))
+        assert panel.model.currentData() == 'codex-a'
+        assert panel.form_data()['opencode_model'] == 'provider/c'
+        panel.backend.setCurrentIndex(panel.backend.findData('opencode'))
+        assert panel.model.currentData() == 'provider/c'
+        reads[-1].set_exception(RuntimeError('找不到 CLI'))
+        panel.poll()
+        assert 'OpenCode' in panel.notice.text()
+        assert panel.form_data()['model'] == 'codex-a'
+
+
+def test_backend_save_resets_session_ids_and_preserves_routes(config, monkeypatch):
+    path, raw = config
+    old = AsyncMock()
+    monkeypatch.setattr('agent_bridge.relay.backend.make_adapter', lambda settings: old)
+    monkeypatch.setattr('agent_bridge.agents.opencode_server.opencode_command', lambda: ['opencode'])
+    raw['sources'][0]['session_id'] = 'codex-thread'
+    path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding='utf-8')
+    with panel_window(path, monkeypatch) as panel:
+        before = panel.form_data()
+        panel.backend.setCurrentIndex(panel.backend.findData('opencode'))
+        assert 'session_id' not in panel.form_data()['sources'][0]
+        panel.backend.setCurrentIndex(panel.backend.findData('codex'))
+        assert not panel.dirty and panel.form_data() == before
+        panel.backend.setCurrentIndex(panel.backend.findData('opencode'))
+        monkeypatch.setattr(panel.control, 'processes', lambda: [])
+        panel.save()
+        panel.future.result(timeout=5)
+        panel.poll()
+        old.archive_session.assert_awaited_once_with('codex-thread')
+        assert panel.control.read()['backend'] == 'opencode'
+        assert 'session_id' not in panel.control.read()['sources'][0]
+        assert not panel.dirty and panel.sources.item(0, 3).text() == ''
+        assert panel.sources.horizontalHeaderItem(3).text() == 'OpenCode 会话 ID'
+        assert panel.session_actions[0].isVisible()
+        assert not any(action.isVisible() for action in panel.session_actions[1:])
+        state = dict(state='监听中', running=True, log='', view='')
+        panel.show_status(dict(state, backend='opencode', bindings={'wxid_test': 'ses_new'}))
+        panel.show_status(dict(state, backend='codex', bindings={'wxid_test': 'stale'}))
+        assert panel.sources.item(0, 3).text() == 'ses_new'
+        assert panel.form_data() == panel.control.read()

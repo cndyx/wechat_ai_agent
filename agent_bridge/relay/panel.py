@@ -222,7 +222,7 @@ class RelayPanel(PanelWindow):
             try:
                 form = self.form_data()
                 self.dirty = form != self.saved_form
-                self.prompt_changed = any(form[k] != self.saved_form[k] for k in ('model', 'added_prompts', *self.roles.editors))
+                self.prompt_changed = any(form[k] != self.saved_form[k] for k in ('backend', 'model', 'opencode_model', 'added_prompts', *self.roles.editors))
             except ValueError:
                 self.dirty = True
             self.filter_sources()
@@ -259,18 +259,18 @@ class RelayPanel(PanelWindow):
         paths.addWidget(cache)
         box.addLayout(paths)
         form = self.form()
-        self.workdir = self.action_field(form, 'Codex 工作目录', self.choose_workdir)
+        self.workdir = self.action_field(form, '工作目录', self.choose_workdir)
         self.state_dir = self.action_field(form, '数据目录', lambda: self.open_path(self.state_dir.text()), '打开')
         box.addLayout(form)
         box.addWidget(self.hint('关闭面板后服务继续运行。停止或重启会清空待处理的内存消息，请在空闲时操作。'))
 
     def build_sources(self):
         box = self.page('来源与会话')
-        self.section(box, '接入来源', '双击单元格编辑，右键复制 ID。灰色的消息出口 ID 和 Codex 会话 ID 由服务自动提供。\n'
+        self.section(box, '接入来源', '双击单元格编辑，右键复制 ID。灰色的消息出口 ID 和会话 ID 由服务自动提供。\n'
                      '消息入口 ID 标识消息来源。消息出口 ID 留空使用默认路由，个人微信私聊可填 iLink，群聊可填企微。\n'
                      '独立提示词留空使用默认角色，支持 <DP>、<DPG> 和 <GPT>。')
         toolbar = QHBoxLayout()
-        self.source_search = QLineEdit(); self.source_search.setPlaceholderText('搜索名称、消息入口 ID、消息出口 ID 或 Codex 会话 ID')
+        self.source_search = QLineEdit()
         self.source_search.setClearButtonEnabled(True); self.source_search.textChanged.connect(self.filter_sources)
         toolbar.addWidget(self.source_search, 1)
         self.source_count = self.hint(''); toolbar.addWidget(self.source_count)
@@ -278,7 +278,7 @@ class RelayPanel(PanelWindow):
         toolbar.addWidget(self.button('渠道接入', lambda: self.nav_buttons['渠道接入'].click()))
         box.addLayout(toolbar)
         self.sources = QTableWidget(0, 5)
-        self.sources.setHorizontalHeaderLabels(['消息入口 ID', '显示名称', '消息出口 ID', 'Codex 会话 ID', '独立提示词'])
+        self.sources.setHorizontalHeaderLabels(['消息入口 ID', '显示名称', '消息出口 ID', '会话 ID', '独立提示词'])
         self.sources.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
         self.sources.horizontalHeader().setStretchLastSection(True)
         self.sources.horizontalHeader().moveSection(1, 0)
@@ -306,13 +306,34 @@ class RelayPanel(PanelWindow):
             row.addWidget(button)
         self.session_button = QPushButton('会话操作'); menu = QMenu(self.session_button)
         self.session_actions = []
-        for label, action in (('重置 Codex 会话', self.reset_session), ('检查会话占用', lambda: self.session_access(False)), ('解除会话占用', lambda: self.session_access(True))):
+        for label, action in (('重置会话', self.reset_session), ('检查会话占用', lambda: self.session_access(False)), ('解除会话占用', lambda: self.session_access(True))):
             item = menu.addAction(label); item.triggered.connect(action); self.session_actions.append(item)
         self.session_button.setMenu(menu); row.addWidget(self.session_button)
         row.addStretch(); box.addLayout(row)
         form = self.form()
         self.accounts_file = self.action_field(form, '公司账号映射 YAML', self.edit_accounts, '编辑…')
         box.addLayout(form)
+
+    def set_session_backend(self):
+        self.session_engine = 'OpenCode' if self.raw.get('backend') == 'opencode' else 'Codex'
+        label = self.session_engine + ' 会话 ID'
+        self.sources.horizontalHeaderItem(3).setText(label)
+        self.source_search.setPlaceholderText('搜索名称、消息入口 ID、消息出口 ID 或 ' + label)
+        self.session_actions[0].setText('重置 ' + self.session_engine + ' 会话')
+        for action in self.session_actions[1:]:
+            action.setVisible(self.session_engine == 'Codex')
+        self.session_button.setToolTip('停止服务并保存配置后，可重置会话' +
+                                       ('或检查占用' if self.session_engine == 'Codex' else ''))
+        with QSignalBlocker(self.sources):
+            for row in range(self.sources.rowCount()):
+                self.set_session_cell(row, '')
+
+    def set_session_cell(self, row, value):
+        item = self.sources.item(row, 3)
+        item.setText(value)
+        item.setToolTip(value)
+        item.setData(Qt.UserRole, value)
+        item.setData(Qt.UserRole + 1, value)
 
     def refresh_avatars(self):
         if self.avatar_future is None:
@@ -495,29 +516,58 @@ class RelayPanel(PanelWindow):
 
     def build_agent(self):
         box = self.page('模型与角色')
-        row = self.section(box, '模型', '切换后请保存并重启。\n模型列表来自 Bridge 使用的 Codex CLI。'
-                           '任务持续执行至完成，需要中止时在对应会话发送 /new。')
+        row = self.section(box, '模型', '切换后请保存并重启。\n模型列表来自所选后端的本机 CLI。两个后端分别保留模型选择。')
+        self.backend = QComboBox()
+        self.backend.setAccessibleName('执行后端')
+        self.backend.addItem('Codex', 'codex')
+        self.backend.addItem('OpenCode', 'opencode')
+        self.backend.currentIndexChanged.connect(self.backend_changed)
+        row.insertWidget(2, self.backend)
         self.model = QComboBox()
-        self.model.setAccessibleName('Codex 模型')
-        self.model.setMinimumWidth(225)
-        self.model.currentIndexChanged.connect(self.changed)
-        row.insertWidget(2, self.model, 2)
+        self.model.setMinimumWidth(185)
+        self.model.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.model.currentIndexChanged.connect(self.model_changed)
+        row.insertWidget(3, self.model, 2)
         self.model_refresh = self.button('刷新列表', self.refresh_models)
         row.addWidget(self.model_refresh)
-        row.addWidget(self.button('Bridge 附加提示词', self.show_prompts))
+        row.addWidget(self.button('附加提示词', self.show_prompts))
         self.roles = PromptBrowser(self.changed, roles=True)
         for key, editor in self.roles.editors.items():
             setattr(self, key, editor)
         box.addWidget(self.roles, 1)
-        box.addWidget(self.hint('Codex 使用完全访问权限，执行操作无需审批。'))
+        self.permissions = self.hint('')
+        box.addWidget(self.permissions)
+
+    def backend_changed(self):
+        if self.model_future is not None:
+            self.model_future.cancel()
+            self.model_future = None
+        self.models = None
+        self.model_refresh.setEnabled(True)
+        self.model_refresh.setText('刷新列表')
+        self.set_model(self.model_choices[self.backend.currentData()])
+        if self.nav_buttons['模型与角色'].isChecked():
+            self.refresh_models()
+        self.changed()
+
+    def model_changed(self):
+        self.model_choices[self.backend.currentData()] = self.model.currentData() or None
+        self.model.setToolTip(self.model.currentText())
+        self.changed()
 
     def refresh_models(self):
         if self.model_future is None:
             self.model_refresh.setEnabled(False)
             self.model_refresh.setText('读取中…')
-            self.model_future = self.assets.submit(list_models)
+            backend = self.backend.currentData()
+            directory = self.control.config.parent / self.workdir.text().strip()
+            self.model_future = self.assets.submit(lambda: list_models(backend, directory))
 
     def set_model(self, selected):
+        self.model.setAccessibleName(self.backend.currentText() + ' 模型')
+        hint = ('OpenCode 使用本机配置的模型和工具权限。' if self.backend.currentData() == 'opencode'
+                else 'Codex 使用完全访问权限，执行操作无需审批。')
+        self.permissions.setText(hint + '切换后端并保存时会重置所有会话。')
         with QSignalBlocker(self.model):
             self.model.clear()
             self.model.addItem('跟随 CLI 默认', '')
@@ -525,7 +575,8 @@ class RelayPanel(PanelWindow):
                 self.model.addItem(model, model)
             if selected and self.model.findData(selected) < 0:
                 self.model.addItem(selected + '（当前配置）', selected)
-            self.model.setCurrentIndex(self.model.findData(selected))
+            self.model.setCurrentIndex(self.model.findData(selected or ''))
+            self.model.setToolTip(self.model.currentText())
 
     def build_added_prompts(self):
         self.prompt_index = self.tabs.count()
@@ -569,7 +620,7 @@ class RelayPanel(PanelWindow):
 
     def build_daily(self):
         box = self.page('每日简报')
-        self.section(box, '每日简报', '用独立 Codex 对话汇总各来源消息，结果发至企微管理群。')
+        self.section(box, '每日简报', '用独立对话汇总各来源消息，结果发至企微管理群。')
         self.daily_enabled = QCheckBox('启用每日简报')
         self.daily_enabled.toggled.connect(self.changed); box.addWidget(self.daily_enabled)
         self.daily_status = QLabel(); self.daily_status.setWordWrap(True)
@@ -613,7 +664,9 @@ class RelayPanel(PanelWindow):
         self.account.setText(raw.get('account', ''))
         self.workdir.setText(raw.get('working_directory', 'agent-workspace'))
         self.state_dir.setText(raw.get('state_dir', 'relay-data'))
-        self.set_model(raw.get('model') or '')
+        self.model_choices = {'codex': raw.get('model') or None, 'opencode': raw.get('opencode_model') or None}
+        self.backend.setCurrentIndex(self.backend.findData(raw.get('backend', 'codex')))
+        self.set_model(self.model_choices[self.backend.currentData()])
         legacy = next((s.get('prefix') for s in raw.get('sources', []) if s.get('conversation', '').endswith('@chatroom') and s.get('prefix')), '/ai')
         self.group_prefix.setText(raw.get('group_prefix', legacy))
         self.instructions.setPlainText(raw.get('instructions', Settings.instructions))
@@ -636,6 +689,7 @@ class RelayPanel(PanelWindow):
         current = self.sources.item(self.sources.currentRow(), 0)
         selected_id = current.text() if current else None
         self.sources.setRowCount(0)
+        self.set_session_backend()
         selected_row = 0
         for i, item in enumerate(raw.get('sources', [])):
             self.add_source(item)
@@ -665,9 +719,7 @@ class RelayPanel(PanelWindow):
         outlet = self.sources.item(row, 2)
         outlet.setData(Qt.UserRole, source.get('reply_to', ''))
         outlet.setData(Qt.UserRole + 1, outlet.text())
-        session = self.sources.item(row, 3)
-        session.setData(Qt.UserRole, source.get('session_id', ''))
-        session.setData(Qt.UserRole + 1, session.text())
+        self.set_session_cell(row, source.get('session_id') or '')
         self.sources.item(row, 0).setData(Qt.UserRole, source.get('ilink_account', ''))
         self.set_avatar(row)
         self.set_prompt_editable(row)
@@ -765,7 +817,9 @@ class RelayPanel(PanelWindow):
         raw.pop("timeout", None)
         raw.update(personal_wechat_send=self.wechat_mode.currentData(), account=self.account.text().strip(),
             working_directory=self.workdir.text().strip(), state_dir=self.state_dir.text().strip(),
-            group_prefix=self.group_prefix.text().strip(), model=self.model.currentData() or None, instructions=self.instructions.toPlainText(),
+            group_prefix=self.group_prefix.text().strip(), backend=self.backend.currentData(),
+            model=self.model_choices['codex'], opencode_model=self.model_choices['opencode'],
+            instructions=self.instructions.toPlainText(),
             private_instructions=self.private_instructions.toPlainText(), general_instructions=self.general_instructions.toPlainText(), discover_groups=self.discover_groups.isChecked())
         if self.accounts_file.text().strip(): raw['accounts_file'] = self.accounts_file.text().strip()
         else: raw.pop('accounts_file', None)
@@ -783,9 +837,10 @@ class RelayPanel(PanelWindow):
             if destination: source['reply_to'] = destination
             account = self.sources.item(row, 0).data(Qt.UserRole)
             if account: source['ilink_account'] = account
-            session = self.sources.item(row, 3)
-            value = session.data(Qt.UserRole) if session.text() == session.data(Qt.UserRole + 1) else values[3]
-            if value: source['session_id'] = value
+            if raw['backend'] == self.raw.get('backend', 'codex'):
+                session = self.sources.item(row, 3)
+                value = session.data(Qt.UserRole) if session.text() == session.data(Qt.UserRole + 1) else values[3]
+                if value: source['session_id'] = value
             if self.sources.item(row, 4).text().strip(): source['instructions'] = self.sources.item(row, 4).text()
             raw['sources'].append(source)
         raw['aibot'] = dict(raw.get('aibot', {}), chat_id=self.chat_id.text().strip())
@@ -814,7 +869,7 @@ class RelayPanel(PanelWindow):
                 self.models = future.result()
                 self.set_model(self.model.currentData())
             except Exception as exc:
-                self.notice.setText(f'无法读取 Codex CLI 模型列表，已保留当前选择。{exc}')
+                self.notice.setText(f'无法读取 {self.backend.currentText()} CLI 模型列表，已保留当前选择。{exc}')
         if self.avatar_future is not None and self.avatar_future.done():
             future, self.avatar_future = self.avatar_future, None
             self.avatars = {} if future.exception() else future.result()
@@ -872,7 +927,6 @@ class RelayPanel(PanelWindow):
         for button in (self.move_up_button, self.move_down_button):
             button.setToolTip('清空搜索后调整来源顺序' if filtered else '调整来源顺序')
         self.session_button.setEnabled(selected and free and not self.running and not self.dirty)
-        self.session_button.setToolTip('停止服务并保存配置后，可重置会话或检查占用')
         self.bind_button.setToolTip('停止服务后可识别并绑定群聊' if self.running else '通过群内测试码识别目标群')
 
     def refresh(self):
@@ -888,6 +942,8 @@ class RelayPanel(PanelWindow):
         if not self.dirty and self.future is None:
             current = self.control.read()
             if current != self.raw: self.populate(current)
+        if 'backend' in snapshot and snapshot['backend'] != self.raw.get('backend', 'codex'):
+            return
         self.running = snapshot['running']; self.badge.setText(snapshot['state'])
         state = snapshot['state']
         color = 'error' if any(word in state for word in ('失败', '异常', '中断', '离线')) else 'stopped' if not self.running else 'starting' if any(word in state for word in ('启动', '连接', '等待')) else 'running'
@@ -952,6 +1008,8 @@ class RelayPanel(PanelWindow):
 
     def saved(self, _=None):
         self.raw = self.control.read()
+        if self.saved_form['backend'] != self.raw.get('backend', 'codex'):
+            self.set_session_backend()
         if self.raw.get('sources') != self.saved_form['sources']:
             self.avatars = None
             if self.nav_buttons['来源与会话'].isChecked():
@@ -1030,7 +1088,7 @@ class RelayPanel(PanelWindow):
         if self.running or self.dirty:
             self.notice.setText('请先停止服务并保存配置，再重置选中会话。'); return
         user = self.sources.item(row, 0).text()
-        if QMessageBox.question(self, '重置会话绑定', '解除所选来源的 Codex 绑定？旧对话将归档，下次请求创建新对话。') != QMessageBox.Yes: return
+        if QMessageBox.question(self, '重置会话绑定', f'解除所选来源的 {self.session_engine} 绑定？旧对话将归档，下次请求创建新对话。') != QMessageBox.Yes: return
         self.task(lambda: self.control.reset_session(user), lambda _: (self.populate(self.control.read()), self.notice.setText('旧对话已归档；启动服务后下一次请求将创建新会话。')))
 
     def choose_account(self):
@@ -1041,7 +1099,7 @@ class RelayPanel(PanelWindow):
             self.account.setText(Path(path).name)
 
     def choose_workdir(self):
-        path = QFileDialog.getExistingDirectory(self, '选择 Codex 工作目录')
+        path = QFileDialog.getExistingDirectory(self, '选择工作目录')
         if path: self.workdir.setText(path)
 
     def search_contacts(self):

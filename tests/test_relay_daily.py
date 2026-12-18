@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -257,6 +258,23 @@ async def test_first_unquoted_request_creates_only_one_briefing_session(daily):
     await briefing.generate()
     assert adapter.created == ['daily-briefing']
     assert adapter.calls[0][0].native_session_id == adapter.calls[1][0].native_session_id
+
+
+async def test_opencode_daily_uses_configured_model_and_shared_server(daily, monkeypatch):
+    briefing, _, adapter = daily
+    settings = replace(briefing.settings, backend='opencode', opencode_model='example/model')
+    factory, server = Mock(return_value=adapter), object()
+    monkeypatch.setattr('agent_bridge.relay.daily.make_adapter', factory)
+    briefing.state['session_id'] = 'ses_daily'
+    briefing.save()
+
+    resumed = DailyBriefing(settings, server=server)
+    factory.assert_called_once_with(settings, settings.prompt_for('daily-briefing'), server=server, title='每日简报')
+    assert (await resumed.generate())[1] == '简报正文'
+    assert await resumed.respond('followup', dict(sender='operator', content='核对这项')) == '简报正文'
+    assert not adapter.created
+    for native, _ in adapter.calls:
+        assert (native.provider, native.model, native.native_session_id) == ('opencode', 'example/model', 'ses_daily')
 
 
 async def test_service_reuses_delivery_and_does_not_rollback_on_send_failure(daily):

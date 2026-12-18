@@ -37,14 +37,17 @@ class InstanceLock:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Read-only WeChat / WeCom bot / iLink -> Codex")
+    parser = argparse.ArgumentParser(description="Read-only WeChat / WeCom bot / iLink -> Codex / OpenCode")
     parser.add_argument("--config", default="config.wecom.yaml")
     parser.add_argument("action", choices=["check", "run", "briefing"], default="check", nargs="?")
     args = parser.parse_args()
     try:
         settings = load(args.config)
+        if args.action != 'briefing':
+            from .backend import check_backend
+            check_backend(settings)
         if args.action == "check":
-            print("Configuration valid. No WeChat access, model call, or message sent.")
+            print(f"Configuration valid. Backend: {settings.backend_name}. No WeChat access, model call, or message sent.")
             return 0
         if args.action == 'briefing':
             from .panel_control import PanelControl

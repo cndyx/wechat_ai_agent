@@ -12,6 +12,7 @@ import tempfile
 import psutil
 import yaml
 
+from .backend import check_backend
 from .settings import load, check_source_update
 from .sessions import Sessions
 
@@ -75,6 +76,7 @@ class PanelControl:
             temporary = Path(file.name)
         try:
             settings = load(temporary, validate_credentials=credentials)
+            check_backend(settings)
             if any(not (s.conversation.startswith(('wxid_', 'ilink:', 'wecom:')) or s.conversation.endswith('@chatroom')) for s in settings.sources):
                 raise ValueError('请填写消息入口 ID，或用“查找微信会话”选择联系人或群')
             Sessions(settings.state_dir / 'sessions.json', settings.account)
@@ -85,9 +87,10 @@ class PanelControl:
     def archive_sessions(self, native_ids):
         ids = set(native_ids) - {None, ''}
         if not ids: return
-        from agent_bridge.agents.codex import CodexAdapter
+        from .backend import make_adapter
+        settings = self.settings()
         async def archive():
-            adapter = CodexAdapter()
+            adapter = make_adapter(settings)
             try:
                 for native_id in ids:
                     await asyncio.wait_for(adapter.archive_session(native_id), 60)
@@ -95,16 +98,27 @@ class PanelControl:
                 await adapter.close()
         asyncio.run(archive())
 
+    def _write(self, raw):
+        temporary = self.config.with_suffix(self.config.suffix + '.tmp')
+        temporary.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding='utf-8')
+        temporary.replace(self.config)
+
     def save(self, raw):
         settings = self.validate(raw)
         previous = self.settings()
         if self.processes():
             check_source_update(previous, settings)
-            temporary = self.config.with_suffix(self.config.suffix + '.tmp')
-            temporary.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding='utf-8')
-            temporary.replace(self.config)
-            return  # The running service attaches new listeners; do not touch its sessions.
-        old_sessions = Sessions(previous.state_dir / 'sessions.json', previous.account)
+            return self._write(raw)  # The running service attaches new listeners.
+        sessions = Sessions(settings.state_dir / 'sessions.json', settings.account)
+        if previous.backend != settings.backend or sessions.backend != settings.backend:
+            from .backend import reset_backend
+            for item in raw['sources']:
+                item.pop('session_id', None)
+            self._write(raw)
+            pins = {s.session_id for s in previous.sources if s.session_id} if previous.state_dir == settings.state_dir else set()
+            asyncio.run(reset_backend(self.settings(), sessions, pinned_ids=pins))
+            return
+        old_sessions = self._current_sessions(previous)
         next_sources = {s.conversation: s for s in settings.sources}
         retired = set()
         for old in previous.sources:
@@ -123,10 +137,7 @@ class PanelControl:
             old_daily.pop('session_id')
             from .history import write_json
             write_json(old_daily_path, old_daily)
-        temporary = self.config.with_suffix(self.config.suffix + '.tmp')
-        temporary.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding='utf-8')
-        temporary.replace(self.config)
-        sessions = Sessions(settings.state_dir / 'sessions.json', settings.account)
+        self._write(raw)
         for old in previous.sources:
             if old.conversation not in next_sources: sessions.unbind(old.conversation)
         for source in settings.sources:
@@ -199,20 +210,28 @@ class PanelControl:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch(exist_ok=True)
 
-    def briefing_state(self):
-        path = self.settings().state_dir / 'briefings' / 'state.json'
+    def briefing_state(self, settings=None):
+        settings = settings or self.settings()
+        path = settings.state_dir / 'briefings' / 'state.json'
         return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
 
+    def _current_sessions(self, settings):
+        sessions = Sessions(settings.state_dir / 'sessions.json', settings.account)
+        if settings.backend != sessions.backend:
+            raise ValueError('执行引擎已变更，请先启动服务重置会话。')
+        return sessions
+
     def bindings(self):
-        settings = self.settings()
-        return Sessions(settings.state_dir / 'sessions.json', settings.account).bindings
+        return self._current_sessions(self.settings()).bindings
 
     def session_access(self, source, release=False):
         if self.processes():
             raise ValueError('请先停止服务，避免干扰 bridge 正在处理的任务')
         settings = self.settings()
+        if settings.backend != 'codex':
+            return '仅 Codex 支持检查或解除会话占用。'
         item = next((s for s in settings.sources if s.conversation == source), None)
-        native_id = self.bindings().get(source) or (item.session_id if item else None)
+        native_id = self._current_sessions(settings).get(source) or (item.session_id if item else None)
         if not native_id: return '此来源尚未创建 Codex 对话，无需解除占用。'
         from agent_bridge.agents.codex import CodexAdapter, CodexAdapterSettings
         from agent_bridge.models import NativeSession
@@ -236,13 +255,13 @@ class PanelControl:
             raise ValueError('请先停止服务再重置会话')
         raw = self.read()
         settings = self.settings()
-        sessions = Sessions(settings.state_dir / 'sessions.json', settings.account)
+        sessions = self._current_sessions(settings)
         ids = {sessions.get(source)}
         for item in raw['sources']:
             if item['conversation'] == source:
                 ids.add(item.pop('session_id', None))
         self.archive_sessions(ids)
-        self.save(raw)
+        self._write(raw)
         sessions.unbind(source)
 
     def tail(self, name='relay.log'):
@@ -268,7 +287,8 @@ class PanelControl:
         state = '已停止'
         recent = ''
         import time
-        expected = (self.settings().state_dir / 'service.expected').exists()
+        settings = self.settings()
+        expected = (settings.state_dir / 'service.expected').exists()
         due = self.service_outages.observe({'Bridge 服务进程': bool(processes) or not expected}, time.monotonic())
         if due:
             from .health import local_alert
@@ -296,6 +316,9 @@ class PanelControl:
                         else: disconnected.discard(account)
             if disconnected:
                 state = '连接异常：' + '、'.join(sorted(disconnected))
-        private_outlets = {s.conversation: s.reply_to for s in self.settings().sources if s.reply_to}
+        private_outlets = {s.conversation: s.reply_to for s in settings.sources if s.reply_to}
+        sessions = Sessions(settings.state_dir / 'sessions.json', settings.account)
+        same_backend = settings.backend == sessions.backend
         return {'private_outlets': private_outlets, 'state': state, 'running': bool(processes), 'log': log, 'recent': recent,
-                'bindings': self.bindings(), 'briefing': self.briefing_state()}
+                'backend': settings.backend, 'bindings': sessions.bindings if same_backend else {},
+                'briefing': self.briefing_state(settings) if same_backend else {}}

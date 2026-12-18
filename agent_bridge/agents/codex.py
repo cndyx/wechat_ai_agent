@@ -31,6 +31,7 @@ class CodexAdapterSettings:
 
 class CodexAdapter:
     provider = "codex"
+    supports_user_input = True
 
     def __init__(self, settings: CodexAdapterSettings | None = None) -> None:
         self.settings = settings or CodexAdapterSettings()
@@ -52,7 +53,10 @@ class CodexAdapter:
             from openai_codex.client import CodexConfig
             from .codex_input import install_input_handler
             self._client = AsyncCodex(CodexConfig(config_overrides=(
-                'features.default_mode_request_user_input=true',)))
+                'features.default_mode_request_user_input=false',
+                'memories.use_memories=false',
+                'memories.generate_memories=false',
+            )))
             install_input_handler(self._client, self._request_input, self._input_requests)
         return self._client
 

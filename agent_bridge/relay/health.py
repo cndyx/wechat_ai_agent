@@ -46,7 +46,7 @@ class HealthMonitor:
     def __init__(self, service):
         self.service = service
         self.outages = Outages()
-        self.windows = WindowMaintenance(service.settings)
+        self.windows = WindowMaintenance(service.settings, server=getattr(service.adapter, 'server', None))
         self.request_errors = set()
         self.contexts = {}  # Only administrator iLink reply contexts, never persisted.
 

@@ -8,19 +8,16 @@ import logging
 import os
 from uuid import uuid4
 
-from agent_bridge.agents.codex import CodexAdapter, CodexAdapterSettings
 from agent_bridge.models import AgentContext, AgentRequest, ConversationType, NativeSession, UnifiedMessage
-from agent_bridge.parsers.codex import CodexParser
 from .accounts import Accounts
+from .backend import make_adapter, reply_text
 from .history import CHINA, consume_snapshot, discard_before, now_text, snapshot, write_json
 
 log = logging.getLogger(__name__)
 
 
-
-
 class DailyBriefing:
-    def __init__(self, settings, adapter=None, progress_sender=None):
+    def __init__(self, settings, adapter=None, progress_sender=None, *, server=None):
         self.progress_sender = progress_sender
         self.settings = settings
         self.options = settings.daily_briefing
@@ -29,8 +26,8 @@ class DailyBriefing:
         self.current_native = None
         self.request_path = self.directory / 'request'
         self.state = json.loads(self.path.read_text(encoding='utf-8')) if self.path.exists() else {}
-        self.adapter = adapter or CodexAdapter(CodexAdapterSettings(model=settings.model, project_id=settings.codex_project_id,
-            sandbox='full-access', approval_mode='never', base_instructions=settings.prompt_for('daily-briefing', self.options.instructions)))
+        self.adapter = adapter or make_adapter(
+            settings, settings.prompt_for('daily-briefing', self.options.instructions), server=server, title='每日简报')
 
     async def reset_session(self):
         native_id = self.current_native or self.state.get("session_id")
@@ -77,8 +74,8 @@ class DailyBriefing:
     async def run_request(self, prompt, run_id, sender, transport, *, forward_progress=True):
         native_id = self.state.get('session_id')
         if native_id:
-            native = NativeSession('daily-briefing', 'daily-briefing', 'codex', native_id,
-                str(self.settings.working_directory), model=self.settings.model)
+            native = NativeSession('daily-briefing', 'daily-briefing', self.settings.backend, native_id,
+                str(self.settings.working_directory), model=self.settings.active_model)
         else:
             if self.current_native:
                 await asyncio.wait_for(self.adapter.archive_session(self.current_native), 60)
@@ -114,7 +111,7 @@ class DailyBriefing:
             '本次请求：\n' + content)
         result = await self.run_request(prompt, event_id, data['sender'],
             self.settings.added('daily_chat', 'daily-briefing'))
-        return CodexParser().parse_final(result).text.strip()
+        return reply_text(result).strip()
 
     async def generate(self):
         self.request_path.unlink(missing_ok=True)
@@ -138,7 +135,7 @@ class DailyBriefing:
             result = await self.run_request(prompt, run_id, 'relay', '', forward_progress=False)
             if not (getattr(result.final_result, 'final_response', None) or '').strip():
                 raise ValueError('Empty daily briefing')
-            text = CodexParser().parse_final(result).text.strip()
+            text = reply_text(result).strip()
             report = directory / 'briefing.md'
             report.write_text(text, encoding='utf-8')
             consume_snapshot(self.settings.state_dir / 'messages.jsonl', manifest)

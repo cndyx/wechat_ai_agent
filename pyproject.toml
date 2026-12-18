@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-session-bridge"
-version = "1.0"
-description = "Read-only WeChat, WeCom bot and iLink bridge to Codex"
+version = "1.1"
+description = "Read-only WeChat, WeCom bot and iLink bridge to Codex and OpenCode"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -22,6 +22,7 @@ wechat = [
     "PySide6>=6.8,<6.9",
 ]
 codex = ["openai-codex>=0.147.0,<1"]
+opencode = ["httpx>=0.27,<1", "pywin32>=306; sys_platform == 'win32'"]
 ilink = ["httpx>=0.27,<1", "qrcode[pil]>=7.4,<9", "cryptography>=42", "pywin32>=306; sys_platform == 'win32'"]
 wecom = ["wecom-aibot-python-sdk==1.0.2"]
 test = [

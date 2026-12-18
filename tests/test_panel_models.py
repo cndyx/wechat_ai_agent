@@ -36,3 +36,15 @@ def test_picker_does_not_replace_a_failed_or_empty_catalog(cli):
     cli.return_value.stdout = b'{"models":[]}'
     with pytest.raises(RuntimeError):
         panel_models.list_models()
+
+
+def test_opencode_models_use_workspace_and_provider_ids(cli, monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, 'agent_bridge.agents.opencode_server',
+                        SimpleNamespace(opencode_command=lambda: ['opencode.exe']))
+    cli.return_value.stdout = b'first/small\r\n\nsecond/vendor/model\n'
+    assert panel_models.list_models('opencode', tmp_path) == ['first/small', 'second/vendor/model']
+    assert cli.call_args.args[0] == ['opencode.exe', 'models', '--standalone']
+    assert cli.call_args.kwargs['cwd'] == tmp_path
+    cli.return_value.stdout = b'No available models'
+    with pytest.raises(RuntimeError):
+        panel_models.list_models('opencode', tmp_path)

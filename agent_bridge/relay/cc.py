@@ -8,12 +8,15 @@ CC_NOTICE = '【Bridge 抄送】请引用本条消息追问。\n'
 
 
 def source_hint(quote):
-    """Locate the original Codex turn without resuming or forwarding its session."""
+    """Locate the original turn without resuming or forwarding its session."""
     if not quote.startswith(CC_NOTICE):
         return ''
     match = re.match(r'来源：[^\n]+\n源对话 ID：([a-zA-Z0-9_-]+)\n\n', quote[len(CC_NOTICE):])
     if not match:
         return ''
+    if match[1].startswith('ses_'):
+        return (f'\n[Bridge 已核对抄送来源] 如需反查，请用 opencode session export --standalone {match[1]} '
+                '只读查找与本条抄送直接相关的原对话片段。')
     home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
     filename = f'rollout-*-{match[1]}.jsonl'
     for folder, pattern in [('sessions', '*/*/*/' + filename), ('archived_sessions', filename)]:
@@ -94,8 +97,6 @@ def named_targets(accounts, sources):
         personal = sources.get(person.get('wechat_id', ''))
         if personal:
             add(name, personal.reply_to)
-    # Existing panel labels use the exact form “姓名 iLink 微信”.
     for source in sources.values():
-        if source.label.endswith(' iLink 微信'):
-            add(source.label.removesuffix(' iLink 微信').strip(), source.conversation)
+        add(source.ilink_name, source.conversation)
     return targets
