@@ -1,0 +1,22 @@
+# 仅供离线读取。凭据变量由测试进程提供。
+personal_wechat_send: false
+account: wxid_fixture_host
+state_dir: state
+working_directory: .
+aibot:
+  chat_id: fixture_ops
+  bot_id_env: BRIDGE_FIXTURE_BOT_ID
+  secret_env: BRIDGE_FIXTURE_BOT_SECRET
+group_prefix: /ai
+sources:
+  - conversation: wxid_fixture_peer
+    label: 样例甲
+    reply_to: ilink:demo:peer
+  - conversation: ilink:demo:peer
+    label: 样例甲 iLink
+    ilink_account: demo
+  - conversation: wecom:peer
+    label: 样例甲 企微
+  - conversation: 10001@chatroom
+    label: 测试群
+    reply_to: wecom:fixture_ops

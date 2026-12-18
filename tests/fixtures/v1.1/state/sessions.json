@@ -1,0 +1,6 @@
+{
+  "account": "wxid_fixture_host",
+  "sessions": {
+    "ilink:demo:peer": "thread-demo"
+  }
+}
