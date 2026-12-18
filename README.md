@@ -1,6 +1,6 @@
 # 微信 / 企业微信 ↔ Codex / OpenCode Bridge
 
-当前正式版 [1.1](https://github.com/cndyx/wechat_ai_agent/releases/tag/v1.1) 是 Bridge 最后一个 Python 版本。2.0 计划使用 Rust 和 Windows 原生界面。
+Bridge 1.2 使用 Python 和 Qt。2.0 计划使用 Rust 和 Windows 原生界面，个人微信继续接入上游 Python SDK。
 
 Bridge 基于 hcr707305003/wechat_ai_agent 0.1.7（568a1ea）。现行入口是 `agent_bridge.relay`，`agent-bridge` 和 `python -m agent_bridge` 指向同一实现。
 
@@ -206,7 +206,9 @@ iLink 优先读取引用中的原文，缺失时用 `svr_id` 在同一账号、�
 
 ## 附件
 
-个人微信从已有本地缓存导出图片、文件和转发记录，支持文件卡片类型 6、74。转发正文完整展开，长正文附为文本文件；内嵌文件和图片按缓存匹配、校验后提交。视频和语音标为未读取。接收时尚未就绪的私聊附件，在下一次 iLink 提交前再查一次缓存。
+个人微信通过 wechatauto-replica 1.3.0.10 的自动下载模块处理文件。6、74 型卡片按原会话、分片和消息 ID 复查，微信完成下载后由 SDK 校验并导出，保留最初的文件名。私聊和群聊都在提交前等待文件就绪，等待期间其他会话可以继续处理。
+
+图片在提交前复查，优先采用本地可用的最高画质。合并转发正文完整展开，长正文附为文本文件，内嵌文件和图片按缓存匹配、校验后提交。视频和语音标为未读取。
 
 iLink 和企微私聊接收文字、图片和文件。Bridge 的单个附件接收上限为 iLink 500 MiB（按解密后大小计算）、企微 30 MiB。语音有平台转写时使用转写。
 

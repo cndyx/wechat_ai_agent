@@ -1,6 +1,8 @@
+import asyncio
+import hashlib
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-import hashlib
 
 import pytest
 from PIL import Image
@@ -40,11 +42,11 @@ def test_file_and_image_export_pass_exact_identity(tmp_path, filename, marker):
         calls.append((user, local_id, kwargs['shard']))
         if kind == '图片':
             assert kwargs['tier'] == 'best'
+            assert set(kwargs) == {'tier', 'save_dir', 'shard'}
         path = Path(kwargs['save_dir']) / filename
         Image.new('RGB', (2, 2)).save(path)
         return str(path)
     reader = MediaReader(None, tmp_path, SimpleNamespace(download_image=download, download_file=download))
-    reader.keys = (b'0' * 16, 0)
     for kind, content, expected in [('图片', '', 'image'), ('文件/链接/卡片', card(6), 'file')]:
         text, attachments = reader.prepare(expected, 'group', dict(kind=kind, content=content, local_id=7, shard='shard2'))
         assert text == (marker if expected == 'image' else '[文件]')
@@ -82,7 +84,6 @@ async def test_group_media_reaches_next_request(service, tmp_path):
         Image.new('RGB', (2, 2)).save(path)
         return path
     service.media = MediaReader(None, tmp_path, SimpleNamespace(download_image=download))
-    service.media.keys = (b'0' * 16, 0)
     event = accept(raw(username='test@chatroom', type='图片', content='sensitive raw xml'),
                    service.sources, service.self_id, service.settings.account)
     await service.handle(event)
@@ -107,9 +108,8 @@ def test_forward_image_verified_and_attached(tmp_path, encrypted, thumbnail):
     if encrypted:
         image.unlink()
         (cache / (digest + '.dat')).write_bytes(b'encrypted')
-    downloader = SimpleNamespace(download_forward_files=lambda *a, **k: {}, decrypt_image=lambda *a: data)
+    downloader = SimpleNamespace(download_forward_files=lambda *a, **k: {}, decrypt_image=lambda path: data)
     reader = MediaReader(SimpleNamespace(account_dir=cache.parent), tmp_path / 'exports', downloader)
-    reader.keys = ('0' * 16, 0)
     tag, size = ('thumbfullmd5', 'thumbsize') if thumbnail else ('fullmd5', 'datasize')
     record = f'<recordinfo><datalist><dataitem datatype="17"><recordinfo><datalist><dataitem datatype="2">'
     record += f'<{tag}>{digest}</{tag}><{size}>{len(data)}</{size}>'
@@ -201,39 +201,142 @@ def test_large_valid_xml_is_not_rejected_by_arbitrary_size():
     assert len(xml_root('<x>' + 'a' * 2_000_001 + '</x>').text) == 2_000_001
 
 
-@pytest.mark.parametrize('subtype,dbtype', [(6, 6), (74, 6), (74, 74)])
-async def test_file_cards_use_existing_downloader_and_reach_group_model(service, tmp_path, subtype, dbtype, monkeypatch):
+def test_type74_uses_native_result_first(tmp_path):
+    def download(user, local_id, *, save_dir, shard):
+        assert (user, local_id, shard) == ('room', 9, 'shard2')
+        path = Path(save_dir) / 'ok.txt'
+        path.write_bytes(b'from SDK')
+        return str(path)
+
+    reader = MediaReader(None, tmp_path, SimpleNamespace(download_file=download))
+    text, files = reader.prepare('native', 'room', dict(
+        kind='文件', content=card(74), local_id=9, shard='shard2'))
+    assert text == '[文件]'
+    assert Path(files[0].path).read_bytes() == b'from SDK'
+
+
+@pytest.fixture
+def media_sdk(monkeypatch):
     import io
     import sys
-    import zipfile
-    # The dependency wraps stdout on import; do not let it close pytest's capture.
+
+    # The dependency wraps stdout on import. Keep pytest's capture stream open.
     with monkeypatch.context() as patch:
         patch.setattr(sys, 'stdout', io.StringIO())
         import wechatauto
+    return wechatauto
+
+
+@pytest.fixture
+def wechat_files(service, tmp_path, media_sdk):
+    from wechatauto.db import Listener
+    rows = {}
     cache = tmp_path / 'wechat' / 'msg' / 'file' / '2026-12'
     cache.mkdir(parents=True)
-    path = cache / '气割.zip'
-    with zipfile.ZipFile(path, 'w') as archive:
-        archive.writestr('清单.txt', '气割测试资料')
-    digest = hashlib.md5(path.read_bytes()).hexdigest()
-    xml = (f'<msg><appmsg><type>{subtype}</type><title>气割.zip</title>'
-           f'<appattach><totallen>{path.stat().st_size}</totallen><fileext>zip</fileext></appattach>'
-           f'<md5>{digest}</md5></appmsg></msg>')
-    row = dict(local_type=(dbtype << 32) | 49, content=xml, server_id=123, shard='shard2')
     db = SimpleNamespace(account_dir=str(tmp_path / 'wechat'),
-        get_message_rows_for_media=lambda user, local_id: [row],
-        get_message_row=lambda *a, **k: row)
+        get_message_rows_for_media=lambda user, local_id: [
+            row for (who, num, _), row in rows.items() if (who, num) == (user, local_id)],
+        get_message_row=lambda user, local_id, *, shard, **kwargs: rows[(user, local_id, shard)])
     service.media = MediaReader(db, tmp_path / 'attachments')
+    listener = Listener(db, watermark_file='')
+    service.media.start_files(listener)
+    auto = service.media.files
+    assert auto.listener is listener
+    assert type(service.media.downloader) is media_sdk.MediaDownloader
     group_event(service, 'prepare')
-    incoming = accept(raw(username='test@chatroom', type='文件/链接/卡片',
-        content=xml, local_id=11, shard='shard2'), service.sources, service.self_id, service.settings.account)
+
+    def put(kind, name, payload, *, user='test@chatroom', num=11, shard='shard2', saved=None):
+        digest = hashlib.md5(payload).hexdigest()
+        xml = (f'<msg><appmsg><type>{kind}</type><title>{name}</title>'
+               f'<appattach><totallen>{len(payload)}</totallen></appattach>'
+               f'<md5>{digest}</md5></appmsg></msg>')
+        rows[user, num, shard] = dict(local_type=(kind << 32) | 49, content=xml, server_id=123, shard=shard)
+        if saved is not None:
+            (cache / name).write_bytes(saved)
+        return accept(raw(username=user, type='文件/链接/卡片', content=xml, local_id=num, shard=shard),
+                      service.sources, service.self_id, service.settings.account)
+    try:
+        yield put
+    finally:
+        auto.stop()
+
+
+@pytest.mark.parametrize('kind', [6, 74])
+async def test_file_cards_use_sdk_and_reach_group_model(service, wechat_files, kind):
+    data = b'archive'
+    incoming = wechat_files(kind, '气割.zip', data, saved=data if kind == 6 else None)
     await service.handle(incoming)
-    await service.handle(group_event(service, '/ai 读取附件'))
+    auto = service.media.files
+    if kind == 74:
+        assert len(auto.status()['pending']) == 1
+        # Same local_id and sort_seq. The SDK must re-read the row without a new message.
+        updated = wechat_files(6, '气割.zip.1', data, saved=data)
+        assert incoming[0] == updated[0]
+    await asyncio.wait_for(service.handle(group_event(service, '/ai 读取附件')), 5)
     request = service.adapter.calls[-1][1]
-    assert len(request.input_attachments) == 1
-    attachment = request.input_attachments[0]
+    attachment, = request.input_attachments
     assert attachment.name == '气割.zip'
-    assert Path(attachment.path).read_bytes() == path.read_bytes()
-    assert row['content'] == xml  # Compatibility changes only a metadata copy.
+    assert Path(attachment.path).read_bytes() == data
     assert request.prompt.count(f'[已接收文件：气割.zip | {attachment.path}]') == 1
-    assert '尚未解析正文' not in request.prompt
+    assert '等待微信下载' not in request.prompt and '_file_result' not in request.prompt
+    assert not auto.status()['pending'] and not service.media.pending_files
+
+
+async def test_one_listener_tracks_multiple_files_out_of_order(service, wechat_files):
+    source = service.sources['wxid_test']
+    service.sources['wxid_test'] = replace(source, reply_to='ilink:peer')
+    first = dict(user='wxid_test', shard='one')
+    second = dict(user='wxid_test', shard='two')
+    for name, who in [('A', first), ('B', second), ('C', dict(shard='one'))]:
+        await service.handle(wechat_files(74, name, name.encode(), **who))
+    files = service.media.files
+    assert len(files.status()['pending']) == 3
+    wechat_files(6, 'B', b'B', saved=b'B', **second)
+    wechat_files(6, 'C', b'C', saved=b'C', shard='one')
+    await asyncio.to_thread(files._retry_pending_once)
+    assert list(service.media.pending_files) == [('wxid_test', 11, 'one')]
+    await service.handle(group_event(service, '/ai 核对'))
+    group, = service.adapter.calls[-1][1].input_attachments
+    assert group.name == 'C' and Path(group.path).read_bytes() == b'C'
+    wechat_files(6, 'A', b'A', saved=b'A', **first)
+    await asyncio.to_thread(files._retry_pending_once)
+    prompt, attachments = await service.personal_background('test', 'ilink:peer', '核对', ())
+    assert [(a.name, Path(a.path).read_bytes()) for a in attachments] == [('A', b'A'), ('B', b'B')]
+    assert '等待微信下载' not in prompt
+    assert not service.media.pending_files and not files.status()['pending']
+
+
+async def test_waiting_for_file_releases_worker_and_ignores_wrong_digest(service, wechat_files):
+    await service.run_event(wechat_files(74, 'a.txt', b'right', saved=b'wrong'))
+    task = service.dispatch(group_event(service, '/ai 读取附件'))
+    await asyncio.sleep(0)
+    assert not task.done()
+    await asyncio.wait_for(service.run_event(group_event(service, '/ai 其他', 'other@chatroom')), 2)
+    assert not task.done() and not service.adapter.calls[-1][1].input_attachments
+    wechat_files(6, 'a.txt', b'right', saved=b'wrong')
+    await asyncio.to_thread(service.media.files._retry_pending_once)
+    assert not task.done() and len(service.media.pending_files) == 1
+    wechat_files(6, 'a.txt', b'right', saved=b'right')
+    await asyncio.wait_for(task, 5)
+    attachment, = service.adapter.calls[-1][1].input_attachments
+    assert Path(attachment.path).read_bytes() == b'right'
+    assert not service.processing_lock.locked()
+
+
+async def test_cleared_personal_file_stays_cleared(service, wechat_files):
+    await service.handle(wechat_files(74, 'file.txt', b'data', user='wxid_test'))
+    service.clear_waiting('wxid_test')
+    wechat_files(6, 'file.txt', b'data', saved=b'data', user='wxid_test')
+    await asyncio.to_thread(service.media.files._retry_pending_once)
+    assert not service.media.pending_files and not service.personal_context and not service.adapter.calls
+
+
+async def test_expired_download_reports_unread_and_releases_worker(service, wechat_files):
+    service.media.files.pending_timeout = 0
+    await service.run_event(wechat_files(74, '未完成.txt', b'data'))
+    await asyncio.to_thread(service.media.files._retry_pending_once)
+    await asyncio.wait_for(service.run_event(group_event(service, '/ai 核对')), 3)
+    request = service.adapter.calls[-1][1]
+    assert '未完成.txt' in request.prompt and '正文未读取' in request.prompt
+    assert not request.input_attachments and not service.media.pending_files
+    assert not service.processing_lock.locked()

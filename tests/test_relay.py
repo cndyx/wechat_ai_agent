@@ -169,6 +169,7 @@ async def test_receive_handoff_is_memory_only(service):
 
 async def test_listener_startup_handoff_and_shutdown(service, monkeypatch):
     from agent_bridge.channels import wechat_database
+    from agent_bridge.relay.media import MediaReader
     from types import ModuleType
     seen = []
     handled = asyncio.Event()
@@ -193,6 +194,12 @@ async def test_listener_startup_handoff_and_shutdown(service, monkeypatch):
         def stop(self):
             seen.append("stopped")
 
+    def start_files(reader, listener):
+        assert listener is service.listener
+        seen.append("files")
+        reader.files = SimpleNamespace(stop=listener.stop)
+
+    monkeypatch.setattr(MediaReader, "start_files", start_files)
     module = ModuleType("wechatauto.db")
     module.Listener = Listener
     monkeypatch.setitem(sys.modules, "wechatauto.db", module)
@@ -210,7 +217,7 @@ async def test_listener_startup_handoff_and_shutdown(service, monkeypatch):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-    assert seen == ["wxid_test", "stopped", "closed"]
+    assert seen == ["wxid_test", "files", "stopped", "closed"]
 
 
 def test_instance_lock_excludes_second_process(tmp_path):

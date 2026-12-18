@@ -372,6 +372,24 @@ class Service:
         task.add_done_callback(finished)
         return task
 
+    async def wait_without_worker(self, owner, future):
+        """Let other conversations run while waiting for input or a WeChat file."""
+        if owner is None or self.lock_owner is not owner:
+            return await future
+        user = self.active_user
+        self.lock_owner = self.active_task = self.active_user = None
+        self.processing_lock.release()
+        try:
+            return await future
+        finally:
+            if not owner.done() and not owner.cancelling():
+                await self.processing_lock.acquire()
+                if owner.done() or owner.cancelling():
+                    self.processing_lock.release()
+                else:
+                    self.lock_owner = owner
+                    self.active_task, self.active_user = owner, user
+
     async def request_input(self, params, event_id, user, data, source):
         owner = self.active_task
         answers = {}
@@ -393,22 +411,11 @@ class Service:
                     raise RuntimeError('Question delivery failed')
                 self.record('input_requested', event_id=event_id, conversation=user,
                             question=question['question'], options=options)
-                if owner is not None and self.lock_owner is owner:
-                    self.lock_owner = None
-                    self.active_task = self.active_user = None
-                    self.processing_lock.release()
-                value = await future
+                value = await self.wait_without_worker(owner, future)
                 answers[question['id']] = {'answers': [value]}
             finally:
                 if self.input_waiters.get(user) is waiter:
                     self.input_waiters.pop(user, None)
-                if owner is not None and not owner.done() and not owner.cancelling() and self.lock_owner is not owner:
-                    await self.processing_lock.acquire()
-                    if owner.done() or owner.cancelling():
-                        self.processing_lock.release()
-                    else:
-                        self.lock_owner = owner
-                        self.active_task, self.active_user = owner, user
         return {'answers': answers}
 
     @staticmethod
@@ -448,6 +455,9 @@ class Service:
         for item in context:
             event = item.pop('pending_media', None)
             if event:
+                download = event[2].get('_file_result')
+                if download and not download.done():
+                    await self.wait_without_worker(asyncio.current_task(), asyncio.shield(asyncio.wrap_future(download)))
                 prepared, media = await self.prepare_message(*event)
                 if not item.get('attachments') or (media and IMAGE_QUALITY.get(prepared['content'], 0)
                                                    > IMAGE_QUALITY.get(item['text'], 0)):
@@ -456,7 +466,7 @@ class Service:
     async def personal_background(self, event_id, user, prompt, attachments, *, text_only=False):
         current_attachments = attachments
         background = []
-        for wxid, private_source in self.sources.items():
+        for wxid, private_source in list(self.sources.items()):
             if not wxid.startswith('wxid_') or private_source.reply_to != user: continue
             context = self.personal_context.pop(wxid, [])
             if context:
@@ -861,7 +871,7 @@ class Service:
                     "identity": self.sender_identity(user, data)}
             if attachments:
                 item['attachments'] = attachments
-            if data['kind'] == '图片' and prepared['content'] != '[原图]':
+            if '_file_result' in data or (data['kind'] == '图片' and prepared['content'] != '[原图]'):
                 item['pending_media'] = event
             self.group_context.setdefault(user, deque()).append(item)
             self.group_deadlines[user] = data.get("received_at", asyncio.get_running_loop().time()) + GROUP_IDLE_SECONDS
@@ -1321,6 +1331,7 @@ class Service:
                 if not user.startswith(('ilink:', 'wecom:')):
                     listener.add_listener(user, self.ingest)
             listener.save_watermark(force=True)
+            self.media.start_files(listener)
             listener.start()
             await self.start_ilinks()
             self.health_task = asyncio.create_task(self.health.run())
@@ -1355,7 +1366,8 @@ class Service:
             await asyncio.gather(*self.ilink_tasks, return_exceptions=True)
             for client in self.ilinks.values(): await client.close()
             if listener is not None:
-                await asyncio.to_thread(listener.stop)
+                # AutoFileDownloader.stop() also stops the shared Listener.
+                await asyncio.to_thread((self.media.files or listener).stop)
             if self.bot:
                 self.bot.close()
             if self.daily:

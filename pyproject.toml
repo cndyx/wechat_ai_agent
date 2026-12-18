@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-session-bridge"
-version = "1.1"
+version = "1.2"
 description = "Read-only WeChat, WeCom bot and iLink bridge to Codex and OpenCode"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,7 +15,7 @@ dependencies = [
 [project.optional-dependencies]
 wechat = [
     "pywin32>=306; sys_platform == 'win32'",
-    "wechatauto-replica>=1.3.0.3,<2",
+    "wechatauto-replica>=1.3.0.10,<2",
     "pefile>=2023.2.7,<2025",
     "yara-python>=4.5,<5",
     "psutil>=5.9,<8",
