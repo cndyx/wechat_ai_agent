@@ -125,10 +125,12 @@ async def test_only_successful_images_are_deduplicated_per_reply(service, tmp_pa
         return httpx.Response(200, json={'ret': -2 if first_fails and len(sends) == 1 else 0})
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-        service.ilinks['default'] = ILinkClient(tmp_path, CREDS, http)
+        user = 'ilink:first:peer'
+        service.sources[user] = Source(user, '用户', ilink_account='first')
+        service.ilinks['first'] = ILinkClient(tmp_path, CREDS, http, account='first')
         data = dict(origin='ilink', context_token='ctx')
         for event in ('one', 'two'):
-            status = await service.send_reply(f'[[FILE:{a}]]\n[[FILE:{b}]]', '', event, 'ilink:peer',
+            status = await service.send_reply(f'[[FILE:{a}]]\n[[FILE:{b}]]', '', event, user,
                                               data, generated=[str(copy)])
             assert status == ('failed' if first_fails and event == 'one' else 'sent')
 

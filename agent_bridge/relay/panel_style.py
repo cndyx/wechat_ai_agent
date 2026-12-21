@@ -42,7 +42,7 @@ ICONS = {
     '来源与会话': 'M3 4h13v10H8l-5 4z M19 8h2v13l-5-4h-5',
     '渠道接入': 'M2 21h20 M5 21V3h10v18 M15 9h5v12 M9 7h2 M9 11h2 M9 15h2',
     '模型与角色': 'M3 6h5m4 0h9M3 12h11m4 0h3M3 18h2m4 0h12 M8 4h4v4H8z M14 10h4v4h-4z M5 16h4v4H5z',
-    'Bridge 附加提示词': 'M14 20H5V3h10l4 4v5 M14 3v5h5 M9 11h5 M9 15h2 M15 17h7 M18.5 13.5v7',
+    '提示词与消息': 'M14 20H5V3h10l4 4v5 M14 3v5h5 M9 11h5 M9 15h2 M15 17h7 M18.5 13.5v7',
     '每日简报': 'M4 5h16v16H4z M8 3v4 M16 3v4 M4 10h16 M8 14h3 M8 17h7',
     '运行日志': 'M3 4h18v16H3z M7 9l3 3-3 3 M13 15h4',
 }
@@ -72,7 +72,7 @@ QLabel#badge[state="starting"] {background:#fff1d9;color:#8c5b10;}
 QLabel#hint {color:#586e7d;font-size:12px;}
 QLabel#helpIcon {font:600 12px "Segoe UI";color:#4e6e80;background:#edf3f6;border:1px solid #c8dade;border-radius:9px;}
 QLabel#helpIcon:hover {background:#d7f1eb;color:#09665f;border-color:#86c8ba;}
-QToolTip {background:#153846;color:white;padding:6px;border:none;}
+QToolTip, QLabel#helpPopup {background:#f2faf9;color:#173b49;border:1px solid #94bcb9;padding:6px 9px;}
 QLabel#notice {color:#455f70;font-size:12px;}
 QLabel#metric {font-size:23px;font-weight:600;color:#143d48;}
 QWidget#card {background:#f4f9fa;border:1px solid #deeaed;border-radius:9px;}
@@ -83,14 +83,18 @@ QTabWidget#pages::pane {border:1px solid #dce5eb;border-radius:10px;padding:5px;
 QTabBar::tab {padding:10px 12px;margin-right:3px;background:transparent;border-bottom:3px solid transparent;color:#587182;}
 QTabBar::tab:selected {border-bottom:3px solid #08786f;color:#08786f;font-weight:600;}
 QTabBar::tab:hover {background:#eaf2f2;}
+QTabBar#promptScope::tab {padding:6px 1px;margin:0;}
+QLabel#promptAudience {color:#11665f;background:#e1f4ef;border-radius:5px;padding:3px 8px;font-size:12px;}
 QLineEdit,QPlainTextEdit,QTableWidget,QSpinBox,QComboBox {background:#fff;border:1px solid #cbd8df;border-radius:6px;padding:7px;selection-background-color:#caeee9;selection-color:#103b36;}
 QLineEdit:focus,QPlainTextEdit:focus,QTableWidget:focus,QComboBox:focus {border:1px solid #138578;}
 QLineEdit:disabled,QPlainTextEdit:disabled,QComboBox:disabled {background:#f2f5f7;color:#8193a0;}
 QPlainTextEdit#promptBody {font-size:14px;}
+QPlainTextEdit#promptSample {background:#f5f9f9;color:#315564;border:1px solid #deeaed;}
 QListWidget#promptList {background:#f7fafb;border:1px solid #deeaed;border-radius:7px;outline:0;padding:5px;}
 QListWidget#promptList::item {padding:8px 10px;border-radius:5px;color:#385566;}
 QListWidget#promptList::item:hover {background:#e8f1f3;}
 QListWidget#promptList::item:selected {background:#d7f1eb;color:#09665f;font-weight:600;}
+QComboBox#sourceRole {padding:3px 5px;margin:4px 3px;}
 QTableWidget {alternate-background-color:#f7fafc;gridline-color:#edf1f5;}
 QTableWidget::item {padding:4px;border-bottom:1px solid #edf1f5;}
 QHeaderView::section {background:#eff4f7;color:#526b7d;padding:9px;border:0;font-weight:600;}

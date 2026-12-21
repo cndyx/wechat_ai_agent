@@ -10,23 +10,23 @@ from agent_bridge.agents.codex import CodexAdapter
 from agent_bridge.relay.panel_control import PanelControl
 from agent_bridge.relay.service import accept
 from agent_bridge.relay.settings import Source, effective_instructions, load
-from tests.helpers import configure, event, frame, raw, panel_window
+from tests.helpers import event, frame, raw, panel_window
 
 
 @pytest.mark.parametrize('override,expected', [('', '默认'), ('  ', '默认'),
-    ('专属', '专属'), ('前\n<default promot>\n后', '前\n默认\n后')])
+    ('专属', '专属'), ('前\n<role.default>\n后', '前\n默认\n后')])
 def test_effective_prompt(override, expected):
     assert effective_instructions('默认', override) == expected
 
 
 def test_source_prompt_uses_separate_adapter(service):
     service.injected_adapter = None
-    service.sources['wxid_test'] = replace(service.sources['wxid_test'], instructions='<default promot>\n精简')
+    service.sources['wxid_test'] = replace(service.sources['wxid_test'], instructions='<role.default>\n精简')
     chosen = service.adapter_for('wxid_test')
-    assert chosen.settings.base_instructions.startswith(service.settings.prompt_for('wxid_test', '<default promot>\n精简'))
+    assert chosen.settings.base_instructions.endswith(service.settings.private_instructions + '\n精简')
     assert chosen is service.adapter_for('wxid_test')
     service.sources['other'] = Source('other', '其他')
-    assert service.adapter_for('other').settings.base_instructions.startswith(service.settings.prompt_for('other'))
+    assert service.adapter_for('other').settings.base_instructions.endswith(service.settings.private_instructions)
 
 
 @pytest.mark.parametrize('text', ['/new', ' /new ', '/ai /new'])
@@ -97,37 +97,35 @@ async def test_reset_write_failure_does_not_report_success(service, monkeypatch)
     assert len(service.bot.calls) == 1 and not service.adapter.calls
 
 
-async def test_wecom_quoted_new_with_mention_resets_original_source(service):
-    await configure(service)
-    service.adapter.archive_session = AsyncMock()
-    service.ingest_wecom(frame(text={'content': '@机器人 /new'}))
-    await service.reset_tasks['wxid_test']
-    service.adapter.archive_session.assert_awaited_once_with('original-thread')
-    assert service.sessions.get('wxid_test') is None
-    assert not service.adapter.calls and not service.running_tasks
-
-
-async def test_wecom_unquoted_new_resets_daily_chat(service):
-    await configure(service)
+@pytest.mark.parametrize('quote', [None, '来源：测试来源\n任务：123456abcdef\n原文', '每日简报\n任务：123456abcdef\n昨日简报'])
+async def test_wecom_new_only_resets_this_group(service, quote):
+    user = 'wecom:group:destination'
     service.daily = SimpleNamespace(reset_session=AsyncMock())
-    service.ingest_wecom(frame(quote=None, text={'content': '@机器人 /new'}))
-    await service.reset_tasks['daily-briefing']
-    service.daily.reset_session.assert_awaited_once()
+    service.adapter.archive_session = AsyncMock()
+    service.sessions.bind(user, 'current-group')
+    service.sessions.bind('wxid_test', 'original-thread')
+    service.ingest_wecom(frame(text={'content': '@机器人 /new'},
+                               quote={'msgtype': 'text', 'text': {'content': quote}} if quote else None))
+    await service.reset_tasks[user]
+    service.adapter.archive_session.assert_awaited_once_with('current-group')
+    service.daily.reset_session.assert_not_awaited()
     assert service.sessions.get('wxid_test') == 'original-thread'
+    assert service.sessions.get(user) is None
     assert not service.adapter.calls and not service.running_tasks
 
 
 def test_panel_roundtrip_independent_prompts(config, monkeypatch):
     with panel_window(config[0], monkeypatch) as window:
-        window.sources.item(0, 4).setText('<default promot>\n来源专属')
+        window.sources.item(0, 4).setText('<role.default>\n来源专属')
         window.daily_enabled.setChecked(True)
-        window.daily_instructions.setPlainText('简报专属')
+        assert window.sources.item(1, 0).text() == 'daily-briefing'
+        window.sources.item(1, 4).setText('简报专属')
         result = window.form_data()
-        assert result['sources'][0]['instructions'] == '<default promot>\n来源专属'
+        assert result['sources'][0]['instructions'] == '<role.default>\n来源专属'
         assert result['daily_briefing']['instructions'] == '简报专属'
         window.populate(result)
-        assert window.sources.item(0, 4).text() == '<default promot>\n来源专属'
-        assert window.daily_instructions.toPlainText() == '简报专属'
+        assert window.sources.item(0, 4).text() == '<role.default>\n来源专属'
+        assert window.sources.item(1, 4).text() == '简报专属'
 
 
 async def test_new_interrupts_active_turn_and_drops_older_pending_messages(service):
@@ -277,9 +275,9 @@ async def test_archive_only_accepts_missing_rollout_if_archive_is_confirmed(alre
 
 
 def test_short_default_prompt_alias_is_single_pass():
-    assert effective_instructions('默认', '前<DP>后') == '前默认后'
-    assert effective_instructions('默认', '<DF> / <DP> / <default promot>') == '<DF> / 默认 / 默认'
-    assert effective_instructions('原样<DF>与\\路径', '<default promot>') == '原样<DF>与\\路径'
+    assert effective_instructions('默认', '前<role.private>后') == '前默认后'
+    assert effective_instructions('默认', '<DF> / <role.private> / <role.default>') == '<DF> / 默认 / 默认'
+    assert effective_instructions('原样<DF>与\\路径', '<role.default>') == '原样<DF>与\\路径'
 
 
 async def test_daily_reset_archive_failure_preserves_summary_range(daily, caplog):

@@ -78,7 +78,7 @@ class PanelControl:
             settings = load(temporary, validate_credentials=credentials)
             check_backend(settings)
             if any(not (s.conversation.startswith(('wxid_', 'ilink:', 'wecom:')) or s.conversation.endswith('@chatroom')) for s in settings.sources):
-                raise ValueError('请填写消息入口 ID，或用“查找微信会话”选择联系人或群')
+                raise ValueError('请填写有效的消息入口 ID。')
             Sessions(settings.state_dir / 'sessions.json', settings.account)
             return settings
         finally:
@@ -233,10 +233,10 @@ class PanelControl:
         item = next((s for s in settings.sources if s.conversation == source), None)
         native_id = self._current_sessions(settings).get(source) or (item.session_id if item else None)
         if not native_id: return '此来源尚未创建 Codex 对话，无需解除占用。'
-        from agent_bridge.agents.codex import CodexAdapter, CodexAdapterSettings
+        from .backend import make_adapter
         from agent_bridge.models import NativeSession
         async def check():
-            adapter = CodexAdapter(CodexAdapterSettings(model=settings.model, sandbox='full-access', approval_mode='never'))
+            adapter = make_adapter(settings)
             try:
                 if release:
                     await asyncio.wait_for(adapter.archive_session(native_id), 20)
@@ -292,7 +292,7 @@ class PanelControl:
         due = self.service_outages.observe({'Bridge 服务进程': bool(processes) or not expected}, time.monotonic())
         if due:
             from .health import local_alert
-            local_alert('Bridge 报警：服务进程异常退出已超过 30 分钟，请重新启动服务。')
+            local_alert(settings.message('service_stopped'))
             self.service_outages.notified.update(due)
         if expected and not processes:
             state = '服务异常退出'

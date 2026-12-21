@@ -103,22 +103,21 @@ async def test_session_turn_uses_role_model_images_and_only_current_session(tmp_
     assert not server.client.is_closed
 
 
-async def test_open_question_and_tool_permission_are_distinct(tmp_path, server):
+async def test_forms_and_permissions_are_declined_only_for_current_session(tmp_path, server):
     adapter = OpenCodeAdapter(tmp_path, server=server)
     native = await adapter.create_session('user', str(tmp_path))
-    fields = [dict(type='string', key='q0', title='type', description='选择格式',
-                   options=[dict(label='文档', value='PDF')]),
-              dict(type='multiselect', key='q1', title='范围',
-                   options=[dict(label='甲', value='a'), dict(label='乙', value='b')])]
-    server.events = [event('permission.asked', id='perm_1'),
-                     event('form.created', form=dict(sessionID='ses_1', id='frm_1', fields=fields)),
-                     event('session.text.ended', text='OK'), event('session.execution.succeeded')]
-    ask = AsyncMock(return_value={'answers': {'q0': {'answers': ['文档']}, 'q1': {'answers': ['2，1']}}})
-    await adapter.run(native, AgentRequest('x', None, 'job'), on_user_input=ask)
-    assert ask.await_args.args[0]['questions'][0]['question'] == '选择格式'
-    assert server.calls[-2][2] == {'decision': 'reject'}
-    assert server.calls[-1] == ('POST', '/api/session/ses_1/form/frm_1/reply',
-                                 {'answer': {'q0': 'PDF', 'q1': ['b', 'a']}})
+    server.events = [
+        event('form.created', form=dict(sessionID='ses_other', id='not_ours')),
+        event('permission.asked', id='perm_1'),
+        event('form.created', form=dict(sessionID='ses_1', id='frm_1')),
+        event('session.text.ended', text='OK'), event('session.execution.succeeded'),
+    ]
+    result = await adapter.run(native, AgentRequest('x', None, 'job'))
+    assert result.final_result.final_response == 'OK'
+    assert [c for c in server.calls if '/form/' in c[1] or '/permission/' in c[1]] == [
+        ('POST', '/api/session/ses_1/permission/perm_1/reply', {'decision': 'reject'}),
+        ('DELETE', '/api/session/ses_1/form/frm_1', None),
+    ]
 
 
 async def test_steer_and_cancel_only_the_running_turn(tmp_path, server):
@@ -126,13 +125,12 @@ async def test_steer_and_cancel_only_the_running_turn(tmp_path, server):
     native = await adapter.create_session('user', str(tmp_path))
     waiting = asyncio.Event()
 
-    async def answer(_):
+    async def on_delta(_):
         waiting.set()
         await asyncio.Future()
 
-    server.events = [event('form.created', form=dict(sessionID='ses_1', id='frm_2', title='input',
-                                                      fields=[dict(key='q', type='string')]))]
-    job = asyncio.create_task(adapter.run(native, AgentRequest('x', None, 'job'), on_user_input=answer))
+    server.events = [event('session.text.delta', delta='partial')]
+    job = asyncio.create_task(adapter.run(native, AgentRequest('x', None, 'job'), on_text_delta=on_delta))
     await asyncio.wait_for(waiting.wait(), 2)
     assert await adapter.steer('job', 'follow up')
     assert server.calls[-1][2]['delivery'] == 'steer'

@@ -1,22 +1,24 @@
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from agent_bridge.relay import service as module
-from agent_bridge.relay.settings import Source
+from agent_bridge.relay.settings import AddedPrompts, Source
 from tests.helpers import event, message
 
 
 @pytest.fixture(params=['ilink', 'wecom_private'])
 def private(service, request):
     if request.param == 'ilink':
-        user = 'ilink:peer'
-        service.ilinks['default'] = SimpleNamespace(send=AsyncMock(return_value=('sent', None)))
+        user = 'ilink:first:peer'
+        service.sources[user] = Source(user, '私聊', ilink_account='first')
+        service.ilinks['first'] = SimpleNamespace(send=AsyncMock(return_value=('sent', None)))
     else:
         user = 'wecom:peer'
-    service.sources[user] = Source(user, '私聊')
+        service.sources[user] = Source(user, '私聊')
 
     def incoming(ident, text='', files=()):
         data = dict(kind='文本', content=text, has_text=bool(text.strip()), sender='peer',
@@ -31,7 +33,7 @@ def private(service, request):
 
     def replies():
         if request.param == 'ilink':
-            return [c.args for c in service.ilinks['default'].send.await_args_list]
+            return [c.args for c in service.ilinks['first'].send.await_args_list]
         return [(peer, text, None) for peer, text in service.bot.calls]
 
     return user, incoming, replies
@@ -47,11 +49,22 @@ async def test_files_are_listed_once_and_images_use_native_input(service, privat
     await service.handle(await service.next_event())
     request = service.adapter.calls[0][1]
     assert request.prompt.splitlines() == [
-        r'[已接收文件：文件 1.pdf | C:\资料\0.pdf]',
-        r'[已接收文件：文件2.pdf | C:\资料\2.pdf]',
+        r'[文件 1.pdf|C:\资料\0.pdf]',
+        r'[文件2.pdf|C:\资料\2.pdf]',
         '检查日期',
     ]
     assert [a.kind for a in request.input_attachments] == ['file', 'image', 'file']
+
+
+async def test_private_file_template_interpolates_role_and_attachment_only(service, private):
+    _, incoming, _ = private
+    service.settings = replace(service.settings, private_instructions='私聊',
+        added_prompts=AddedPrompts(attachments='<role.private> <file.type> <file.display_name> → <file.name> | <file.path>'))
+    event = incoming('file', '查看 <file.path>', ['图纸.pdf', '现场.png'])
+    event[2]['attachments'][0]['path'] = r'C:\资料\0.pdf'
+    await service.handle(event)
+    request = service.adapter.calls[0][1]
+    assert request.prompt.splitlines() == [r'私聊 文件 图纸.pdf → 0.pdf | C:\资料\0.pdf', '查看 <file.path>']
 
 
 async def test_private_text_always_submits_without_a_mode_or_timer(service, private):
@@ -81,7 +94,7 @@ async def test_attachment_deadline_restarts_and_text_cancels_it(service, private
     await service.handle(await service.next_event())
     assert len(service.adapter.calls) == 1
     request = service.adapter.calls[0][1]
-    assert request.prompt == '[已接收文件：b.pdf | b.pdf]\n比较这两份资料'
+    assert request.prompt == '[b.pdf|b.pdf]\n比较这两份资料'
     assert [a.name for a in request.input_attachments] == ['a.png', 'b.pdf']
     assert len(replies()) == 1 and replies()[0][0] == 'peer'
     assert replies()[0][2] == ('c' if user.startswith('ilink:') else None)
@@ -94,13 +107,13 @@ async def test_reminder_counts_attachments_once_per_pause_and_keeps_them(service
     service.enqueue(incoming('b', files=['c.png']))
     await asyncio.sleep(.045)
     token = 'b' if user.startswith('ilink:') else None
-    assert replies() == [('peer', '已收到3个图片/文件，请给出文字指令开始处理或继续增加附件。', token)]
+    assert replies() == [('peer', '已收到3个📎图片/文件，请给出指令开始处理或继续增加附件。', token)]
     assert len(service.private_buffers[user]) == 2 and not service.private_timers
     assert not service.adapter.calls and service.pending.empty()
     service.enqueue(incoming('c', files=['d.pdf']))
     await asyncio.sleep(.04)
     assert len(replies()) == 2
-    assert replies()[1][1] == '已收到4个图片/文件，请给出文字指令开始处理或继续增加附件。'
+    assert replies()[1][1] == '已收到4个📎图片/文件，请给出指令开始处理或继续增加附件。'
     assert not service.adapter.calls and service.pending.empty()
     service.enqueue(incoming('d', '按顺序整理'))
     await service.handle(await service.next_event())
@@ -122,7 +135,7 @@ async def test_quoted_text_or_failed_download_does_not_count_or_submit(service, 
         service.enqueue(value)
     await asyncio.sleep(.04)
     assert service.pending.empty() and len(replies()) == 1
-    assert replies()[0][1].startswith('已收到1个图片/文件')
+    assert replies()[0][1].startswith('已收到1个📎图片/文件')
     service.enqueue(incoming('4', '核对', files=['b.pdf']))
     await service.handle(await service.next_event())
     assert [a.name for a in service.adapter.calls[0][1].input_attachments] == ['a.png', 'b.pdf']
@@ -182,7 +195,7 @@ async def test_private_attachments_are_isolated_even_with_same_peer(service, mon
     await asyncio.sleep(.04)
     service.ilinks['one'].send.assert_not_awaited()
     service.ilinks['two'].send.assert_awaited_once_with(
-        'peer', '已收到1个图片/文件，请给出文字指令开始处理或继续增加附件。', 'two')
+        'peer', '已收到1个📎图片/文件，请给出指令开始处理或继续增加附件。', 'two')
     await service.handle(await service.next_event())
     assert [a.name for a in service.adapter.calls[0][1].input_attachments] == ['one']
     assert list(service.private_buffers) == ['ilink:two:peer']
@@ -190,6 +203,6 @@ async def test_private_attachments_are_isolated_even_with_same_peer(service, mon
 
 async def test_wecom_followup_is_not_delayed(service):
     incoming = event(service, content='立即追问')
-    incoming[2]['origin'] = 'wecom'
+    incoming[2]['origin'] = 'wecom_group'
     service.enqueue(incoming)
     assert service.pending.qsize() == 1 and not service.private_buffers

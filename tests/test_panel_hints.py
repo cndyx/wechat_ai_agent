@@ -32,7 +32,7 @@ def test_hover_is_immediate_and_not_timed_by_qt(app):
         app.sendEvent(icon, QHelpEvent(QEvent.ToolTip, pos, screen_pos))
         QTest.qWait(30)
         assert icon.popup.isVisible() and not QToolTip.isVisible()
-        icon.setToolTip('独立提示词可引用 <DP>、<DPG> 或 <GPT>。\n保存并重启后生效。')
+        icon.setToolTip('独立提示词可引用 <role.private>、<role.group> 或 <role.general>。\n保存并重启后生效。')
         assert icon.popup.text() == icon.toolTip()
         assert area.contains(icon.popup.frameGeometry())
         app.sendEvent(icon, QEvent(QEvent.Leave))
@@ -53,17 +53,40 @@ def test_prompt_header_shows_only_a_complete_single_line_when_it_fits(app, roles
     app.processEvents()
     try:
         hint = browser.entries[browser.key][1]
-        assert browser.usage.text() == hint.split('。')[0]
-        assert hint in browser.help.toolTip() and not browser.usage.wordWrap()
-        minimum = browser.minimumSizeHint().width()
-        browser.resize(minimum, 440)
+        summary, _, extra = hint.partition('\n')
+        assert browser.usage.text() == summary
+        assert browser.help.toolTip() == extra and not browser.usage.wordWrap()
+        assert not browser.items.currentItem().toolTip()
+        browser.resize(browser.minimumSizeHint().width(), 440)
         app.processEvents()
-        assert not browser.usage.text() and browser.help.isVisible()
+        fits = browser.usage.fontMetrics().horizontalAdvance(summary) <= browser.usage.width()
+        assert browser.usage.text() == (summary if fits else '')
+        assert browser.help.toolTip() == (extra if fits else hint)
+        assert browser.help.isVisible()
         browser.resize(1200, 440)
         browser.items.setCurrentRow(1)
         app.processEvents()
-        assert browser.usage.text() == browser.entries[browser.key][1].split('。')[0]
+        assert browser.usage.text() == browser.entries[browser.key][1].split('\n')[0]
         browser.search.setText('一个找不到的提示词')
         assert not browser.usage.text() and not browser.help.isVisible()
+    finally:
+        browser.close()
+
+
+def test_prompt_help_only_shows_the_secondary_note(app):
+    browser = PromptBrowser(lambda: None)
+    browser.resize(1280, 440)
+    browser.show()
+    try:
+        browser.items.setCurrentItem(browser.rows['attachment_reminder'])
+        app.processEvents()
+        assert '10 秒' in browser.usage.text() and '留空' not in browser.usage.text()
+        assert browser.help.isVisible() and browser.help.toolTip() == '留空关闭提醒。'
+        browser.items.setCurrentItem(browser.rows['ilink_progress'])
+        assert browser.usage.text() == '每次进度更新时向用户发送一次。'
+        assert browser.help.toolTip() == '长消息分段时不重复前缀。'
+        browser.items.setCurrentItem(browser.rows['ilink_reply'])
+        app.processEvents()
+        assert browser.usage.text() and not browser.help.isVisible()
     finally:
         browser.close()

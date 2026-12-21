@@ -64,7 +64,7 @@ class HealthMonitor:
     def states(self):
         s = self.service
         states = {'企微机器人': bool(s.bot and s.bot.ready)}
-        accounts = {v.ilink_account or 'default' for u, v in s.sources.items() if u.startswith('ilink:')}
+        accounts = {v.ilink_account for v in s.sources.values() if v.ilink_account}
         for account in accounts:
             states['iLink ' + account] = bool(s.ilinks.get(account) and s.ilinks[account].ready)
         if any(not u.startswith(('wecom:', 'ilink:')) for u in s.sources):
@@ -90,25 +90,23 @@ class HealthMonitor:
                     log.warning('Administrator alert failed: channel=wecom type=%s', type(exc).__name__)
         for user in self.admin_ilinks():
             source = s.sources.get(user)
-            account = source.ilink_account or 'default'
-            client = s.ilinks.get(account)
+            client = s.ilinks.get(source.ilink_account)
             token = self.contexts.get(user)
             if client and client.ready and token:
-                prefix = 'ilink:' if account == 'default' else 'ilink:' + account + ':'
                 try:
                     async with s.send_lock:
-                        status, _ = await asyncio.wait_for(client.send(user.removeprefix(prefix), text, token), 20)
+                        status, _ = await asyncio.wait_for(client.send(source.ilink_peer, text, token), 20)
                     if status == 'sent':
                         log.warning('Administrator alert sent: channel=ilink')
                         return
                 except Exception as exc:
                     log.warning('Administrator alert failed: channel=ilink type=%s', type(exc).__name__)
-        local_alert(text + '\n远程通知未确认送达，请检查管理面板。')
+        local_alert(s.settings.message('local_alert', message=dict(text=text)))
 
     async def check(self, states=None, now=None):
         due = self.outages.observe(self.states() if states is None else states, time.monotonic() if now is None else now)
         if due:
-            text = 'Bridge 报警：以下部分已连续异常至少 30 分钟：\n' + '\n'.join(due)
+            text = self.service.settings.message('health_alert', service=dict(failures='\n'.join(due)))
             log.error('Health alert: components=%s', ', '.join(due))
             await self.notify(text)
             self.outages.notified.update(due)

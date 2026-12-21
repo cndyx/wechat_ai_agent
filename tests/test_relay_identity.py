@@ -1,5 +1,4 @@
 """Identity reaches model inputs without changing routing or private message text."""
-import asyncio
 from dataclasses import replace
 import json
 from unittest.mock import AsyncMock
@@ -7,10 +6,11 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 
+from agent_bridge.models import ConversationType
 from agent_bridge.relay.accounts import Accounts
 from agent_bridge.relay.service import accept
 from agent_bridge.relay.settings import Source
-from tests.helpers import configure, frame, raw
+from tests.helpers import frame, raw
 
 
 @pytest.fixture
@@ -39,7 +39,8 @@ def test_private_base_instructions_identify_owner_and_channel(service, known_acc
     service.sources[user] = Source(user, '来源显示名', instructions='身份测试角色')
     service.injected_adapter = None
     instructions = service.adapter_for(user).settings.base_instructions
-    assert instructions.startswith('身份测试角色')
+    assert instructions.endswith('\n身份测试角色')
+    assert instructions.startswith(service.settings.added('protocol', user) + '\n【Bridge 会话信息】')
     assert '【Bridge 会话信息】' in instructions
     assert '会话所属人：张三' in instructions
     assert f'渠道：{channel}' in instructions and f'渠道标识：{identifier}' in instructions
@@ -149,50 +150,41 @@ async def test_group_background_and_request_keep_each_actual_sender(service, kno
     assert '【Bridge 本次发送者】' not in review
 
 
-async def test_management_followup_identifies_requester_not_conversation_owner(service, known_accounts):
-    await configure(service)
-    service.ingest_wecom(frame())
-    await service.handle(await service.next_event())
-    native, request = service.adapter.calls[-1]
-    assert native.native_session_id == 'original-thread'
-    assert service.identity_for('wxid_test')['姓名'] == '张三'
-    assert current_sender(request.prompt) == {'姓名': '李四', '渠道': '企业微信', '渠道标识': 'operator'}
-    assert request.context.incoming.sender_id == 'operator'
-    assert '此前的回复' in request.prompt and '请把结论压缩成一句话' in request.prompt
+async def test_wecom_group_uses_group_role_and_identifies_sender_per_turn(service, known_accounts):
+    user = 'wecom:group:destination'
+    service.settings = replace(service.settings, instructions='群聊角色', private_instructions='私聊角色')
+    for sender, expected in [('owner', '张三'), ('operator', '李四')]:
+        service.ingest_wecom(frame(msgid=sender, quote=None, **{'from': {'userid': sender}}))
+        await service.handle(service.pending.get_nowait())
+        request = service.adapter.calls[-1][1]
+        assert request.context.incoming.conversation_type is ConversationType.GROUP
+        assert request.context.incoming.conversation_id == user
+        assert request.context.incoming.sender_id == sender
+        assert current_sender(request.prompt) == {'姓名': expected, '渠道': '企业微信', '渠道标识': sender}
+    assert service.adapter.created == [user]
+    service.injected_adapter = None
+    instructions = service.adapter_for(user).settings.base_instructions
+    assert instructions.endswith('群聊角色') and '会话所属人' not in instructions
 
 
-async def test_active_group_reply_resolves_option_before_identifying_sender(service, known_accounts):
-    user = 'wxid_test'
-    future = asyncio.get_running_loop().create_future()
-    service.input_waiters[user] = dict(future=future, options=[{'label': '取消'}, {'label': '继续处理'}],
-        data={}, question='choice')
-    quoted = '此前回复：是否继续核对尺寸？'
-    answer = dict(kind='文本', sender='operator', content='2', origin='wecom', quoted=quoted)
-    assert await service.route_active(('answer', user, answer))
-    assert json.dumps({'引用回复': quoted, '本次明确要求': '继续处理'}, ensure_ascii=False) in future.result()
-    expected = {'姓名': '李四', '渠道': '企业微信', '渠道标识': 'operator'}
-    assert current_sender(future.result()) == expected
-    service.input_waiters.pop(user)
+async def test_active_group_steer_keeps_quote_and_actual_sender(service, known_accounts):
+    user = 'wecom:group:destination'
+    quoted = '此前回复：正在核对尺寸。'
     service.adapter.steer = AsyncMock(return_value=True)
     service.live_requests[user] = dict(adapter=service.adapter, event_id='original', data={})
     assert await service.route_active(('supplement', user,
-        dict(kind='文本', sender='operator', content='尺寸按新图', origin='wecom', quoted=quoted)))
+        dict(kind='文本', sender='operator', content='尺寸按新图', origin='wecom_group', quoted=quoted)))
     event_id, content, attachments = service.adapter.steer.await_args.args
-    assert event_id == 'original' and '尺寸按新图' in content and attachments == ()
-    assert quoted in content
-    assert current_sender(content) == expected
+    assert event_id == 'original' and attachments == ()
+    assert json.dumps({'引用': quoted, '本次明确要求': '尺寸按新图'}, ensure_ascii=False) in content
+    assert current_sender(content) == {'姓名': '李四', '渠道': '企业微信', '渠道标识': 'operator'}
     assert not service.adapter.calls
 
 
-async def test_daily_followup_identifies_human_but_generation_has_no_sender(daily, known_accounts):
+async def test_daily_generation_has_no_personal_sender(daily):
     briefing, _, adapter = daily
-    briefing.settings = replace(briefing.settings, accounts_file=known_accounts)
     await briefing.generate()
     assert '【Bridge 本次发送者】' not in adapter.calls[-1][1].prompt
-    await briefing.respond('followup', dict(sender='operator', content='核对这一项', quoted='上一份简报'))
-    prompt = adapter.calls[-1][1].prompt
-    assert current_sender(prompt) == {'姓名': '李四', '渠道': '企业微信', '渠道标识': 'operator'}
-    assert '核对这一项' in prompt and '上一份简报' in prompt
 
 
 def test_new_adapter_reads_current_account_mapping(service, known_accounts):

@@ -9,16 +9,16 @@ import os
 from uuid import uuid4
 
 from agent_bridge.models import AgentContext, AgentRequest, ConversationType, NativeSession, UnifiedMessage
-from .accounts import Accounts
-from .backend import make_adapter, reply_text
+from .backend import make_adapter
+from .cc import split_copies
 from .history import CHINA, consume_snapshot, discard_before, now_text, snapshot, write_json
+from .messages import NO_REPLY
 
 log = logging.getLogger(__name__)
 
 
 class DailyBriefing:
-    def __init__(self, settings, adapter=None, progress_sender=None, *, server=None):
-        self.progress_sender = progress_sender
+    def __init__(self, settings, adapter=None, *, server=None):
         self.settings = settings
         self.options = settings.daily_briefing
         self.directory = settings.state_dir / 'briefings'
@@ -71,7 +71,7 @@ class DailyBriefing:
         return bool(self.options.time and now.strftime('%H:%M') >= self.options.time
                     and self.state.get('last_attempt_date') != now.date().isoformat())
 
-    async def run_request(self, prompt, run_id, sender, transport, *, forward_progress=True):
+    async def run_request(self, prompt, run_id):
         native_id = self.state.get('session_id')
         if native_id:
             native = NativeSession('daily-briefing', 'daily-briefing', self.settings.backend, native_id,
@@ -84,40 +84,19 @@ class DailyBriefing:
                 str(self.settings.working_directory))
         self.current_native = native.native_session_id
         message = UnifiedMessage('daily-briefing', self.settings.account, 'daily-briefing',
-            ConversationType.PRIVATE, sender, run_id, prompt)
-        request = AgentRequest(prompt, AgentContext('', (), message), run_id,
-            transport_instructions=transport)
-        from .progress import Progress
-        progress = Progress(lambda text: self.progress_sender(text, run_id))
-        try:
-            kwargs = {'on_progress': progress.update} if forward_progress and self.progress_sender else {}
-            result = await self.adapter.run(native, request, **kwargs)
-        finally:
-            await progress.close()
+            ConversationType.PRIVATE, 'relay', run_id, prompt)
+        request = AgentRequest(prompt, AgentContext('', (), message), run_id)
+        result = await self.adapter.run(native, request)
         self.state['session_id'] = native.native_session_id
         self.save()
         return result
-
-    async def respond(self, event_id, data):
-        content = data['content']
-        if data.get('quoted'):
-            content = (self.settings.added('wecom_followup', 'daily-briefing') + '\n'
-                       + json.dumps({'引用回复': data['quoted'], '本次明确要求': content}, ensure_ascii=False))
-        identity = Accounts(self.settings.accounts_file).identity('wecom:' + data['sender'], data.get('sender_name', ''))
-        content = '【Bridge 本次发送者】\n' + json.dumps(identity, ensure_ascii=False) + '\n' + content
-        prompt = (f'最近简报：{self.state.get("report", "尚未生成")}\n'
-            f'本 bridge 待总结消息：{self.settings.state_dir / "messages.jsonl"}\n'
-            f'其他 bridge 消息记录：{json.dumps([str(p) for p in self.options.additional_histories], ensure_ascii=False)}\n'
-            '本次请求：\n' + content)
-        result = await self.run_request(prompt, event_id, data['sender'],
-            self.settings.added('daily_chat', 'daily-briefing'))
-        return reply_text(result).strip()
 
     async def generate(self):
         self.request_path.unlink(missing_ok=True)
         cutoff = now_text()
         run_id = uuid4().hex[:12]
         directory = self.directory / (datetime.now(CHINA).strftime('%Y%m%d-%H%M%S') + '-' + run_id)
+        range_file = directory / 'range.json'
         self.state.update(last_attempt_date=datetime.now(CHINA).date().isoformat(), status='正在生成', pid=os.getpid())
         self.save()
         try:
@@ -126,16 +105,14 @@ class DailyBriefing:
                 self.state.get('cutoff', self.state['start']), cutoff, directory)
             manifest['configured_sources'] = [dict(conversation=s.conversation, label=s.label)
                                               for s in self.settings.sources]
-            write_json(directory / 'range.json', manifest)
-            prompt = (
-                self.settings.added('daily_request', 'daily-briefing') + '\n' +
-                '本轮先读取角色提示词指定的当前业务技能，按其中的每日总结流程执行。\n' +
-                f'范围清单：{directory / "range.json"}\n'
-            )
-            result = await self.run_request(prompt, run_id, 'relay', '', forward_progress=False)
-            if not (getattr(result.final_result, 'final_response', None) or '').strip():
+            write_json(range_file, manifest)
+            prompt = self.settings.added('daily_request', 'daily-briefing', briefing=dict(range_file=range_file))
+            result = await self.run_request(prompt, run_id)
+            # The configured recipient group is fixed. Validate the actual report
+            # before consuming the only copy of this batch of pending messages.
+            text, _, _ = split_copies(getattr(result.final_result, 'final_response', None) or '')
+            if not text or text == NO_REPLY:
                 raise ValueError('Empty daily briefing')
-            text = reply_text(result).strip()
             report = directory / 'briefing.md'
             report.write_text(text, encoding='utf-8')
             consume_snapshot(self.settings.state_dir / 'messages.jsonl', manifest)
@@ -150,7 +127,7 @@ class DailyBriefing:
         finally:
             for path in directory.glob('messages-*.jsonl'):
                 path.unlink(missing_ok=True)
-            (directory / 'range.json').unlink(missing_ok=True)
+            range_file.unlink(missing_ok=True)
 
     def start_delivery(self):
         self.state.update(status='已提交推送', delivery='正在发送')

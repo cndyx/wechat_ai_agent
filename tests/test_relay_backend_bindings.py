@@ -27,7 +27,8 @@ def test_panel_switch_resets_both_directions_and_clears_pinned_ids(panel):
     daily.parent.mkdir(parents=True)
     for old, new in [('codex', 'opencode'), ('opencode', 'codex')]:
         raw = control.read()
-        raw['daily_briefing'] = {'time': ''}
+        raw['sources'][1:] = [dict(conversation='ilink:team:staff', ilink_account='team', label='员工 iLink')]
+        raw['daily_briefing'] = {'time': '', 'recipients': ['ilink:team:staff']}
         raw['sources'][0]['session_id'] = old + '-chat'
         control.save(raw)
         daily.write_text(json.dumps({'session_id': old + '-daily', 'cutoff': 'keep'}), encoding='utf-8')

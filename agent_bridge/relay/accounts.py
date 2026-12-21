@@ -3,6 +3,8 @@ from pathlib import Path
 import re
 import yaml
 
+from .settings import is_group
+
 
 class Accounts:
     def __init__(self, path):
@@ -48,3 +50,26 @@ class Accounts:
             if wx: seen_wx.add(wx)
             if wc: seen_wc.add(wc)
         return people
+
+
+def source_identity(accounts, sources, user, display_name=""):
+    identity = accounts.identity(user, display_name)
+    if user.startswith('ilink:') and '姓名' not in identity:
+        names = {accounts.identity(wxid).get('姓名') for wxid, source in sources.items()
+                 if wxid.startswith('wxid_') and source.reply_to == user} - {None}
+        if not names and user in sources and sources[user].ilink_name:
+            names.add(sources[user].ilink_name)
+        if len(names) == 1:
+            identity.pop('显示名', None)
+            identity['姓名'] = names.pop()
+    return identity
+
+
+def session_instructions(settings, accounts, sources, user):
+    info = ''
+    if not is_group(user):
+        identity = source_identity(accounts, sources, user)
+        info = settings.added('session_info', user,
+            session=dict(owner=identity.get('姓名', '未登记姓名')),
+            channel=dict(name=identity['渠道'], id=identity['渠道标识']))
+    return settings.prompt_for(user, sources[user].instructions, session_info=info)

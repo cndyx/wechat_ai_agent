@@ -5,7 +5,6 @@ import asyncio
 from contextlib import suppress
 import json
 from pathlib import Path
-import re
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -30,7 +29,6 @@ def prompt_body(text, attachments):
 
 class OpenCodeAdapter:
     provider = 'opencode'
-    supports_user_input = True
 
     def __init__(self, directory, model=None, instructions=None, *, server=None, title=None):
         self.server = server or OpenCodeServer(directory)
@@ -87,32 +85,7 @@ class OpenCodeAdapter:
         await self._request('POST', path + '/prompt', json=dict(prompt_body(content, attachments), delivery='steer'))
         return True
 
-    async def _form(self, path, form, on_user_input):
-        endpoint = path + '/form/' + form['id']
-        fields = form['fields']
-        if not on_user_input or any(f['type'] not in ('string', 'multiselect') or f.get('hidden') for f in fields):
-            await self._request('DELETE', endpoint)
-            return
-        questions = []
-        for field in fields:
-            text = field.get('description') or field.get('title') or form['title']
-            if field['type'] == 'multiselect':
-                text += '（可多选，用逗号分隔）'
-            questions.append({'id': field['key'], 'question': text, 'options': field.get('options', [])})
-        result = await on_user_input({'questions': questions})
-        answer = {}
-        for field in fields:
-            key = field['key']
-            value = result['answers'][key]['answers'][0]
-            options = {o['label']: o['value'] for o in field.get('options', [])}
-            if field['type'] == 'multiselect':
-                options.update({str(i): o['value'] for i, o in enumerate(field['options'], 1)})
-                answer[key] = [options.get(v.strip(), v.strip()) for v in re.split('[,，、]', value) if v.strip()]
-            else:
-                answer[key] = options.get(value, value)
-        await self._request('POST', endpoint + '/reply', json={'answer': answer})
-
-    async def run(self, native, request, on_text_delta=None, on_progress=None, on_user_input=None):
+    async def run(self, native, request, on_text_delta=None, on_progress=None):
         await self.resume_session(native)
         client = await self.server.connect()
         sid = native.native_session_id
@@ -124,7 +97,7 @@ class OpenCodeAdapter:
             await self._request('POST', path + '/prompt', json=payload)
             self.turns[request.job_id] = path
             try:
-                text = await self._reply(events, sid, path, on_text_delta, on_progress, on_user_input)
+                text = await self._reply(events, sid, path, on_text_delta, on_progress)
                 return ProviderRun((), SimpleNamespace(final_response=text), sid)
             except asyncio.CancelledError:
                 with suppress(httpx.HTTPError):
@@ -133,7 +106,7 @@ class OpenCodeAdapter:
             finally:
                 self.turns.pop(request.job_id, None)
 
-    async def _reply(self, events, sid, path, on_text_delta, on_progress, on_user_input):
+    async def _reply(self, events, sid, path, on_text_delta, on_progress):
         texts = []
         using_tools = False
         async for line in events.aiter_lines():
@@ -164,7 +137,7 @@ class OpenCodeAdapter:
                 await self._request('POST', path + '/permission/' + data['id'] + '/reply',
                                     json={'decision': 'reject'})
             elif kind == 'form.created':
-                await self._form(path, data, on_user_input)
+                await self._request('DELETE', path + '/form/' + data['id'])
             elif kind == 'session.execution.succeeded':
                 return '\n'.join(texts)
             elif kind in ('session.execution.failed', 'session.execution.interrupted'):

@@ -4,22 +4,17 @@ from pathlib import Path
 from unittest.mock import AsyncMock, call
 
 import pytest
-import yaml
 from PIL import Image
 
-from agent_bridge.relay.aibot import BotSender, binding_candidate
+from agent_bridge.relay.aibot import BotSender
 from agent_bridge.relay.history import MessageHistory
 from agent_bridge.relay.settings import BotSettings, load
-from tests.helpers import Client, event
+from tests.helpers import Client, event, frame
 
 
 def test_bot_config_without_webhook(config, monkeypatch):
-    path, data = config
-    monkeypatch.setenv('WECOM_BOT_ID', 'test-id')
-    monkeypatch.setenv('WECOM_BOT_SECRET', 'test-secret')
-    data['aibot'] = {'chat_id': 'test-group'}
-    path.write_text(yaml.safe_dump(data), encoding='utf-8')
-    assert load(path).aibot.chat_id == 'test-group'
+    path, _ = config
+    assert load(path).aibot.credentials() == ('test-id', 'test-secret')
     monkeypatch.delenv('WECOM_BOT_SECRET')
     with pytest.raises(ValueError, match='credentials'):
         load(path)
@@ -29,14 +24,14 @@ def test_bot_config_without_webhook(config, monkeypatch):
     ({'errcode': False}, 'unknown'), ({}, 'unknown'), (TimeoutError('secret'), 'unknown')])
 async def test_bot_send_once_and_disconnect(ack, status):
     client = Client(ack=ack)
-    sender = BotSender(BotSettings('test-group'), client)
-    assert (await sender.send('hello'))[0] == 'failed'
+    sender = BotSender(BotSettings(), client)
+    assert (await sender.send('hello', 'test-group'))[0] == 'failed'
     await sender.start()
-    result = await sender.send('hello')
+    result = await sender.send('hello', 'test-group')
     assert result[0] == status and 'secret' not in str(result)
     assert client.calls == [('test-group', {'msgtype': 'markdown', 'markdown': {'content': 'hello'}})]
     client.events['disconnected']('secret')
-    assert (await sender.send('next'))[0] == 'failed'
+    assert (await sender.send('next', 'test-group'))[0] == 'failed'
     assert len(client.calls) == 1
     sender.close()
     assert client.closed
@@ -44,23 +39,14 @@ async def test_bot_send_once_and_disconnect(ack, status):
 
 async def test_auth_failure_closes_without_secret(caplog):
     client = Client(error=RuntimeError('secret'))
-    sender = BotSender(BotSettings('test-group'), client)
+    sender = BotSender(BotSettings(), client)
     with pytest.raises(ConnectionError):
         await sender.start()
     assert client.closed and not client.calls and 'secret' not in caplog.text
 
 
-def test_binding_only_explicit_code_in_group():
-    body = {'chattype': 'group', 'chatid': 'test-group', 'msgtype': 'text',
-            'text': {'content': '@bot bridge-test-123'}, 'from': {'userid': 'tester'}}
-    assert binding_candidate({'body': body}, 'bridge-test-123') == {'chat_id': 'test-group', 'sender_id': 'tester'}
-    for patch in ({'chattype': 'single'}, {'chatid': ''}, {'msgtype': 'image'},
-                  {'text': {'content': 'bridge-test-123-extra'}}):
-        assert binding_candidate({'body': dict(body, **patch)}, 'bridge-test-123') is None
-
-
 async def test_service_sends_model_result_through_bot(service):
-    bot = BotSender(BotSettings('test-group'), Client(ack={'errcode': 0}))
+    bot = BotSender(BotSettings(), Client(ack={'errcode': 0}))
     await bot.start()
     service.bot = bot
     await service.handle(event(service))
@@ -72,7 +58,7 @@ async def test_service_sends_model_result_through_bot(service):
 def test_official_sdk_contract(monkeypatch):
     monkeypatch.setenv('WECOM_BOT_ID', 'offline-id')
     monkeypatch.setenv('WECOM_BOT_SECRET', 'offline-secret')
-    sender = BotSender(BotSettings('test-group'))
+    sender = BotSender(BotSettings())
     assert callable(sender.client.send_message)
     assert sender.client._options.max_reconnect_attempts == 0
     assert sender.client._options.ws_url == ''
@@ -80,7 +66,7 @@ def test_official_sdk_contract(monkeypatch):
 
 async def test_negative_sdk_ack_keeps_only_error_code():
     client = Client(ack=RuntimeError('Reply ack error: errcode=846607, errmsg=secret'))
-    sender = BotSender(BotSettings('group'), client)
+    sender = BotSender(BotSettings(), client)
     await sender.start()
     assert await sender.send('test', 'employee') == ('failed', 'wecom_846607')
     assert len(client.calls) == 1
@@ -91,7 +77,7 @@ async def test_reconnect_recovers_after_failed_attempt_without_resending(monkeyp
     import asyncio
     from agent_bridge.relay import aibot
     client = Client(ack={'errcode': 0})
-    sender = BotSender(BotSettings('group'), client)
+    sender = BotSender(BotSettings(), client)
     await sender.start()
     delays = []
     async def delay(seconds):
@@ -112,7 +98,7 @@ async def test_reconnect_recovers_after_failed_attempt_without_resending(monkeyp
 
 async def test_close_cancels_pending_reconnect():
     import asyncio
-    sender = BotSender(BotSettings('group'), Client())
+    sender = BotSender(BotSettings(), Client())
     await sender.start()
     sender.client.events['disconnected']('offline')
     task = sender.reconnect_task
@@ -169,7 +155,7 @@ async def test_private_media_arrives_in_order_once_without_logging_download_deta
     with Image.open(photo.path) as saved:
         assert saved.size == (3, 2)
     assert Path(drawing.path).read_bytes() == b'drawing'
-    assert request.prompt == f'[已接收文件：图纸.pdf | {drawing.path}]\n对比两份资料'
+    assert request.prompt == f'[图纸.pdf|{drawing.path}]\n对比两份资料'
     assert [target for target, _ in media_client.calls] == ['employee']
     log = service.history.path.read_text(encoding='utf-8') + caplog.text
     for part in (IMAGE, FILE):
@@ -198,13 +184,31 @@ async def test_private_voice_transcript_submits_waiting_file(service, media_clie
     assert [target for target, _ in media_client.calls] == ['employee']
 
 
-async def test_group_image_is_not_downloaded_or_routed_to_private_chat(service, media_client):
-    group = private_frame('1', 'image', IMAGE)
-    group['body'].update(chattype='group', chatid=service.settings.aibot.chat_id)
+async def test_group_mixed_mention_stays_together_and_precedes_next_message(service, media_client):
+    parts = [{'msgtype': 'text', 'text': {'content': '@机器人 检查这张图'}},
+             {'msgtype': 'image', 'image': IMAGE}]
+    mixed = frame(msgtype='mixed', text={}, mixed={'msg_item': parts}, quote=None)
+    service.ingest_wecom(mixed)
+    service.ingest_wecom(frame(msgid='second', text={'content': '@机器人 补充说明'}, quote=None))
+    for _ in range(2):
+        await service.handle(await asyncio.wait_for(service.next_event(), 1))
+    first, second = [request for _, request in service.adapter.calls]
+    assert '检查这张图' in first.prompt and '@机器人' not in first.prompt
+    assert [a.kind for a in first.input_attachments] == ['image']
+    assert '补充说明' in second.prompt and not second.input_attachments
+    assert [target for target, _ in media_client.calls] == ['destination', 'destination']
+    media_client.download_file.assert_awaited_once_with(IMAGE['url'], IMAGE['aeskey'])
+
+
+@pytest.mark.parametrize('kind', ['image', 'mixed'])
+async def test_unmentioned_group_media_is_not_downloaded_or_routed_to_private_chat(service, media_client, kind):
+    parts = [{'msgtype': 'text', 'text': {'content': '普通消息'}}, {'msgtype': 'image', 'image': IMAGE}]
+    group = private_frame('1', kind, IMAGE if kind == 'image' else {'msg_item': parts})
+    group['body'].update(chattype='group', chatid='test-group')
     service.ingest_wecom(group)
     await asyncio.sleep(0)
     media_client.download_file.assert_not_awaited()
-    assert 'wecom:employee' not in service.sources
+    assert 'wecom:employee' not in service.sources and 'wecom:group:test-group' not in service.sources
     assert service.pending.empty() and not service.private_buffers and not media_client.calls
 
 

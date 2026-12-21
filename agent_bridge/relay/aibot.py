@@ -5,7 +5,6 @@ import asyncio
 import json
 import logging
 import re
-from pathlib import Path
 
 from .settings import BotSettings
 
@@ -22,7 +21,6 @@ class QuietSDKLogger:
 
 class BotSender:
     def __init__(self, settings: BotSettings, client=None):
-        self.settings = settings
         if client is None:
             from aibot import WSClient, WSClientOptions
             bot_id, secret = settings.credentials()
@@ -76,11 +74,11 @@ class BotSender:
                 self.auth.exception()
             raise
 
-    async def send(self, text, chat_id=None):
+    async def send(self, text, chat_id):
         if not self.ready:
             return "failed", "bot_disconnected"
         try:
-            result = await asyncio.wait_for(self.client.send_message(chat_id or self.settings.chat_id,
+            result = await asyncio.wait_for(self.client.send_message(chat_id,
                 {"msgtype": "markdown", "markdown": {"content": text}}), 15)
         except Exception as exc:
             # The SDK turns negative server ACKs into RuntimeError; keep only the code.
@@ -104,7 +102,7 @@ class BotSender:
         for kind in ('text', 'image', 'file', 'mixed', 'voice'):
             self.client.on('message.' + kind, handler)
 
-    async def private_media(self, body, directory):
+    async def message_media(self, body, directory, settings):
         from .media import store_attachment
         items = (body.get('mixed') or {}).get('msg_item', []) if body['msgtype'] == 'mixed' else [body]
         lines, attachments = [], []
@@ -115,7 +113,8 @@ class BotSender:
             if kind in ('text', 'voice'):
                 text = (part.get('content') or '').strip()
                 if text:
-                    lines.append(('[语音转写] ' if kind == 'voice' else '') + text)
+                    lines.append(settings.added('ilink_voice', message=dict(transcript=text))
+                                 if kind == 'voice' else text)
                     has_text = True
             elif kind in ('image', 'file'):
                 try:
@@ -127,104 +126,5 @@ class BotSender:
                     attachments.append(attachment)
                 except Exception as exc:
                     log.warning('WeCom attachment unavailable: type=%s', type(exc).__name__)
-                    lines.append('[图片/文件：下载或解密失败，未读取内容]')
+                    lines.append(settings.added('media_unavailable', file=dict(type='图片/文件', reason='下载或解密失败')))
         return dict(content='\n'.join(lines), attachments=attachments, has_text=has_text)
-
-
-def quoted_instruction(frame, chat_id):
-    """Parse only a text quote of our existing reply header in the configured group."""
-    body = frame.get('body')
-    if not isinstance(body, dict) or body.get('chattype') != 'group' or body.get('chatid') != chat_id:
-        return None
-    if body.get('msgtype') != 'text':
-        return None
-    quote = body.get('quote')
-    if not isinstance(quote, dict) or quote.get('msgtype') != 'text':
-        return None
-    quoted = (quote.get('text') or {}).get('content', '')
-    content = (body.get('text') or {}).get('content', '')
-    sender = (body.get('from') or {}).get('userid', '')
-    msgid = body.get('msgid', '')
-    if not all(isinstance(value, str) and value.strip() for value in (quoted, content, sender, msgid)):
-        return None
-    header = re.match(r'^来源[：:]\s*([^\r\n]+)\r?\n任务[：:]\s*([0-9a-f]{12})\s*(?:\r?\n|$)', quoted.strip())
-    daily_header = re.match(r'^每日简报(?:（未完成）|助手)?\r?\n任务[：:]\s*([0-9a-f]{12})\s*(?:\r?\n|$)', quoted.strip())
-    if daily_header and re.search(r'(?:^|\s)@\S+', content) and not re.fullmatch(r'(?:@\S+\s*)+', content.strip()):
-        return dict(briefing_request=True, quoted_task=daily_header[1], quoted=quoted,
-                    content=content.strip(), sender=sender, msgid=msgid)
-    if not header or re.fullmatch(r'(?:@\S+\s*)+', content.strip()):
-        return None
-    return dict(label=header[1].strip(), quoted_task=header[2], quoted=quoted,
-                content=content.strip(), sender=sender, msgid=msgid)
-
-
-def unquoted_instruction(frame, chat_id):
-    """Unquoted group mentions go to the briefing chat, never to a guessed source."""
-    body = frame.get('body')
-    if not isinstance(body, dict) or body.get('chattype') != 'group' or body.get('chatid') != chat_id:
-        return None
-    if body.get('msgtype') != 'text' or body.get('quote'):
-        return None
-    content = (body.get('text') or {}).get('content', '')
-    sender = (body.get('from') or {}).get('userid', '')
-    msgid = body.get('msgid', '')
-    if not all(isinstance(v, str) and v.strip() for v in (content, sender, msgid)):
-        return None
-    if not re.search(r'(?:^|\s)@\S+', content) or re.fullmatch(r'(?:@\S+\s*)+', content.strip()):
-        return None
-    return dict(content=content.strip(), sender=sender, msgid=msgid)
-
-
-def binding_candidate(frame, code):
-    body = frame.get("body", {})
-    if (body.get("chattype") == "group" and body.get("chatid")
-            and body.get("msgtype") == "text"
-            and code in body.get("text", {}).get("content", "").split()):
-        return {"chat_id": body["chatid"], "sender_id": body.get("from", {}).get("userid", "")}
-    return None
-
-
-async def probe(output: Path, code: str, timeout: float):
-    """Require an explicit group test code before storing or sending to any destination."""
-    sender = BotSender(BotSettings("pending"))
-    target = asyncio.get_running_loop().create_future()
-    def receive(frame):
-        candidate = binding_candidate(frame, code)
-        if candidate and not target.done():
-            target.set_result(candidate)
-    sender.client.on("message.text", receive)
-    try:
-        await sender.start()
-        print("AUTHENTICATED; waiting for group test code", flush=True)
-        binding = await asyncio.wait_for(target, timeout)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(binding, ensure_ascii=False), encoding="utf-8")
-        sender.settings = BotSettings(binding["chat_id"])
-        status, error = await sender.send("连接测试成功：企业微信智能机器人已接通。此为测试消息，个人微信未发送任何消息。")
-        print(f"GROUP_BOUND; delivery={status}; code={error}", flush=True)
-        return 0 if status == "sent" else 1
-    finally:
-        sender.close()
-        await asyncio.sleep(0)  # Allow SDK disconnect task to run.
-
-
-def main():
-    import argparse
-    parser = argparse.ArgumentParser(description="Authenticate and bind one WeCom test group")
-    parser.add_argument("--output", type=Path, default=Path("relay-data/bot-target.json"))
-    parser.add_argument("--code", required=True)
-    parser.add_argument("--timeout", type=float, default=900)
-    args = parser.parse_args()
-    if len(args.code) < 8:
-        parser.error("Use a unique test code of at least 8 characters")
-    try:
-        return asyncio.run(probe(args.output, args.code, args.timeout))
-    except KeyboardInterrupt:
-        return 0
-    except Exception as exc:
-        print(f"Probe stopped: {type(exc).__name__}", flush=True)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

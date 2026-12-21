@@ -37,6 +37,8 @@ class InstanceLock:
 
 
 def main():
+    from . import normalize_no_proxy
+    normalize_no_proxy()
     parser = argparse.ArgumentParser(description="Read-only WeChat / WeCom bot / iLink -> Codex / OpenCode")
     parser.add_argument("--config", default="config.wecom.yaml")
     parser.add_argument("action", choices=["check", "run", "briefing"], default="check", nargs="?")

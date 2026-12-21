@@ -16,14 +16,14 @@ def split_text(text: str, limit: int = 1800) -> list[str]:
         current.append(char); size += n
     if current:
         parts.append("".join(current))
-    return parts or ["（无文字结果）"]
+    return parts
 
 
 _FILE_CITATION = re.compile(r':codex-file-citation\{(?:[^"{}]|"(?:\\.|[^"\\])*")*\}')
 _CITATION_FIELD = re.compile(r'(\w+)="((?:\\.|[^"\\])*)"')
 
 
-def channel_text(text: str) -> str:
+def channel_text(text: str, settings=None) -> str:
     """Render desktop file citations for text-only chat channels before splitting."""
     def citation(match):
         fields = dict(_CITATION_FIELD.findall(match[0]))
@@ -33,7 +33,10 @@ def channel_text(text: str) -> str:
         if not name:
             return ''
         details = [name, fields.get('sheet', ''), fields.get('range', '')]
-        return '（来源：' + ' · '.join(value for value in details if value) + '）'
+        reference = ' · '.join(value for value in details if value)
+        if settings:
+            return settings.message('file_citation', file=dict(reference=reference))
+        return '（来源：' + reference + '）'
     return _FILE_CITATION.sub(citation, text)
 
 

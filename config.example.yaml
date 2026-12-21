@@ -1,4 +1,4 @@
-# 复制为 config.wecom.yaml，填写账号、来源和企微目标；也可在管理面板编辑。
+# 首次复制为 config.wecom.yaml，先替换两处 REPLACE_ 占位符，再打开面板。
 personal_wechat_send: false
 account: REPLACE_WITH_FULL_ACCOUNT_DIRECTORY
 state_dir: relay-data
@@ -6,39 +6,69 @@ working_directory: agent-workspace
 
 # 后端可选 codex 或 opencode。切换后端会重置所有会话，切回来也从新会话开始。
 backend: codex
+# desktop 跟随桌面端，sdk 使用 Python SDK 内置版本。更换来源后保存并重启，保留会话。
+codex_cli_source: sdk
 # model 供 Codex 使用。OpenCode 可从 opencode models --standalone 选择，省略则沿用本机默认。
 # opencode_model: "provider/model"  # 可选变体格式为 provider/model#variant
 
 aibot:
-  chat_id: REPLACE_WITH_BOUND_GROUP_CHAT_ID
   bot_id_env: WECOM_BOT_ID
   secret_env: WECOM_BOT_SECRET
 
+# 企微私聊首次发消息、群内首次 @机器人 并发送文字或图文时，自动登记到来源列表。
 sources:
   - conversation: REPLACE_WITH_CONTACT_WXID
     label: 测试联系人
   # - conversation: '123456@chatroom'
   #   label: 测试群
-  #   instructions: "<DPG>\n本群的额外要求"
+  #   instructions: "<role.group>\n本群的额外要求"
 
-# 所有个人微信群统一使用的触发前缀；私聊不使用。
+# 仅个人微信群使用此触发前缀。
 group_prefix: /ai
-discover_groups: true
+# 个人微信群指令的进度和回复优先发到发送者绑定的 iLink。未绑定时沿用群出口。
+prefer_group_sender: false
+discover_groups: false
+# 开启个人微信新群通知时，同时填写下列两项，使用「来源与会话」中已登记的消息入口 ID。
+# 出口可选 ilink:账号ID:联系人ID、wecom:用户ID 或 wecom:group:群ID。
+# group_notice_to: 'wecom:用户ID'
+# group_reply_to: 'ilink:账号ID:联系人ID'
 
 # iLink 来源由面板扫码接入后添加。
-# reply_to：个人微信私聊填已接入的完整 iLink 会话 ID；群聊填 wecom:目标ID。
-# iLink 与企微私聊回原会话，reply_to 留空。
+# 个人微信私聊的 reply_to 填已接入的完整 iLink 会话 ID。个人微信群可单独指定，留空时使用 group_reply_to。
+# iLink 和企微回原会话，reply_to 留空。企微群一群一对话，引用只作本群背景。
 # accounts_file: ../公司账号.yaml
 
 # 提示词省略时使用程序默认；在面板编辑后保存相应字段。
 # instructions / private_instructions / general_instructions：群聊、公司私聊、通用助手的角色说明。
 # 群聊和公司私聊默认从 ../dx-project-assistant/skills/dx-project-overview/SKILL.md 按任务选择技能。
 # 技能路径相对于 working_directory，按实际部署位置调整角色提示词。
-# added_prompts：各场景的附加说明；单项留空可关闭该项。
-# 来源和每日简报可单独设置 instructions，引用 <DP> / <DPG> / <GPT> 扩展默认。
-# 公共 Bridge 协议始终由程序加入，包括渠道、进度、抄送与文件标记；独立角色不替换该协议。
+# 变量写成 <对象.属性>，复合属性用下划线连接。每个文件展开一次，原生图片不列路径。
+# 例如 [装箱单.pdf|C:\资料\0.pdf]，可选 <file.name> 取本地文件名 0.pdf。
+# 管理面板“提示词与消息”中可搜索、预览和编辑以下模板及其他默认消息。
+# added_prompts:
+#   base_instructions: |-
+#     <bridge.protocol>
+#     <session.info>
+#     <role.effective>
+#   welcome: ""  # 留空禁用模型问候，仍发使用提示。省略此项使用默认问候。
+#   cc_message: |-
+#     【抄送】这是一条来自👤<source.name>对话中的抄送消息。如需追问，请引用本条消息。
+#     源对话 ID：<session.id>
+#     ━━━━━━━━━━
+#     <message.text>
+#   ilink_progress: '正在处理中：<message.text>'
+#   attachments: '[<file.display_name>|<file.path>]'
+#   personal_background: |
+#     📎 用户预先发送的资料: {
+#         <source.materials>
+#     }
+# 来源和每日简报的 instructions 可用 <role.default> 引用对应的默认角色。
+# 指定角色可用 <role.private>、<role.group> 或 <role.general>。
+# 公共协议默认放在私聊身份与角色之前，独立角色不替换该协议。
 
-# 每日简报使用群聊默认角色提示词，技能入口在角色提示词中指定。
+# 每日简报按时或手动生成，使用独立对话和群聊默认角色。
 # daily_briefing:
+#   recipients:  # 简报接收组，每项填写一个完整的消息出口 ID（目前支持 iLink）
+#     - 'ilink:账号ID:联系人ID'
 #   time: '20:00'  # 北京时间，留空仅手动生成
 #   additional_histories: []  # 其他 bridge 的 messages.jsonl；按时间范围只读，不清除

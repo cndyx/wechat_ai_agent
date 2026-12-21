@@ -75,12 +75,15 @@ def test_existing_cursor_is_untouched_even_if_login_missing(tmp_path, account):
     assert path.read_bytes() == before
 
 
-def test_legacy_login_never_gets_an_extra_welcome(tmp_path, account, monkeypatch):
-    ilink.save_login(tmp_path, CREDS)
-    monkeypatch.setattr(ilink, 'load_login', lambda root: CREDS)
-    assert ilink.store_account(tmp_path, CREDS)['account'] == 'default'
-    assert ilink.take_welcome(tmp_path, CREDS, 'default', {'ilink:peer'}) == ''
-    assert not (tmp_path / 'cursor.json').exists()
+def test_migrated_account_keeps_cursor_without_welcome(tmp_path, account):
+    key, root, user = account
+    ilink.save_login(root, CREDS)
+    path = root / 'cursor.json'
+    state = dict(bot_id=CREDS['ilink_bot_id'], cursor='saved')
+    ilink.write_json(path, state)
+    assert ilink.store_account(tmp_path, CREDS)['account'] == key
+    assert ilink.take_welcome(root, CREDS, key, {user}) == ''
+    assert json.loads(path.read_text()) == state
 
 
 def test_cannot_welcome_unless_consumption_is_saved(tmp_path, account, monkeypatch):

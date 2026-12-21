@@ -5,8 +5,9 @@ from unittest.mock import AsyncMock
 import pytest
 from agent_bridge.agents.codex import CodexAdapter
 from agent_bridge.models import Attachment, ProviderRun
+from agent_bridge.relay.ilink import ILinkClient
 from agent_bridge.relay.settings import Source
-from tests.helpers import message
+from tests.helpers import CREDS, message
 
 
 def setup(service):
@@ -79,54 +80,30 @@ async def test_steer_includes_files_and_personal_background(service):
     assert await service.route_active(event)
     args = service.adapter.steer.await_args.args
     assert args[1].splitlines() == [
-        '按新图处理', '[已接收文件：图纸.pdf | local.pdf]', '', '📎 用户预先发送的资料: {', '    客户新要求', '}']
+        '按新图处理', '[图纸.pdf|local.pdf]', '', '📎 用户预先发送的资料: {', '    客户新要求', '}']
     assert args[2] == (Attachment('file', '图纸.pdf', 'local.pdf'),)
     assert not service.personal_context
 
 
-async def test_text_only_answer_lists_personal_image_inside_background(service):
+async def test_steer_passes_native_images_from_ilink_and_personal_chat(service):
     user = setup(service)
-    future = asyncio.get_running_loop().create_future()
-    service.input_waiters[user] = dict(future=future, options=[], data={}, question='q')
+    service.live_requests[user] = dict(adapter=service.adapter, event_id='original', data={})
     service.sources['wxid_other'] = Source('wxid_other', '甲', reply_to=user)
     photo = Attachment('image', '现场.jpg', 'img.jpg')
     service.personal_context['wxid_other'] = [dict(message_id='wx', text='[图片]', attachments=(photo,))]
-    assert await service.route_active(message(user, '用这一张', 'answer'))
-    prompt = future.result()
-    assert prompt.count('img.jpg') == 1
-    assert prompt.splitlines() == [
-        '用这一张', '', '📎 用户预先发送的资料: {', '    [已接收图片：现场.jpg | img.jpg]', '}']
+    event = message(user, '比较两张图')
+    event[2]['attachments'] = [dict(kind='image', name='照片.png', path='img.png')]
+    assert await service.route_active(event)
+    _, prompt, attachments = service.adapter.steer.await_args.args
+    assert prompt.splitlines() == ['比较两张图', '', '📎 用户预先发送的资料: {', '    [1 张图片]', '}']
+    assert attachments == (Attachment('image', '照片.png', 'img.png'), photo)
+    assert not service.personal_context
 
 
-async def test_text_only_question_keeps_image_access(service):
-    user = setup(service)
-    future = asyncio.get_running_loop().create_future()
-    service.input_waiters[user] = dict(future=future, options=[], data={}, question='q')
-    answer = message(user, '看这张图', 'answer')
-    answer[2]['attachments'] = [dict(kind='image', name='照片.png', path='img.png')]
-    assert await service.route_active(answer)
-    assert future.result() == '[已接收图片：照片.png | img.png]\n看这张图'
-
-
-async def test_ilink_question_answer_is_submitted_immediately(service):
-    user = setup(service)
-    future = asyncio.get_running_loop().create_future()
-    service.input_waiters[user] = dict(future=future, owner=None, options=[], data={}, question='q')
-    service.enqueue(message(user, '改为检查尺寸', 'answer'))
-    assert service.pending.qsize() == 1 and not service.private_timers
-    await service.dispatch(await service.next_event())
-    assert future.result() == '改为检查尺寸'
-    assert not service.adapter.calls
-
-
-@pytest.mark.parametrize('waiting_for_answer', [True, False])
-async def test_ilink_attachment_reminder_does_not_answer_or_steer_until_text(service, monkeypatch, waiting_for_answer):
+async def test_attachment_reminder_waits_for_voice_instruction_before_steer(service, monkeypatch, tmp_path):
     monkeypatch.setattr('agent_bridge.relay.service.ATTACHMENT_REMINDER_SECONDS', .01)
     user = setup(service)
     service.live_requests[user] = dict(adapter=service.adapter, event_id='original', data={})
-    if waiting_for_answer:
-        future = asyncio.get_running_loop().create_future()
-        service.input_waiters[user] = dict(future=future, owner=None, options=[], data={}, question='q')
     reminded = asyncio.Event()
 
     def on_reply(*args, **kwargs):
@@ -141,21 +118,16 @@ async def test_ilink_attachment_reminder_does_not_answer_or_steer_until_text(ser
     service.send_reply.assert_awaited_once()
     assert service.pending.empty() and not service.adapter.calls
     service.adapter.steer.assert_not_awaited()
-    if waiting_for_answer:
-        assert not future.done()
 
-    service.enqueue(message(user, '改为检查尺寸', 'answer'))
+    client = ILinkClient(tmp_path, CREDS, client=AsyncMock())
+    voice = await client.message_data(dict(from_user_id='peer', context_token='voice',
+        item_list=[dict(type=3, voice_item=dict(text='改为检查尺寸'))]), 'voice')
+    service.enqueue(('voice', user, voice))
     assert service.pending.qsize() == 1
     await service.dispatch(await service.next_event())
-    if waiting_for_answer:
-        content = future.result()
-        service.adapter.steer.assert_not_awaited()
-    else:
-        service.adapter.steer.assert_awaited_once()
-        task, content, attachments = service.adapter.steer.await_args.args
-        assert task == 'original' and attachments == (Attachment('file', '图纸.pdf', 'local.pdf'),)
-    assert content == '[已接收文件：图纸.pdf | local.pdf]\n改为检查尺寸'
-    assert service.live_requests[user]['data']['context_token'] == 'answer'
+    service.adapter.steer.assert_awaited_once_with('original', '[图纸.pdf|local.pdf]\n[🗣️语音转写] 改为检查尺寸',
+                                                    (Attachment('file', '图纸.pdf', 'local.pdf'),))
+    assert service.live_requests[user]['data']['context_token'] == 'voice'
     assert not service.adapter.calls and not service.private_buffers
 
 

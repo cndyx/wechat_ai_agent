@@ -66,7 +66,7 @@ async def test_ilink_adds_peer_and_account_without_reconnecting_existing(service
     path, raw = config
     clients = []
     class Client:
-        def __init__(self, root, account):
+        def __init__(self, root, account, *, settings):
             self.credentials = {'ilink_bot_id': account}
             self.account = account
             clients.append(self)

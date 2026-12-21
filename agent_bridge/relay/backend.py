@@ -25,11 +25,12 @@ def make_adapter(settings, instructions=None, *, server=None, title=None):
         return OpenCodeAdapter(settings.working_directory, settings.active_model, instructions, server=server, title=title)
     return CodexAdapter(CodexAdapterSettings(
         model=settings.model, sandbox='full-access', approval_mode='never',
-        base_instructions=instructions, project_id=settings.codex_project_id))
+        base_instructions=instructions, project_id=settings.codex_project_id,
+        cli_source=settings.codex_cli_source))
 
 
-def reply_text(result):
-    return getattr(result.final_result, 'final_response', None) or 'Agent 已完成任务，但没有返回文本结果。'
+def reply_text(result, settings):
+    return getattr(result.final_result, 'final_response', None) or settings.message('no_model_text')
 
 
 async def reset_backend(settings, sessions, *, pinned_ids=()):

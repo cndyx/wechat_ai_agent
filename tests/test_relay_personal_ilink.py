@@ -73,8 +73,8 @@ async def test_personal_mixed_media_keeps_text_between_photos(service, tmp_path)
     await run_event(service, ilink('核对装箱单。'))
     request = service.adapter.calls[-1][1]
     assert request.prompt.splitlines() == [
-        '核对装箱单。', '', AddedPrompts.personal_background + ': {', '    [1 张图片]', '    这是第一批。',
-        '    [1 张图片]', '    [已接收文件：装箱单.pdf | 0.pdf]', '}']
+        '核对装箱单。', '', '📎 用户预先发送的资料: {', '    [1 张图片]', '    这是第一批。',
+        '    [1 张图片]', '    [装箱单.pdf|0.pdf]', '}']
     assert request.input_attachments == (photo, photo, file)
 
 
@@ -82,7 +82,8 @@ async def test_personal_text_images_and_commands_wait_for_bound_ilink_request(se
     configure(service, tmp_path)
     attachment = Attachment('image', 'photo.png', 'local.png')
     service.media = SimpleNamespace(prepare=lambda *args: ('图片正文', (attachment,)))
-    service.settings = replace(service.settings, added_prompts=AddedPrompts(personal_background='自定义个人背景'))
+    service.settings = replace(service.settings,
+        added_prompts=AddedPrompts(personal_background='自定义个人背景: {\n    <source.materials>\n}'))
     for value in [personal_event(service, content='现场变更。'),
                   personal_event(service, type='图片', local_id=2),
                   personal_event(service, content='/new', local_id=3)]:
@@ -94,7 +95,8 @@ async def test_personal_text_images_and_commands_wait_for_bound_ilink_request(se
     assert service.sources['wxid_test'].reply_to == 'ilink:first:peer'
     assert not service.adapter.calls and len(service.personal_context['wxid_test']) == 3
     await run_event(service, ilink('/status', 'status'))
-    assert '3 条待提交' in service.ilinks['first'].send.call_args.args[1]
+    status = service.ilinks['first'].send.call_args.args[1]
+    assert '待提交' not in status and '绑定来源' not in status and '/bind' not in status
     await run_event(service, ilink('/help', 'help'))
     assert len(service.personal_context['wxid_test']) == 3
     await run_event(service, ilink('请处理以上内容。'))
@@ -146,7 +148,12 @@ async def test_personal_photo_rechecks_local_best_on_submit(service, tmp_path, i
     assert f'[1 张{selected}]' in request.prompt and '.jpg' not in request.prompt
 
 
-async def test_personal_file_alone_is_inside_background(service, tmp_path):
+@pytest.mark.parametrize('template,current,prior', [
+    (AddedPrompts.attachments, '[订单.pdf|1.pdf]', '[图纸.pdf|0.pdf]'),
+    ('<file.type> <file.path>（<file.display_name>）', '文件 1.pdf（订单.pdf）', '文件 0.pdf（图纸.pdf）'),
+])
+async def test_personal_file_alone_is_inside_background(service, tmp_path, template, current, prior):
+    service.settings = replace(service.settings, added_prompts=AddedPrompts(attachments=template))
     configure(service, tmp_path)
     await bind(service, '张三')
     file = Attachment('file', '图纸.pdf', '0.pdf')
@@ -158,8 +165,8 @@ async def test_personal_file_alone_is_inside_background(service, tmp_path):
     prompt = service.adapter.calls[-1][1].prompt
     assert prompt.count('图纸.pdf') == 1
     assert prompt.splitlines() == [
-        '核对图纸。', '[已接收文件：订单.pdf | 1.pdf]', '', '📎 用户预先发送的资料: {',
-        '    [已接收文件：图纸.pdf | 0.pdf]', '}']
+        '核对图纸。', current, '', '📎 用户预先发送的资料: {',
+        '    ' + prior, '}']
 
 
 async def test_missing_personal_file_is_checked_again_before_ilink_request(service, tmp_path):
@@ -186,7 +193,7 @@ async def test_binding_uses_ilink_id_and_rejects_unknown_target(service, tmp_pat
     service.self_nickname = '接收助手'
     await run_event(service, ilink('/bind', 'start'))
     guide, command = [c.args[1] for c in service.ilinks['first'].send.await_args_list]
-    assert '发给「接收助手」' in guide and '/bind' not in guide
+    assert guide == '请复制下一条指令，发给👤"接收助手"。\n回这里发 /whoami 查看绑定结果。'
     assert command == '/bind ilink:first:peer'
     service.ilinks['first'].send_file.assert_not_awaited()
     await run_event(service, personal_event(service, content='/bind unknown'))
@@ -253,7 +260,7 @@ async def test_new_help_tracks_rebinding_across_accounts_with_the_same_peer(serv
     async def new_help(account, ident):
         await service.handle(ilink('/new', ident, account))
         tip = service.ilinks[account].send.await_args_list[-2].args[1]
-        assert '转发给「接收助手」' in tip and '张三' not in tip
+        assert '转发给👤"接收助手"' in tip and '张三' not in tip
         return tip
 
     await bind(service, '张三', 'first')
@@ -266,8 +273,8 @@ async def test_new_help_tracks_rebinding_across_accounts_with_the_same_peer(serv
 
 async def test_ilink_prompt_skips_model_and_new_greets_with_current_token(service, tmp_path):
     configure(service, tmp_path)
-    await run_event(service, ilink('/prompt set <GPT>', 'prompt'))
-    assert service.sources['ilink:first:peer'].instructions == '<GPT>'
+    await run_event(service, ilink('/prompt set <role.general>', 'prompt'))
+    assert service.sources['ilink:first:peer'].instructions == '<role.general>'
     await run_event(service, ilink('/prompt', 'view'))
     assert service.ilinks['first'].send.call_args.args[1].endswith(service.settings.general_instructions)
     assert not service.adapter.calls and not service.bot.calls
@@ -325,9 +332,8 @@ async def test_unbound_ilink_cannot_consume_another_persons_context(service, tmp
 async def test_manual_group_outlet_routes_to_wecom_private(service, tmp_path):
     configure(service, tmp_path)
     service.sources['test@chatroom'] = Source('test@chatroom', '测试群', prefix='/ai', reply_to='wecom:employee')
-    service.deliver = AsyncMock(return_value='sent')
     await service.send_reply('正文', '', 'task', 'test@chatroom', {})
-    assert service.deliver.call_args.kwargs['target']=='employee'
+    assert service.bot.calls == [('employee', '正文')]
 
 
 def test_manual_outlet_rejects_unknown_and_cross_transport(config):
@@ -336,9 +342,9 @@ def test_manual_outlet_rejects_unknown_and_cross_transport(config):
     control = PanelControl(path)
     raw['sources'][0]['reply_to']='ilink:missing'
     with pytest.raises(ValueError, match='完整 iLink'): control.validate(raw)
-    raw['sources'].append(dict(conversation='ilink:peer', label='iLink'))
-    raw['sources'][0]['reply_to']='ilink:peer'
-    assert control.validate(raw).sources[0].reply_to=='ilink:peer'
+    raw['sources'].append(dict(conversation='ilink:first:peer', label='iLink', ilink_account='first'))
+    raw['sources'][0]['reply_to']='ilink:first:peer'
+    assert control.validate(raw).sources[0].reply_to=='ilink:first:peer'
     raw['sources'][1]['reply_to']='wxid_test'
     with pytest.raises(ValueError, match='原会话'): control.validate(raw)
 
@@ -415,3 +421,23 @@ async def test_wecom_clear_cancels_attachment_reminder_without_reset(service, tm
     assert not service.adapter.calls
     service.adapter.archive_session.assert_not_awaited()
     service.send_reply.assert_awaited_once()
+
+
+@pytest.mark.parametrize('conversation,account', [('ilink:peer', ''), ('ilink:first:peer', 'second')])
+def test_ilink_requires_matching_account(config, conversation, account):
+    from agent_bridge.relay.panel_control import PanelControl
+    path, raw = config
+    raw['sources'].append(dict(conversation=conversation, label='iLink', ilink_account=account))
+    with pytest.raises(ValueError, match='matching account'):
+        PanelControl(path).validate(raw)
+
+
+async def test_custom_binding_instruction_roundtrip(service, tmp_path):
+    configure(service, tmp_path)
+    service.settings = replace(service.settings, added_prompts=AddedPrompts(
+        bind_guide='转发下一条。', bind_command='/bind 接入「<source.id>」', ilink_reply='答：<message.text>'))
+    await run_event(service, ilink('/bind', 'new-bind'))
+    guide, command = [call.args[1] for call in service.ilinks['first'].send.await_args_list]
+    assert guide == '转发下一条。' and command == '/bind 接入「ilink:first:peer」'
+    await run_event(service, personal_event(service, content=command, local_id=78))
+    assert service.sources['wxid_test'].reply_to == 'ilink:first:peer'

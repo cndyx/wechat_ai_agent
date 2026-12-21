@@ -77,6 +77,39 @@ def test_forward_full_text_is_preserved(tmp_path):
     assert body in Path(attachments[0].path).read_text(encoding='utf-8')
 
 
+def test_forward_templates_preserve_data_and_only_attach_hint_to_preview(service, tmp_path):
+    custom = replace(service.settings.added_prompts,
+        forward_header='【<record.title>】', forward_line='<sender.name><message.time> / <message.text>',
+        forward_item='<file.type>|<file.display_name>', media_unavailable='注意 <file.type><file.reason>',
+        forward_summary='<record.hint>\n<record.excerpt>\n<record.notes>', forward_record='见附件')
+    downloader = SimpleNamespace(download_forward_files=lambda *a, **k: {'missing': [1]})
+    reader = MediaReader(None, tmp_path, downloader, settings=replace(service.settings, added_prompts=custom))
+    content = card(19, '<recorditem><![CDATA[<recordinfo><datalist>'
+        '<dataitem datatype="1"><sourcename>甲</sourcename><sourcetime>08:00</sourcetime>'
+        '<datadesc>核对 &lt;role.private&gt; 和 &lt;record.hint&gt;</datadesc></dataitem>'
+        '<dataitem datatype="8"><sourcename>乙</sourcename><datatitle>清单.pdf</datatitle></dataitem>'
+        '</datalist></recordinfo>]]></recorditem>')
+    text, files = reader.prepare('record', 'group', dict(kind='文件/链接/卡片', local_id=1, content=content))
+    expected = '【测试】\n甲 08:00 / 核对 <role.private> 和 <record.hint>\n乙 / 文件|清单.pdf'
+    assert text == f'见附件\n{expected}\n注意 部分记录内文件未下载或校验失败'
+    assert Path(files[0].path).read_text(encoding='utf-8') == expected
+
+
+def test_wechat_card_location_and_missing_media_templates(service, tmp_path):
+    custom = replace(service.settings.added_prompts, wechat_field='<field.label>=<field.value>',
+        wechat_location='定位 <location.fields>', wechat_card='<card.title>/<card.type> <card.fields>',
+        wechat_file_missing='缺少 <file.display_name>', media_unavailable='<file.type>/<file.reason>')
+    downloader = SimpleNamespace(download_file=lambda *a, **k: None, download_image=lambda *a, **k: None)
+    reader = MediaReader(None, tmp_path, downloader, settings=replace(service.settings, added_prompts=custom))
+    for kind, content, expected in [
+        ('位置', '<msg><location poiname="园区" label="西门"/></msg>', '定位 名称=园区\n地址=西门'),
+        ('文件/链接/卡片', card(5, '<des>合同</des>'), '测试/5 说明=合同'),
+        ('位置', '<msg/>', '位置/缺少位置元数据'),
+        ('文件/链接/卡片', '<msg/>', '文件/链接/卡片/缺少元数据'),
+        ('文件', card(6), '缺少 测试'), ('图片', '', '图片/本地缓存不可用'), ('文件', '<msg>', '文件/读取失败')]:
+        assert reader.prepare('event', 'user', dict(kind=kind, content=content, local_id=2)) == (expected, ())
+
+
 async def test_group_media_reaches_next_request(service, tmp_path):
     group_event(service, 'prepare')
     def download(*args, **kwargs):
@@ -169,7 +202,7 @@ def test_link_card_preserves_description_content_and_url(tmp_path):
 
 @pytest.mark.parametrize('kind,content,expected', [
     ('位置', '<msg/>', '缺少位置元数据'),
-    ('位置', '<msg><location/></msg>', '元数据为空'),
+    ('位置', '<msg><location/></msg>', '缺少位置元数据'),
     ('位置', '<msg>', '读取失败'),
     ('文件/链接/卡片', card(999), '卡片未提供说明、内容或链接'),
 ])
@@ -277,7 +310,7 @@ async def test_file_cards_use_sdk_and_reach_group_model(service, wechat_files, k
     attachment, = request.input_attachments
     assert attachment.name == '气割.zip'
     assert Path(attachment.path).read_bytes() == data
-    assert request.prompt.count(f'[已接收文件：气割.zip | {attachment.path}]') == 1
+    assert request.prompt.count(f'[气割.zip|{attachment.path}]') == 1
     assert '等待微信下载' not in request.prompt and '_file_result' not in request.prompt
     assert not auto.status()['pending'] and not service.media.pending_files
 

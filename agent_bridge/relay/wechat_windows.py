@@ -25,13 +25,14 @@ def maintenance_targets(state_dir, targets):
         path.unlink(missing_ok=True)
 
 
-def open_missing_windows(missing):
+def open_missing_windows(db, missing):
     from .wechat_window_sdk import open_chats
 
     titles, hwnd = _window_titles()
     if hwnd:
-        open_chats(hwnd, [name for name in missing.values() if name not in titles
-                          and not name.endswith(('（绑定显示名重复）', '（未找到微信显示名）'))])
+        names = [name for name in missing.values() if name not in titles
+                 and not name.endswith(('（绑定显示名重复）', '（未找到微信显示名）'))]
+        open_chats(db, hwnd, names)
 
 
 def window_targets(sources) -> dict[str, str]:

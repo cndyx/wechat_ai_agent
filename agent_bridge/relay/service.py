@@ -10,26 +10,27 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import replace
 from itertools import groupby
-from pathlib import Path
-from textwrap import indent
+from pathlib import Path, PureWindowsPath
 from uuid import uuid4
 
 from .backend import make_adapter, reply_text, reset_backend
+from agent_bridge.agents.codex_cli import resolve_codex_cli
 from agent_bridge.models import AgentContext, AgentRequest, ConversationType, NativeSession, UnifiedMessage, Attachment
 
-from .settings import Settings, Source, WELCOME_PROMPT
+from .settings import Settings, Source, is_group
+from .accounts import Accounts, session_instructions, source_identity
 from .sessions import Sessions
 from .text import split_text, channel_text, output_files
 from .history import MessageHistory
 from .ilink import attachment_kind
 from .generated_images import generated_images
-from .cc import CC_NOTICE, named_targets, source_hint, split_copies
+from .cc import named_targets, source_location, split_copies
+from .messages import NO_REPLY
 
 log = logging.getLogger(__name__)
 IMAGE_QUALITY = {'[缩略图]': 1, '[图片]': 2, '[原图]': 3}
 GROUP_IDLE_SECONDS = 180
 ATTACHMENT_REMINDER_SECONDS = 10
-NO_REPLY = "[[NO_REPLY]]"
 
 
 def resolve_sources(db, sources: tuple[Source, ...]) -> dict[str, Source]:
@@ -127,16 +128,15 @@ class Service:
         self.active_task = None
         self.active_user = None
         self.processing_lock = asyncio.Lock()
-        self.lock_owner = None
+        self.cli_ready = asyncio.Event()
+        self.cli_ready.set()
         self.running_tasks = {}
         self.last_tasks = {}
-        self.input_waiters = {}
         self.live_requests = {}
         self.input_locks = {}
         self.reset_tasks = {}
         self.newall_task = None
         self.inflight_native = {}
-        from .accounts import Accounts
         self.accounts = Accounts(settings.accounts_file)
         self.listener = None
         self.discovered_groups = {}
@@ -151,25 +151,12 @@ class Service:
         if self.injected_adapter is not None:
             return self.adapter
         if user not in self.source_adapters:
-            instructions = self.settings.prompt_for(user, source.instructions)
-            if not user.endswith('@chatroom'):
-                identity = self.identity_for(user)
-                instructions += ('\n\n【Bridge 会话信息】\n会话所属人：' + identity.get('姓名', '未登记姓名')
-                    + '\n渠道：' + identity['渠道'] + '\n渠道标识：' + identity['渠道标识'])
+            instructions = session_instructions(self.settings, self.accounts, self.sources, user)
             self.source_adapters[user] = make_adapter(self.settings, instructions, server=self.server, title=source.label)
         return self.source_adapters[user]
 
     def identity_for(self, user, display_name=''):
-        identity = self.accounts.identity(user, display_name)
-        if user.startswith('ilink:') and '姓名' not in identity:
-            names = {self.accounts.identity(wxid).get('姓名') for wxid, source in self.sources.items()
-                     if wxid.startswith('wxid_') and source.reply_to == user} - {None}
-            if not names and user in self.sources and self.sources[user].ilink_name:
-                names.add(self.sources[user].ilink_name)
-            if len(names) == 1:
-                identity.pop('显示名', None)
-                identity['姓名'] = names.pop()
-        return identity
+        return source_identity(self.accounts, self.sources, user, display_name)
 
     def sender_identity(self, user, data):
         sender = data.get('sender', '')
@@ -180,9 +167,8 @@ class Service:
         return self.identity_for(sender, data.get('sender_name', ''))
 
     def with_sender(self, user, data, prompt):
-        if not data.get('silent_review') and (user.endswith('@chatroom') or data.get('origin') == 'wecom'):
-            return ('【Bridge 本次发送者】\n'
-                    + json.dumps(self.sender_identity(user, data), ensure_ascii=False) + '\n\n' + prompt)
+        if not data.get('silent_review') and is_group(user):
+            return self.settings.with_sender(user, self.sender_identity(user, data), prompt)
         return prompt
 
     @staticmethod
@@ -191,13 +177,10 @@ class Service:
 
     @staticmethod
     def is_reset(data):
-        content = data.get('content', '').strip()
-        if data.get('origin') == 'wecom':
-            content = re.sub(r'(?<!\S)@\S+\s*', '', content).strip()
-        return data.get('kind') == '文本' and content == '/new'
+        return data.get('kind') == '文本' and data.get('content', '').strip() == '/new'
 
     def welcome_data(self, data):
-        prompt = self.settings.added('welcome').strip() or WELCOME_PROMPT
+        prompt = self.settings.added('welcome').strip()
         return dict(kind='文本', content=prompt, sender='bridge', welcome=True,
                     origin=data['origin'], reply_target=data.get('reply_target', ''),
                     context_token=data.get('context_token'))
@@ -218,8 +201,9 @@ class Service:
     async def reset_conversation(self, event, interrupted=None, notify=True):
         event_id, user, data = event
         source = self.sources.get(user)
-        header = f'来源：{source.label}\n任务：{event_id[:12]}\n' if source else f'每日简报助手\n任务：{event_id[:12]}\n'
+        header = self.reply_frame(event_id, source) if source else ''
         try:
+            await self.cli_ready.wait()
             if interrupted is not None:
                 with suppress(asyncio.CancelledError):
                     await interrupted
@@ -257,19 +241,17 @@ class Service:
             log.info('Session reset: id=%s', event_id[:12])
             if notify:
                 if archive_busy:
-                    reply = '已重置，旧对话被其他 Codex 进程占用，未能归档。请在占用该对话的客户端归档。'
+                    reply = self.settings.message('reset_busy')
                 elif archive_failed:
-                    reply = '已重置，旧对话未能归档，详情已记录日志。'
+                    reply = self.settings.message('reset_archive_failed')
                 else:
-                    reply = '已重置，旧对话已归档。'
-                if data.get('origin') not in {'ilink', 'wecom_private'}:
-                    reply += '下一条请求使用新对话。'
+                    reply = self.settings.message('reset_success')
                 await self.send_reply(reply, header, event_id, user, data, source)
             return True
         except Exception as exc:
             log.error('Session reset failed: id=%s type=%s detail=%s', event_id[:12], type(exc).__name__, str(exc))
             if notify:
-                await self.send_reply('重置未完成，请查看运行日志后重试。', header, event_id, user, data, source)
+                await self.send_reply(self.settings.message('reset_failed'), header, event_id, user, data, source)
             return False
 
     async def reset_all_ilink(self, event):
@@ -291,26 +273,23 @@ class Service:
                 if not await self.reset_conversation((event_id, user, {'origin': 'ilink'}), notify=False):
                     reset_failed.append(self.sources[user].label)
             if reset_failed:
-                return '部分重置失败：' + '、'.join(reset_failed) + '；未广播完成通知，请查看日志。'
+                return self.settings.message('reset_all_failed', reset=dict(names='、'.join(reset_failed)))
             notified = 0
-            failed, unconfirmed = [], []
+            issues = {}
             for user in users:
-                notice = '管理员已经重置所有对话。\n\n' + self.usage_guide(user, 'ilink')
+                notice = self.settings.message('reset_all', message=dict(guide=self.usage_guide(user, 'ilink')))
                 route = event[2] if user == event[1] else {'origin': 'ilink'}
                 status = await self.send_reply(notice, '', event_id, user, route, self.sources[user])
                 if status == 'sent':
                     notified += 1
-                elif status == 'unknown':
-                    unconfirmed.append(self.sources[user].label)
                 else:
-                    failed.append(self.sources[user].label)
+                    label = '发送未确认' if status == 'unknown' else '发送失败'
+                    issues.setdefault(label, []).append(self.sources[user].label)
             self.record('ilink_reset_all', event_id=event_id, conversations=users, notified=notified)
             log.info('iLink reset all: id=%s conversations=%d notified=%d', event_id[:12], len(users), notified)
-            summary = f'已重置全部 {len(users)} 个 iLink 对话，通知发送成功 {notified}/{len(users)}。'
-            if failed:
-                summary += '\n发送失败：' + '、'.join(failed)
-            if unconfirmed:
-                summary += '\n发送未确认：' + '、'.join(unconfirmed)
+            summary = self.settings.message('reset_summary', reset=dict(total=len(users), sent=notified))
+            for status, names in issues.items():
+                summary += '\n' + self.settings.message('reset_issue', reset=dict(status=status, names='、'.join(names)))
             return summary
         finally:
             for user in users:
@@ -323,8 +302,9 @@ class Service:
 
     async def run_event(self, event):
         task = asyncio.current_task()
-        user = 'daily-briefing' if event[2].get('daily_briefing') else event[1]
+        user = event[1]
         try:
+            await self.cli_ready.wait()
             async with self.input_locks.setdefault(user, asyncio.Lock()):
                 if await self.route_active(event):
                     return
@@ -343,16 +323,10 @@ class Service:
                 if event[2].get('welcome') and not success:
                     return
             await self.processing_lock.acquire()
-            self.lock_owner = task
             self.active_task, self.active_user = task, user
             await self.handle(event)
         finally:
-            waiter = self.input_waiters.get(user)
-            if waiter and waiter['owner'] is task:
-                waiter['future'].cancel()
-                self.input_waiters.pop(user, None)
-            if self.lock_owner is task:
-                self.lock_owner = None
+            if self.active_task is task:
                 self.processing_lock.release()
                 self.active_task = self.active_user = None
             self.running_tasks.pop(task, None)
@@ -360,7 +334,7 @@ class Service:
                 self.last_tasks.pop(user, None)
 
     def dispatch(self, event):
-        user = 'daily-briefing' if event[2].get('daily_briefing') else event[1]
+        user = event[1]
         task = asyncio.create_task(self.run_event(event))
         self.running_tasks[task] = user
         def finished(task):
@@ -372,67 +346,36 @@ class Service:
         task.add_done_callback(finished)
         return task
 
-    async def wait_without_worker(self, owner, future):
-        """Let other conversations run while waiting for input or a WeChat file."""
-        if owner is None or self.lock_owner is not owner:
+    async def wait_for_download(self, download):
+        """Other conversations can run while WeChat downloads a file."""
+        task = asyncio.current_task()
+        future = asyncio.shield(asyncio.wrap_future(download))
+        if task is not self.active_task:
             return await future
         user = self.active_user
-        self.lock_owner = self.active_task = self.active_user = None
+        self.active_task = self.active_user = None
         self.processing_lock.release()
         try:
             return await future
         finally:
-            if not owner.done() and not owner.cancelling():
+            if not task.cancelling():
                 await self.processing_lock.acquire()
-                if owner.done() or owner.cancelling():
-                    self.processing_lock.release()
-                else:
-                    self.lock_owner = owner
-                    self.active_task, self.active_user = owner, user
+                self.active_task, self.active_user = task, user
 
-    async def request_input(self, params, event_id, user, data, source):
-        owner = self.active_task
-        answers = {}
-        for question in params.get('questions', []):
-            future = asyncio.get_running_loop().create_future()
-            options = question.get('options') or []
-            text = question['question']
-            for index, option in enumerate(options, 1):
-                text += f"\n{index}. {option['label']}"
-                if option.get('description'): text += '：' + option['description']
-            text += '\n回复序号或直接输入答案。' if options else '\n请直接回复答案。'
-            waiter = dict(future=future, owner=owner, options=options, data=data,
-                          origin=data.get('origin'), question=question['id'])
-            self.input_waiters[user] = waiter
-            try:
-                status = await self.send_reply(text, f'来源：{source.label}\n任务：{event_id[:12]}\n',
-                    event_id, user, data, source)
-                if status != 'sent':
-                    raise RuntimeError('Question delivery failed')
-                self.record('input_requested', event_id=event_id, conversation=user,
-                            question=question['question'], options=options)
-                value = await self.wait_without_worker(owner, future)
-                answers[question['id']] = {'answers': [value]}
-            finally:
-                if self.input_waiters.get(user) is waiter:
-                    self.input_waiters.pop(user, None)
-        return {'answers': answers}
-
-    @staticmethod
-    def attachment_lines(attachments, text_only):
+    def attachment_lines(self, user, attachments):
         for item in attachments:
-            if item.kind == 'image' and not text_only:
+            if item.kind == 'image':
                 continue  # Images are attached directly.
-            kind = '图片' if item.kind == 'image' else '文件'
-            name = ' '.join((item.name or Path(item.path).name).splitlines())
-            yield f'[已接收{kind}：{name} | {item.path}]'
+            name = PureWindowsPath(item.path).name
+            file = dict(display_name=' '.join((item.name or name).splitlines()), name=name,
+                        path=item.path, type='文件')
+            yield self.settings.added('attachments', user, file=file)
 
-    def with_attachments(self, user, text, attachments, *, text_only=False):
-        if not attachments:
-            return text
-        # Mixed iLink requests already list each file beside its own source.
-        lines = [line for line in self.attachment_lines(attachments, text_only) if line not in text]
-        return '\n'.join(filter(None, (self.settings.added('attachments', user), *lines, text)))
+    def with_attachments(self, user, text, attachments):
+        files = '\n'.join(self.attachment_lines(user, attachments))
+        if files and text:
+            return self.settings.added('request_with_files', user, message=dict(attachments=files, text=text))
+        return files or text
 
     async def prepare_event(self, event_id, user, data):
         if '_prepared_attachments' in data:
@@ -441,8 +384,7 @@ class Service:
             contents, attachments = [], ()
             for item_id, _, item in data['batch']:
                 prepared, media = await self.prepare_message(item_id, user, item)
-                contents.append(prepared['content'] if prepared['kind'] == '文本' else
-                                f"[{prepared['kind']}：已收到，未读取或解析该媒体内容]")
+                contents.append(prepared['content'])
                 attachments += media
             data['content'] = '\n\n'.join(filter(None, contents))
         else:
@@ -457,13 +399,13 @@ class Service:
             if event:
                 download = event[2].get('_file_result')
                 if download and not download.done():
-                    await self.wait_without_worker(asyncio.current_task(), asyncio.shield(asyncio.wrap_future(download)))
+                    await self.wait_for_download(download)
                 prepared, media = await self.prepare_message(*event)
                 if not item.get('attachments') or (media and IMAGE_QUALITY.get(prepared['content'], 0)
                                                    > IMAGE_QUALITY.get(item['text'], 0)):
                     item['text'], item['attachments'] = prepared['content'], media
 
-    async def personal_background(self, event_id, user, prompt, attachments, *, text_only=False):
+    async def personal_background(self, event_id, user, prompt, attachments):
         current_attachments = attachments
         background = []
         for wxid, private_source in list(self.sources.items()):
@@ -473,24 +415,31 @@ class Service:
                 await self.refresh_context_media(context)
                 lines = []
                 for marker, batch in groupby(context, lambda m: m['text'] if m['attachments'] else None):
-                    if marker in IMAGE_QUALITY and not text_only:
-                        lines.append(f'[{sum(1 for _ in batch)} 张{marker[1:-1]}]')
+                    if marker in IMAGE_QUALITY:
+                        image = dict(count=sum(1 for _ in batch), quality=marker[1:-1])
+                        summary = self.settings.added('image_summary', user, image=image)
+                        if summary:
+                            lines.append(summary)
                     else:
                         for item in batch:
                             if marker != '[文件]' and marker not in IMAGE_QUALITY:
                                 lines.append(item['text'])
-                            lines.extend(self.attachment_lines(item['attachments'], text_only))
+                            lines.extend(self.attachment_lines(user, item['attachments']))
                 if lines:
                     background.append((private_source.label, '\n'.join(lines)))
                 attachments += tuple(a for item in context for a in item['attachments'])
                 self.record('personal_context_submitted', event_id=event_id, conversation=user,
                             source=wxid, message_ids=[item['message_id'] for item in context])
         if background:
-            title = self.settings.added('personal_background', user)
-            blocks = [body if len(background) == 1 else f'【{label}】\n{body}' for label, body in background]
-            heading = f'{title}: {{' if title else '{'
-            files = self.attachment_lines(current_attachments, text_only)
-            prompt = '\n'.join((prompt, *files, '', heading, indent('\n'.join(blocks), '    '), '}'))
+            blocks = [body if len(background) == 1 else self.settings.added(
+                'personal_source', user, source=dict(name=label, materials=body)) for label, body in background]
+            section = self.settings.added('personal_background', user, source=dict(materials='\n'.join(blocks)))
+            files = '\n'.join(self.attachment_lines(user, current_attachments))
+            if files:
+                prompt = self.settings.added('personal_files', user, message=dict(text=prompt, attachments=files))
+            prompt = self.settings.added('personal_request', user, message=dict(text=prompt), source=dict(materials=section))
+        else:
+            prompt = self.with_attachments(user, prompt, current_attachments)
         return prompt, attachments
 
     async def route_active(self, event):
@@ -499,44 +448,30 @@ class Service:
         if (data.get('welcome') or (reset and not reset.done())
                 or self.is_personal(user, data) or self.is_reset(data) or data.get('management_command')
                 or data.get('context_only') or data.get('silent_review')
-                or data.get('daily_briefing') or data.get('briefing_request')):
+                or data.get('daily_briefing')):
             return False
-        waiter = self.input_waiters.get(user)
         live = self.live_requests.get(user)
-        if not waiter and not live:
-            return False
-        data, attachments = await self.prepare_event(event_id, user, data)
-        # Preparation may finish after the task or its question ended.
-        waiter = self.input_waiters.get(user)
-        live = self.live_requests.get(user)
-        if not waiter and not live:
-            return False
-        content = data['content'].strip()
-        if waiter and not waiter['future'].done():
-            options = waiter['options']
-            if content.isdecimal() and 1 <= int(content) <= len(options):
-                content = options[int(content) - 1]['label']
-        if data.get('origin') == 'wecom' and data.get('quoted'):
-            content = (self.settings.added('wecom_followup', user) + '\n'
-                       + json.dumps({'引用回复': data['quoted'], '本次明确要求': content}, ensure_ascii=False))
-        text_only = bool(waiter and not waiter['future'].done())
-        if data.get('origin') == 'ilink':
-            content, attachments = await self.personal_background(event_id, user, content, attachments,
-                                                                   text_only=text_only)
-            data['content'], data['_prepared_attachments'] = content, attachments
-        # A request_input answer is a string, while steer accepts native images.
-        content = self.with_attachments(user, content, attachments, text_only=text_only)
-        content = self.with_sender(user, data, content)
-        if data.get('context_token'):
-            for target in (waiter, live):
-                if target: target['data']['context_token'] = data['context_token']
-        if waiter and not waiter['future'].done():
-            waiter['future'].set_result(content)
-            self.record('input_answered', event_id=event_id, conversation=user,
-                        question=waiter['question'], answer=content)
-            return True
         if not live:
             return False
+        if (self.settings.prefer_group_sender and user.endswith('@chatroom')
+                and data.get('sender') != live['data'].get('sender')):
+            # A different member's command needs its own reply in the same group session.
+            return False
+        data, attachments = await self.prepare_event(event_id, user, data)
+        if self.live_requests.get(user) is not live:
+            return False
+        content = data['content'].strip()
+        if data.get('origin') == 'wecom_group' and data.get('quoted'):
+            content = self.settings.followup(user, data['quoted'], content)
+        if data.get('origin') == 'ilink':
+            content, attachments = await self.personal_background(event_id, user, content, attachments)
+            # If steer declines, reuse the prepared input, including consumed personal context.
+            data.update(content=content, _prepared_attachments=attachments, _personal_rendered=True)
+        else:
+            content = self.with_attachments(user, content, attachments)
+        content = self.with_sender(user, data, content)
+        if data.get('context_token'):
+            live['data']['context_token'] = data['context_token']
         try:
             accepted = await live['adapter'].steer(live['event_id'], content, attachments)
         except Exception as exc:
@@ -561,7 +496,9 @@ class Service:
     def remind_attachments(self, event):
         event_id, user, data = event
         count = sum(len(item.get('attachments', ())) for _, _, item in self.private_buffers[user])
-        text = f'已收到{count}个图片/文件，请给出文字指令开始处理或继续增加附件。'
+        text = self.settings.message('attachment_reminder', file=dict(count=count))
+        if not text.strip():
+            return
 
         async def send():
             try:
@@ -610,18 +547,20 @@ class Service:
         self.pending.put_nowait((event_id, user, data))
 
     def enqueue(self, event):
+        if event[1] == 'daily-briefing':
+            return
         self.health.remember(event)
         source = self.sources.get(event[1])
         self.record('received', event_id=event[0], conversation=event[1],
                     label=source.label if source else event[1],
-                    data={k: v for k, v in event[2].items() if k not in ('context_token', 'verified_quote')})
+                    data={k: v for k, v in event[2].items() if k not in ('context_token', 'verified_quote', 'verified_cc_session_id')})
         event[2]["received_at"] = asyncio.get_running_loop().time()
         user, data = event[1], event[2]
         if data.get('kind') == '图片' and not data.get('origin') and self.listener is not None and os.name == 'nt':
             self.health.windows.image(self.listener.db, self.sources.values(), user)
         if user in self.ilink_welcomes and data.get('origin') == 'ilink' and data.get('context_token'):
             self.ilink_welcomes[user]['context_token'] = data['context_token']
-        if (source and not user.endswith('@chatroom') and data.get('origin') != 'wecom'
+        if (source and not is_group(user)
                 and data.get('kind') == '文本' and data.get('content', '').strip() == '/clear'):
             self.clear_waiting(user)
             data['waiting_cleared'] = True
@@ -680,7 +619,7 @@ class Service:
             if not self.pending.empty():
                 return self.pending.get_nowait()
             if self.daily and self.daily.due() and 'daily-briefing' not in self.running_tasks.values():
-                return '', '', {'daily_briefing': True}
+                return '', 'daily-briefing', {'daily_briefing': True}
             delay = 1 if self.daily else None
             if self.group_deadlines:
                 user = min(self.group_deadlines, key=self.group_deadlines.get)
@@ -709,68 +648,33 @@ class Service:
 
     def ingest_wecom(self, frame):
         # SDK callbacks and the existing serial worker share the asyncio loop.
-        from .aibot import quoted_instruction, unquoted_instruction
         try:
             from .management import incoming
             event = incoming(self, frame)
-            request = None
             if not event:
-                request = quoted_instruction(frame, self.settings.aibot.chat_id)
-                if request is None:
-                    request = unquoted_instruction(frame, self.settings.aibot.chat_id)
-                    if request is None or self.daily is None:
-                        log.info('WeCom followup ignored: reason=no_matching_route')
-                        return
-                    request['briefing_request'] = True
-                data = dict(kind='文本', sender=request['sender'], content=request['content'],
-                            origin='wecom')
-                if 'quoted' in request:
-                    data['quoted'] = request['quoted']
-                if request.get('briefing_request'):
-                    if self.daily is None:
-                        log.info('WeCom followup ignored: reason=briefing_disabled')
-                        return
-                    user = 'daily-briefing'
-                    data['briefing_request'] = True
-                else:
-                    matches = [user for user, source in self.sources.items() if source.label == request['label']]
-                    if len(matches) != 1:
-                        log.warning('WeCom followup ignored: reason=source_missing_or_ambiguous')
-                        return
-                    user = matches[0]
-                    native_id = self.sessions.get(user) or self.sources[user].session_id or self.inflight_native.get(user)
-                    if not native_id and not self.is_reset(data):
-                        log.warning('WeCom followup ignored: reason=no_existing_session')
-                        return
-                    data['native_id'] = native_id
-                event_id = hashlib.sha256(('wecom:' + self.settings.aibot.chat_id + ':' + request['msgid']).encode()).hexdigest()
-                event = event_id, user, data
-            event_id = event[0]
+                return
+            event_id, user, data = event
             if event_id in self.wecom_seen:
                 return
             self.wecom_seen[event_id] = None
             if len(self.wecom_seen) > 512:
                 self.wecom_seen.pop(next(iter(self.wecom_seen)))
-            if event[2].get('origin') == 'wecom_private':
-                user = event[1]
-                body = frame['body']
-                if event[2]['content'] in ('/new', '/clear'):
-                    active = self.wecom_downloads.pop(user, None)
-                    if active: active[1].cancel()
-                elif user in self.wecom_downloads:
-                    self.wecom_downloads[user][0].append((event, body))
-                    return
-                elif body['msgtype'] != 'text':
-                    # A follow-up text must not overtake its attachment download.
-                    items = deque([(event, body)])
-                    task = asyncio.create_task(self.receive_wecom_media(user, items))
-                    self.wecom_downloads[user] = items, task
-                    return
+            body = frame['body']
+            if data['content'] == '/new' or (data['origin'] == 'wecom_private' and data['content'] == '/clear'):
+                active = self.wecom_downloads.pop(user, None)
+                if active: active[1].cancel()
+            elif user in self.wecom_downloads:
+                self.wecom_downloads[user][0].append((event, body))
+                return
+            elif body['msgtype'] != 'text':
+                # A follow-up text must not overtake its attachment download.
+                items = deque([(event, body)])
+                task = asyncio.create_task(self.receive_wecom_media(user, items))
+                self.wecom_downloads[user] = items, task
+                return
             self.enqueue(event)
-            if request is not None:
-                log.info('WeCom followup queued: id=%s quoted_task=%s', event_id[:12], request.get('quoted_task', 'daily-briefing'))
         except Exception as exc:
-            log.warning('WeCom followup ignored: type=%s', type(exc).__name__)
+            log.warning('WeCom message ignored: type=%s', type(exc).__name__)
 
     async def receive_wecom_media(self, user, items):
         try:
@@ -779,36 +683,47 @@ class Service:
                 try:
                     if body['msgtype'] != 'text':
                         directory = self.settings.state_dir / 'media' / 'wecom' / event[0]
-                        media = await self.bot.private_media(body, directory)
+                        media = await self.bot.message_media(body, directory, self.settings)
+                        if event[2]['origin'] != 'wecom_private':
+                            media['content'] = re.sub(r'(?<!\S)@\S+\s*', '', media['content'], count=1).strip()
                         if not media['content'] and not media['attachments']: continue
                         event[2].update(media)
                     self.enqueue(event)
                 except Exception as exc:
-                    log.warning('WeCom private message skipped: id=%s type=%s', event[0][:12], type(exc).__name__)
+                    log.warning('WeCom message skipped: id=%s type=%s', event[0][:12], type(exc).__name__)
         finally:
             if user in self.wecom_downloads and self.wecom_downloads[user][0] is items:
                 self.wecom_downloads.pop(user)
 
     async def prepare_message(self, event_id, user, data):
         attachments = ()
-        if data.get('origin') in {'ilink', 'wecom_private'} and data['kind'] == '文本':
+        if data['kind'] == '文本' and data.get('origin'):
             if data.get('verified_quote'):
-                data = dict(data, content=data['content'] + source_hint(data['verified_quote']))
+                location = source_location(data['verified_quote'], session_id=data.get('verified_cc_session_id'))
+                hint = self.settings.added('cc_source', user, cc=dict(location=location)) if location else ''
+                if hint:
+                    content = self.settings.added('cc_followup', user, message=dict(text=data['content']), cc=dict(hint=hint))
+                    data = dict(data, content=content)
             return data, tuple(Attachment(**a) for a in data.get('attachments', []))
         if data['kind'] in {'图片', '文件', '文件/链接/卡片', '位置'}:
             if self.media is not None:
                 content, attachments = await asyncio.to_thread(self.media.prepare, event_id, user, data)
             else:
-                content = f"[{data['kind']}：已收到，但媒体读取器未就绪，正文未提供]"
+                content = self.settings.added('media_unavailable', user, file=dict(type=data['kind'], reason='媒体读取器未就绪'))
             data = {**data, 'kind': '文本', 'content': content}
             self.record('media', event_id=event_id, conversation=user, content=content,
                 attachments=[{'kind': a.kind, 'name': a.name, 'path': a.path} for a in attachments])
-        elif data.get('context_only') and data['kind'] != '文本':
-            data = {**data, 'content': f"[{data['kind']}：已收到，当前不解析该媒体正文]"}
+        elif data['kind'] != '文本':
+            content = self.settings.added('media_unavailable', user, file=dict(type=data['kind'], reason='暂不支持'))
+            data = {**data, 'content': content}
         return data, attachments
 
     async def handle(self, event):
         event_id, user, data = event
+        if user == 'daily-briefing':
+            if data.get('daily_briefing'):
+                await self.handle_daily()
+            return
         images = []
         if self.is_personal(user, data):
             if user not in self.sources: return
@@ -828,7 +743,7 @@ class Service:
             prepared, attachments = await self.prepare_message(event_id, user, data)
             if self.personal_context.get(user) is not context:
                 return  # /clear arrived while the attachment was being read.
-            content = prepared['content'] if prepared['kind'] == '文本' else f"[{prepared['kind']}：未读取或解析该媒体内容]"
+            content = prepared['content']
             context.append({'message_id': event_id, 'text': content, 'attachments': attachments})
             if ((data['kind'] == '图片' and content != '[原图]')
                     or (not attachments and data['kind'] in {'文件', '文件/链接/卡片'})):
@@ -848,20 +763,6 @@ class Service:
             if not await self.reset_conversation(event) or data.get('origin') not in {'ilink', 'wecom_private'}:
                 return
             data = self.welcome_data(data)
-        if data.get('daily_briefing'):
-            await self.handle_daily()
-            return
-        if data.get('briefing_request'):
-            try:
-                text = await self.daily.respond(event_id, data)
-                self.record('reply', event_id=event_id, conversation='daily-briefing',
-                    label='每日简报', content=text, session_id=self.daily.state['session_id'])
-                if text and text != NO_REPLY:
-                    await self.send_model_reply(text, f'每日简报助手\n任务：{event_id[:12]}\n', event_id,
-                                                'daily-briefing', {})
-            except Exception as exc:
-                log.error('Reply failed: id=%s type=%s; resubmit manually', event_id[:12], type(exc).__name__)
-            return
         source = self.sources.get(user)
         if source is None:
             return
@@ -878,122 +779,113 @@ class Service:
             return
         data, attachments = await self.prepare_event(event_id, user, data)
         welcome = data.get("welcome", False)
+        if welcome and not data["content"]:
+            await self.send_reply(self.usage_guide(user, data['origin']), '', event_id, user, data, source)
+            return
         help_pending = welcome
         silent_review = data.get("silent_review", False)
-        interactive = not (silent_review or welcome)
+        report_progress = not (silent_review or welcome)
         if silent_review and not self.group_context.get(user):
             return
         background = ()
-        followup = data.get('origin') == 'wecom'
-        if data["kind"] == "文本" and not followup and not welcome:
+        if data["kind"] != "文本":
+            return
+        if not welcome:
             self.group_deadlines.pop(user, None)
             background = self.group_context.pop(user, ())
         log.info("Reply processing: id=%s source=%s mode=%s", event_id[:12], json.dumps(source.label, ensure_ascii=False),
-                 "welcome" if welcome else "wecom_followup" if followup else "idle_review" if silent_review else "explicit")
+                 "welcome" if welcome else "idle_review" if silent_review else "explicit")
         typing_task = None
         try:
-            if data["kind"] != "文本":
-                text = f"收到{data['kind']}消息。本版仅处理文字，未读取或解析该媒体内容。"
+            if data.get('origin') == 'ilink' and report_progress:
+                from .progress import typing
+                client = self.ilinks.get(source.ilink_account)
+                if client is not None:
+                    typing_task = asyncio.create_task(typing(client, source.ilink_peer, data.get('context_token')))
+            # Rebuild the owner prompt between turns, keeping the same conversation.
+            if user in self.renamed_ilinks:
+                self.renamed_ilinks.remove(user)
+                previous = self.source_adapters.pop(user, None)
+                if previous:
+                    await previous.close()
+            adapter = self.adapter_for(user)
+            native_id = self.sessions.get(user)
+            if source.session_id and native_id and native_id != source.session_id:
+                await adapter.archive_session(native_id)
+                self.sessions.bind(user, source.session_id)
+                native_id = source.session_id
+            native_id = native_id or source.session_id
+            if native_id:
+                native = NativeSession(user, user, self.settings.backend, native_id,
+                    str(self.settings.working_directory), model=self.settings.active_model)
             else:
-                if data.get('origin') == 'ilink' and interactive:
-                    from .progress import typing
-                    account = source.ilink_account or 'default'
-                    client = self.ilinks.get(account)
-                    if client is not None:
-                        prefix = 'ilink:' if account == 'default' else 'ilink:' + account + ':'
-                        typing_task = asyncio.create_task(typing(client, user.removeprefix(prefix), data.get('context_token')))
-                # Rebuild the owner prompt between turns, keeping the same conversation.
-                if user in self.renamed_ilinks:
-                    self.renamed_ilinks.remove(user)
-                    previous = self.source_adapters.pop(user, None)
-                    if previous:
-                        await previous.close()
-                adapter = self.adapter_for(user)
-                native_id = self.sessions.get(user)
-                if source.session_id and native_id and native_id != source.session_id:
-                    await adapter.archive_session(native_id)
-                    self.sessions.bind(user, source.session_id)
-                    native_id = source.session_id
-                native_id = native_id or source.session_id
-                if followup and native_id != data['native_id']:
-                    raise RuntimeError('Source session changed before followup')
-                if native_id:
-                    native = NativeSession(user, user, self.settings.backend, native_id,
-                        str(self.settings.working_directory), model=self.settings.active_model)
-                else:
-                    if self.inflight_native.get(user):
-                        await adapter.archive_session(self.inflight_native[user])
-                        self.inflight_native.pop(user)
-                    native = await adapter.create_session(user,
-                        str(self.settings.working_directory))
-                self.inflight_native[user] = native.native_session_id
-                message = UnifiedMessage("wecom" if followup else "wechat-readonly", self.settings.account, user,
-                    ConversationType.GROUP if user.endswith("@chatroom") else ConversationType.PRIVATE,
-                    data["sender"], event_id, data["content"])
-                prompt = data["content"]
-                if followup:
-                    prompt = (self.settings.added('wecom_followup', user) + '\n'
-                              + json.dumps({'引用回复': data['quoted'], '本次明确要求': data['content']}, ensure_ascii=False))
-                prompt = self.with_sender(user, data, prompt)
-                if background:
-                    await self.refresh_context_media(background)
-                    attachments += tuple(a for item in background for a in item.get('attachments', ()))
-                    records = [{k: v for k, v in item.items() if k != 'attachments'} for item in background]
-                    prompt = (self.settings.added('group_background', user) + '\n'
-                              + json.dumps(records, ensure_ascii=False)
-                              + "\n本次处理要求：\n" + prompt)
-                if data.get('origin') == 'ilink' and not welcome:
+                if self.inflight_native.get(user):
+                    await adapter.archive_session(self.inflight_native[user])
+                    self.inflight_native.pop(user)
+                native = await adapter.create_session(user,
+                    str(self.settings.working_directory))
+            self.inflight_native[user] = native.native_session_id
+            message = UnifiedMessage("wecom" if data.get("origin", "").startswith("wecom") else "wechat-readonly", self.settings.account, user,
+                ConversationType.GROUP if is_group(user) else ConversationType.PRIVATE,
+                data["sender"], event_id, data["content"])
+            prompt = data["content"]
+            if data.get('origin') == 'wecom_group' and data.get('quoted'):
+                prompt = self.settings.followup(user, data['quoted'], prompt)
+            prompt = self.with_sender(user, data, prompt)
+            if background:
+                await self.refresh_context_media(background)
+                attachments += tuple(a for item in background for a in item.get('attachments', ()))
+                records = [{k: v for k, v in item.items() if k != 'attachments'} for item in background]
+                prompt = self.settings.added('group_background', user,
+                                             group=dict(records=json.dumps(records, ensure_ascii=False)),
+                                             message=dict(text=prompt))
+            if data.get('origin') == 'ilink' and not welcome:
+                if not data.get('_personal_rendered'):
                     prompt, attachments = await self.personal_background(event_id, user, prompt, attachments)
+            else:
                 prompt = self.with_attachments(user, prompt, attachments)
-                transport_instructions = ""
-                if not silent_review and data.get("origin") != "ilink" and (user.endswith("@chatroom") or followup):
-                    suffix = self.settings.added('group_explicit', user)
-                    transport_instructions = "\n" + suffix if suffix else ""
-                request = AgentRequest(prompt, AgentContext("", (), message), event_id,
-                    transport_instructions=transport_instructions,
-                    input_attachments=attachments)
-                from .progress import Progress
-                progress = Progress(lambda text: self.send_reply(text,
-                    f"来源：{source.label}\n任务：{event_id[:12]}\n正在处理中：\n", event_id, user, data, source, progress=True))
-                try:
-                    kwargs = {'on_progress': progress.update} if interactive else {}
-                    if interactive and getattr(adapter, 'supports_user_input', False):
-                        kwargs['on_user_input'] = lambda params: self.request_input(params, event_id, user, data, source)
-                    if not welcome and hasattr(adapter, 'steer'):
-                        self.live_requests[user] = dict(adapter=adapter, event_id=event_id, data=data)
-                    try:
-                        result = await adapter.run(native, request, **kwargs)
-                    finally:
-                        self.live_requests.pop(user, None)
-                        waiter = self.input_waiters.get(user)
-                        if waiter and waiter['owner'] is asyncio.current_task():
-                            waiter['future'].cancel()
-                            self.input_waiters.pop(user, None)
-                    self.health.request_errors.discard(self.settings.backend_name + " 请求异常（恢复待确认）：" + user)
-                finally:
-                    await progress.close()
-                # An empty thread may not have a resumable rollout yet.
-                # Persist a new binding only after its first successful turn.
-                self.sessions.bind(user, native.native_session_id)
-                if silent_review and not (getattr(result.final_result, "final_response", "") or "").strip():
-                    log.info("WeCom suppressed: id=%s reason=empty_review", event_id[:12])
-                    return
-                if welcome:
-                    text = getattr(result.final_result, 'final_response', '') or ''
-                    help_pending = False
-                    await self.send_welcome(text, event_id, user, data, source)
-                    return
-                if data.get('origin') == 'ilink':
-                    images = generated_images(result, self.settings.state_dir / 'ilink' / 'generated')
-                text = ((getattr(result.final_result, 'final_response', None) or '') if images
-                        else reply_text(result))
-                self.record('reply', event_id=event_id, conversation=user,
-                    label=source.label, content=text, session_id=native.native_session_id, images=images)
-                if text.strip() == NO_REPLY:
-                    log.info("WeCom suppressed: id=%s reason=no_reply", event_id[:12])
-                    return
-            header = f"来源：{source.label}\n任务：{event_id[:12]}\n"
-            await self.send_model_reply(text, header, event_id, user, data, source, generated=images)
+            transport_instructions = ""
+            if not silent_review and is_group(user):
+                suffix = self.settings.added('group_explicit', user)
+                transport_instructions = "\n" + suffix if suffix else ""
+            request = AgentRequest(prompt, AgentContext("", (), message), event_id,
+                transport_instructions=transport_instructions,
+                input_attachments=attachments)
+            from .progress import Progress
+            progress = Progress(lambda text: self.send_reply(text,
+                self.reply_frame(event_id, source, progress=True), event_id, user, data, source, progress=True))
+            try:
+                kwargs = {'on_progress': progress.update} if report_progress else {}
+                if not welcome and hasattr(adapter, 'steer'):
+                    self.live_requests[user] = dict(adapter=adapter, event_id=event_id, data=data)
+                result = await adapter.run(native, request, **kwargs)
+                self.health.request_errors.discard(self.settings.backend_name + " 请求异常（恢复待确认）：" + user)
+            finally:
+                self.live_requests.pop(user, None)
+                await progress.close()
+            # An empty thread may not have a resumable rollout yet.
+            # Persist a new binding only after its first successful turn.
+            self.sessions.bind(user, native.native_session_id)
+            if silent_review and not (getattr(result.final_result, "final_response", "") or "").strip():
+                log.info("WeCom suppressed: id=%s reason=empty_review", event_id[:12])
+                return
+            if welcome:
+                text = getattr(result.final_result, 'final_response', '') or ''
+                help_pending = False
+                await self.send_welcome(text, event_id, user, data, source)
+                return
+            if data.get('origin') == 'ilink':
+                images = generated_images(result, self.settings.state_dir / 'ilink' / 'generated')
+            text = ((getattr(result.final_result, 'final_response', None) or '') if images
+                    else reply_text(result, self.settings))
+            self.record('reply', event_id=event_id, conversation=user,
+                label=source.label, content=text, session_id=native.native_session_id, images=images)
+            if text.strip() == NO_REPLY:
+                log.info("WeCom suppressed: id=%s reason=no_reply", event_id[:12])
+                return
+            header = self.reply_frame(event_id, source)
+            await self.send_model_reply(text, header, event_id, user, data,
+                                        session_id=native.native_session_id, generated=images)
         except Exception as exc:
             reason = 'conversation_busy' if 'active writer' in str(exc).lower() else type(exc).__name__
             log.error("Reply failed: id=%s type=%s; resubmit manually", event_id[:12], reason)
@@ -1004,8 +896,8 @@ class Service:
                 # The usage tip is still useful when the model cannot greet the user.
                 await self.send_welcome('', event_id, user, data, source)
             if reason == 'conversation_busy' and not silent_review:
-                await self.send_reply('对话被其他进程占用，请在管理面板检查并解除占用。',
-                                      f'来源：{source.label}\n任务：{event_id[:12]}\n',
+                await self.send_reply(self.settings.message('session_busy'),
+                                      self.reply_frame(event_id, source),
                                       event_id, user, data, source)
         finally:
             if typing_task is not None:
@@ -1015,7 +907,7 @@ class Service:
     def usage_guide(self, user, origin):
         from .management import bound_personal_sources, private_help
         bound = origin == 'ilink' and bool(bound_personal_sources(self, user))
-        return private_help(origin, bound=bound, nickname=self.self_nickname)
+        return private_help(origin, bound=bound, nickname=self.self_nickname, settings=self.settings)
 
     async def send_welcome(self, text, event_id, user, data, source):
         # A greeting can only send plain text to this private chat.
@@ -1029,87 +921,103 @@ class Service:
             return
         self.record('reply', event_id=event_id, conversation=user, label=source.label,
                     content=body, session_id=self.sessions.get(user))
-        await self.send_reply(body, '', event_id, user, data, source)
+        await self.send_reply(body, '', event_id, user, data, source, model_reply=True)
 
-    async def send_model_reply(self, text, header, event_id, user, data, source=None, generated=()):
-        body, copies, errors = split_copies(text)
-        notice = CC_NOTICE
+    def reply_frame(self, event_id, source, *, progress=False):
+        key = 'wecom_progress' if progress else 'wecom_reply'
+        return self.settings.message_frame(key, task=dict(id=event_id[:12]), source=dict(name=source.label))
+
+    def framed_parts(self, text, frame):
+        prefix, suffix = frame if isinstance(frame, tuple) else (frame, '')
+        room = 1800 - len((prefix + suffix).encode())
+        for part in split_text(channel_text(text, self.settings), room):
+            yield prefix + part + suffix
+
+    async def send_copy(self, event_id, user, label, session_id, name, target, content):
+        routed = self.sources.get(target)
+        account = routed.ilink_account if routed else ''
+        client = self.ilinks.get(account)
+        copy_status, error = 'failed', 'unknown_or_ambiguous_name'
+        if routed and client:
+            daily = user == 'daily-briefing'
+            frame = self.settings.message_frame('daily_report' if daily else 'cc_message',
+                                                source=dict(name=label), session=dict(id=session_id),
+                                                recipient=dict(name=name), task=dict(id=event_id[:12]))
+            parts = list(self.framed_parts(content, frame))
+            if daily and self.settings.added_prompts.daily_footer.strip():
+                parts.append(self.settings.added_prompts.daily_footer.strip())
+            async with self.send_lock:
+                for part in parts:
+                    try:
+                        copy_status, error = await client.send(routed.ilink_peer, part, None, cc_session_id=session_id)
+                    except Exception as exc:
+                        copy_status, error = 'unknown', type(exc).__name__
+                    self.record('delivery', event_id=event_id, conversation=target, content=part,
+                                status=copy_status, platform='ilink', cc_name=name, cc_source=user,
+                                cc_session_id=session_id)
+                    if copy_status != 'sent':
+                        break
+        elif routed:
+            error = 'ilink_unavailable'
+        log.log(logging.INFO if copy_status == 'sent' else logging.WARNING,
+                'iLink CC delivery: id=%s source=%s recipient=%s target=%s account=%s status=%s code=%s',
+                event_id[:12], json.dumps(label, ensure_ascii=False),
+                json.dumps(name, ensure_ascii=False), target, account, copy_status, error)
+        return copy_status, error
+
+    async def send_model_reply(self, text, header, event_id, user, data, *, session_id, generated=()):
+        body, copies, failures = split_copies(text)
+        status = 'sent'
+        if body == NO_REPLY:
+            body = ''
+        if body or generated:
+            status = await self.send_reply(body, header, event_id, user, data, generated=generated, model_reply=True)
         if copies:
-            if user == 'daily-briefing':
-                session_id = self.daily.state.get('session_id') if self.daily else None
-                label = '每日简报'
-            else:
-                session_id = self.sessions.get(user)
-                origin = source or self.sources.get(user)
-                label = self.identity_for(user).get('姓名') or (origin.label if origin else '项目助理')
-            if session_id:
-                notice += f'来源：{label}\n源对话 ID：{session_id}\n\n'
-        status = 'failed' if errors else 'sent'
-        if (body and body != NO_REPLY) or generated:
-            kwargs = {'generated': generated} if generated else {}
-            reply_status = await self.send_reply(body if body != NO_REPLY else '', header, event_id,
-                                                 user, data, source, **kwargs)
-            if reply_status != 'sent':
-                status = reply_status
-        targets = named_targets(self.accounts, self.sources) if copies else {}
-        failures = ['抄送格式错误：' + error for error in errors]
+            label = self.identity_for(user).get('姓名') or self.sources[user].label
+            targets = named_targets(self.accounts, self.sources)
         for name, content in copies:
             candidates = targets.get(name, set())
             target = next(iter(candidates)) if len(candidates) == 1 else ''
-            routed = self.sources.get(target)
-            account = (routed.ilink_account or 'default') if routed else ''
-            client = self.ilinks.get(account)
-            copy_status, error = 'failed', 'unknown_or_ambiguous_name'
-            if routed and client and content:
-                prefix = 'ilink:' if account == 'default' else 'ilink:' + account + ':'
-                async with self.send_lock:
-                    for part in split_text(channel_text(content), 1800 - len(notice.encode('utf-8'))):
-                        part = notice + part
-                        try:
-                            copy_status, error = await client.send(target.removeprefix(prefix), part, None)
-                        except Exception as exc:
-                            copy_status, error = 'unknown', type(exc).__name__
-                        self.record('delivery', event_id=event_id, conversation=target, content=part,
-                                    status=copy_status, platform='ilink', cc_name=name, cc_source=user,
-                                    cc_session_id=session_id)
-                        if copy_status != 'sent':
-                            break
-            elif routed:
-                error = 'ilink_unavailable' if not client else 'empty_copy'
+            copy_status, error = await self.send_copy(event_id, user, label, session_id, name, target, content)
             if copy_status != 'sent':
                 status = copy_status
                 reason = {'unknown_or_ambiguous_name': '未找到唯一对应的 iLink 联系人',
-                          'ilink_unavailable': 'iLink 未连接', 'empty_copy': '抄送正文为空'}.get(error)
+                          'ilink_unavailable': 'iLink 未连接'}.get(error)
                 if error and error.startswith('ilink_rejected '):
                     reason = 'iLink 拒绝发送（' + error.removeprefix('ilink_rejected ') + '）'
                 if reason is None:
                     reason = ('发送结果未确认' if copy_status == 'unknown' else '发送失败')
                     if error:
                         reason += f'（{error}）'
-                failures.append(f'抄送给{name}未完成：{reason}。')
-            log.log(logging.INFO if copy_status == 'sent' else logging.WARNING,
-                    'iLink CC delivery: id=%s source=%s recipient=%s target=%s account=%s status=%s code=%s',
-                    event_id[:12], json.dumps(source.label if source else user, ensure_ascii=False),
-                    json.dumps(name, ensure_ascii=False), target, account, copy_status, error)
+                failures.append((name, reason))
         if failures:
-            await self.send_reply('\n'.join(failures), header, event_id, user, data, source)
+            notices = [self.settings.message('cc_failed', recipient=dict(name=name or '收件人不明'),
+                                             error=dict(reason=reason)) for name, reason in failures]
+            await self.send_reply('\n'.join(notices), header, event_id, user, data)
+            if status == 'sent':
+                status = 'failed'
         return status
 
-    async def send_reply(self, text, header, event_id, user, data, source=None, progress=False, generated=()):
+    async def send_reply(self, text, header, event_id, user, data, source=None, progress=False, generated=(), model_reply=False):
+        if not text.strip() and not generated:
+            return 'sent'  # A blank optional notice is disabled.
         if data.get('origin') != 'ilink':
             target = data.get('reply_target', '')
-            routed = self.sources.get(user)
-            if routed and routed.reply_to and user.endswith('@chatroom') and not target:
-                target = routed.reply_to.removeprefix('wecom:')
+            if not target and user.endswith('@chatroom'):
+                target = self.sources[user].reply_to or self.settings.group_reply_to
+                if self.settings.prefer_group_sender and not data.get('silent_review') and not self.is_reset(data):
+                    sender = self.sources.get(data.get('sender'))
+                    if sender and sender.conversation.startswith('wxid_') and sender.reply_to:
+                        target = sender.reply_to
+                    data['reply_target'] = target  # Keep progress and final delivery together.
             return await self.deliver(text, header, event_id,
                                       record_kind='progress' if progress else 'delivery', target=target)
         source = self.sources.get(user)
-        account = (source.ilink_account or 'default') if source else 'default'
+        account = source.ilink_account if source else ''
         client = self.ilinks.get(account)
         if client is None:
             return 'failed'
-        prefix = 'ilink:' if account == 'default' else 'ilink:' + account + ':'
-        peer = user.removeprefix(prefix)
+        peer = source.ilink_peer
         status = 'unknown'
         text, files = (text, []) if progress or data.get('welcome') else output_files(text)
         if not progress:
@@ -1117,9 +1025,15 @@ class Service:
             for path in [*files, *generated]:
                 unique.setdefault(os.path.normcase(os.path.abspath(path)), path)
             files = list(unique.values())
-        text = channel_text(text)
+        text = channel_text(text, self.settings)
+        if text.strip():
+            if progress:
+                prefix, suffix = self.settings.message_frame('ilink_progress')
+                text = prefix + text.removeprefix(prefix).removesuffix(suffix) + suffix
+            elif model_reply:
+                text = self.settings.message('ilink_reply', message=dict(text=text))
         async with self.send_lock:
-            parts = split_text(('正在处理中：' if progress and not text.startswith('正在处理中：') else '') + text, 1800) if text.strip() or not files else []
+            parts = split_text(text) if text.strip() else []
             for part in parts:
                 status, error = await client.send(peer, part, data.get('context_token'))
                 self.record('progress' if progress else 'delivery', event_id=event_id,
@@ -1144,12 +1058,20 @@ class Service:
             return await self._deliver(text, header, event_id, record_kind, target)
 
     async def _deliver(self, text, header, event_id, record_kind, target):
-        text = channel_text(text)
         status = 'unknown'
-        for part in split_text(text, 1800 - len(header.encode('utf-8'))):
-            status, error = await self.bot.send(header + part, target) if target else await self.bot.send(header + part)
-            self.record(record_kind, event_id=event_id, content=header + part, status=status, target=target or self.settings.aibot.chat_id)
-            log.info('WeCom delivery: id=%s kind=%s status=%s code=%s', event_id[:12], record_kind, status, error)
+        recipient = target.removeprefix('wecom:').removeprefix('group:')
+        for part in self.framed_parts(text, header):
+            if target.startswith('ilink:'):
+                source = self.sources[target]
+                client = self.ilinks.get(source.ilink_account)
+                status, error = await client.send(source.ilink_peer, part, None) if client else ('failed', 'not_connected')
+                log.info('iLink delivery: account=%s id=%s source=%s kind=%s status=%s code=%s',
+                         source.ilink_account, event_id[:12], json.dumps(source.label, ensure_ascii=False),
+                         record_kind, status, error)
+            else:
+                status, error = await self.bot.send(part, recipient)
+                log.info('WeCom delivery: id=%s kind=%s status=%s code=%s', event_id[:12], record_kind, status, error)
+            self.record(record_kind, event_id=event_id, content=part, status=status, target=target)
             if status != 'sent':
                 break
         return status
@@ -1157,11 +1079,17 @@ class Service:
     async def handle_daily(self):
         try:
             log.info('Daily briefing started')
-            event_id, text = await self.daily.generate()
+            event_id, body = await self.daily.generate()
             self.health.request_errors.discard(self.settings.backend_name + " 每日简报请求异常（恢复待确认）")
-            header = f"每日简报\n任务：{event_id}\n"
             self.daily.start_delivery()
-            status = await self.send_model_reply(text, header, event_id, 'daily-briefing', {})
+            statuses = set()
+            for target in self.settings.daily_briefing.recipients:
+                recipient = self.sources[target]
+                name = recipient.ilink_name or recipient.label
+                result, _ = await self.send_copy(event_id, 'daily-briefing', '每日简报', self.daily.state['session_id'],
+                                                 name, target, body)
+                statuses.add(result)
+            status = 'failed' if 'failed' in statuses else 'unknown' if 'unknown' in statuses else 'sent'
             self.daily.delivered(status)
             log.info('Daily briefing finished: delivery=%s', status)
         except Exception as exc:
@@ -1218,21 +1146,20 @@ class Service:
         log.error('%s failed: type=%s', operation, type(exc).__name__)
 
     async def start_ilinks(self):
-        accounts = {s.ilink_account or 'default' for s in self.sources.values()
-                    if s.conversation.startswith('ilink:')}
-        if not accounts: return
         from .ilink import ILinkClient, account_directory, take_welcome
+        accounts = {}
+        for user, source in self.sources.items():
+            if source.ilink_account:
+                accounts.setdefault(source.ilink_account, set()).add(user)
         bot_ids = {client.credentials['ilink_bot_id'] for client in self.ilinks.values()}
-        for account in sorted(accounts):
-            allowed = {u for u, source in self.sources.items() if u.startswith('ilink:')
-                       and (source.ilink_account or 'default') == account}
+        for account, allowed in accounts.items():
             if account in self.ilinks:
                 self.ilink_allowed[account].update(allowed)
                 continue
             client = None
             try:
                 root = account_directory(self.settings.state_dir / 'ilink', account)
-                client = ILinkClient(root, account=account)
+                client = ILinkClient(root, account=account, settings=self.settings)
                 bot_id = client.credentials['ilink_bot_id']
                 if bot_id in bot_ids:
                     raise ValueError('Duplicate iLink bot login')
@@ -1245,7 +1172,7 @@ class Service:
                 self.ilink_tasks.append(asyncio.create_task(client.receive(self.enqueue, allowed)))
             except Exception as exc:
                 if client is not None: await client.close()
-                log.error('iLink startup failed: account=%s type=%s; login again manually', account, type(exc).__name__)
+                log.error('iLink startup failed: account=%s type=%s', account, type(exc).__name__)
 
     async def reload_sources(self, db):
         from .settings import load, check_source_update
@@ -1272,14 +1199,46 @@ class Service:
         await self.start_ilinks()
         log.info('Source configuration applied: added=%d sources=%d', len(added), len(self.sources))
 
+    async def refresh_codex_cli(self):
+        if self.settings.backend != 'codex' or self.settings.codex_cli_source != 'desktop':
+            return
+        path = await asyncio.to_thread(resolve_codex_cli, 'desktop')
+        windows = self.health.windows
+        if self.running_tasks or any(not t.done() for t in self.reset_tasks.values()):
+            return
+        if windows.task and not windows.task.done():
+            return
+        adapters = [self.adapter, windows.adapter, *self.source_adapters.values()]
+        if self.daily:
+            adapters.append(self.daily.adapter)
+        stale = [a for a in adapters if a.cli_path and a.cli_path != path]
+        if not stale:
+            return
+        # Keep the listeners running. New turns and /new wait for the same thread IDs to reopen.
+        self.cli_ready.clear()
+        try:
+            log.info('Codex CLI 已变更，空闲时重新加载 %d 个客户端：%s', len(stale), path)
+            await asyncio.gather(*(a.close() for a in stale))
+            await self.restore_bound_sessions()
+        finally:
+            self.cli_ready.set()
+
     async def watch_sources(self, db):
         path = self.settings.config_path
         if not path:
             return
         # Session restoration may take long enough for the panel to save new sources.
         stamp = self.source_stamp
+        loop = asyncio.get_running_loop()
+        next_check = loop.time() + 60
         while True:
             await asyncio.sleep(1)
+            if loop.time() >= next_check:
+                next_check = loop.time() + 60
+                try:
+                    await self.refresh_codex_cli()
+                except Exception as exc:
+                    log.error('Codex CLI 检查失败：%s', type(exc).__name__)
             try:
                 changed = path.stat().st_mtime_ns
                 if changed == stamp:
@@ -1303,8 +1262,7 @@ class Service:
             self.self_id = info["username"]
             self.self_nickname = " ".join((info.get("nick_name") or "").split())
             self.settings = await reset_backend(self.settings, self.sessions)
-            self.sources = resolve_sources(db, tuple(s for s in self.settings.sources
-                if s.ilink_account or self.settings.ilink or not s.conversation.startswith('ilink:')))
+            self.sources = resolve_sources(db, self.settings.sources)
             from .management import save_source
             for person in self.accounts.read():
                 wxid = person.get('wechat_id')
@@ -1315,12 +1273,11 @@ class Service:
             self.record('service_start', backend=self.settings.backend, sources=[{'conversation': u, 'label': s.label} for u, s in self.sources.items()])
             if self.settings.daily_briefing:
                 from .daily import DailyBriefing
-                self.daily = DailyBriefing(self.settings, server=self.server, progress_sender=lambda text, run_id:
-                    self.deliver(text, f'每日简报助手\n任务：{run_id[:12]}\n正在处理中：\n', run_id, record_kind='progress'))
+                self.daily = DailyBriefing(self.settings, server=self.server)
                 self.daily.initialize(self.history.header['recorded_at'])
             await self.restore_bound_sessions()
             from .media import MediaReader
-            self.media = MediaReader(db, self.settings.state_dir / 'media', forward_instructions=self.settings.added('forward_record'))
+            self.media = MediaReader(db, self.settings.state_dir / 'media', settings=self.settings)
             self.loop = asyncio.get_running_loop()
             if self.bot:
                 self.bot.on_message(self.ingest_wecom)

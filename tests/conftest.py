@@ -1,5 +1,4 @@
 """Reusable configuration and offline service fixtures."""
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +9,7 @@ from agent_bridge.relay.daily import DailyBriefing
 from agent_bridge.relay.history import MessageHistory
 from agent_bridge.relay.service import Service
 from agent_bridge.relay.sessions import Sessions
-from agent_bridge.relay.settings import BotSettings, DailySettings, load
+from agent_bridge.relay.settings import load
 from tests.helpers import Adapter, Sender
 
 
@@ -19,7 +18,7 @@ def config(tmp_path, monkeypatch):
     monkeypatch.setenv("WECOM_BOT_ID", "test-id")
     monkeypatch.setenv("WECOM_BOT_SECRET", "test-secret")
     data = dict(personal_wechat_send=False, account="test-account", working_directory=".",
-                aibot={"chat_id": "test-group"}, discover_groups=False,
+                aibot={}, discover_groups=False,
                 sources=[dict(conversation="wxid_test", label="测试来源")])
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
@@ -38,9 +37,11 @@ def service(config):
 
 @pytest.fixture
 def daily(config):
-    settings = load(config[0])
-    settings = replace(settings, aibot=BotSettings('target'),
-        daily_briefing=DailySettings())
+    path, raw = config
+    raw['sources'].append(dict(conversation='ilink:first:peer', label='张三 iLink', ilink_account='first'))
+    raw['daily_briefing'] = dict(recipients=['ilink:first:peer'])
+    path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding='utf8')
+    settings = load(path)
     history = MessageHistory(settings.state_dir / 'messages.jsonl', settings.account)
     adapter = Adapter()
     async def run(native, request):
@@ -50,3 +51,13 @@ def daily(config):
     briefing = DailyBriefing(settings, adapter)
     briefing.initialize(history.header['recorded_at'])
     return briefing, history, adapter
+
+
+@pytest.fixture
+def daily_service(service, daily):
+    from unittest.mock import AsyncMock
+    service.daily, _, _ = daily
+    service.settings = service.daily.settings
+    service.sources = {s.conversation: s for s in service.settings.sources}
+    service.ilinks['first'] = SimpleNamespace(send=AsyncMock(return_value=('sent', None)))
+    return service

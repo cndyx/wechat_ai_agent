@@ -17,6 +17,7 @@ import httpx
 
 from agent_bridge import __version__
 from .history import write_json
+from .settings import AddedPrompts, render_template
 from .media import AttachmentTooLarge, store_attachment
 
 log = logging.getLogger(__name__)
@@ -90,22 +91,19 @@ def load_login(root):
 def account_directory(root, account):
     if not re.fullmatch(r'[a-zA-Z0-9_-]{1,64}', account):
         raise ValueError('Invalid iLink account ID')
-    return Path(root) if account == 'default' else Path(root) / 'accounts' / account
+    return Path(root) / 'accounts' / account
 
 
 def conversation_id(account, peer):
-    return 'ilink:' + peer if account == 'default' else 'ilink:' + account + ':' + peer
+    return f'ilink:{account}:{peer}'
+
+
+def account_id(bot_id):
+    return hashlib.sha256(bot_id.encode()).hexdigest()[:16]
 
 
 def store_account(root, value):
-    account = hashlib.sha256(value['ilink_bot_id'].encode()).hexdigest()[:16]
-    # Preserve the first deployment's source ID and Codex binding on re-login.
-    if (Path(root) / 'login.dpapi').exists():
-        try:
-            if load_login(root)['ilink_bot_id'] == value['ilink_bot_id']:
-                account = 'default'
-        except Exception as exc:
-            log.warning('Existing iLink login unreadable: type=%s', type(exc).__name__)
+    account = account_id(value['ilink_bot_id'])
     directory = account_directory(root, account)
     first_login = not (directory / 'login.dpapi').exists()
     save_login(directory, value)
@@ -165,10 +163,11 @@ async def login(root, on_qr):
 
 
 class ILinkClient:
-    def __init__(self, root, credentials=None, client=None, account="default"):
-        self.account = account
+    def __init__(self, root, credentials=None, client=None, account=None, *, settings=None):
+        self.settings = settings
         self.root = Path(root)
         self.credentials = credentials or load_login(root)
+        self.account = account or account_id(self.credentials['ilink_bot_id'])
         self.base = checked_base(self.credentials.get('baseurl') or BASE_URL)
         self.client = client or httpx.AsyncClient(timeout=20)
         self.path = self.root / 'cursor.json'
@@ -199,11 +198,14 @@ class ILinkClient:
         parts = [self.account, self.credentials['ilink_bot_id'], peer, identity]
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
-    def _remember_text(self, peer, message_id, text, *, sent):
+    def _remember_text(self, peer, message_id, text, *, sent, cc_session_id=''):
         key = self._reference_key(peer, message_id)
         if not key or not text.strip():
             return
         self.references[key] = dict(text=text, sent=sent)
+        if sent:
+            # An empty ID marks a normal send. Only pre-template records lack the key.
+            self.references[key]['cc_session_id'] = cc_session_id or ''
         if len(self.references) > REFERENCE_LIMIT:
             self.references.pop(next(iter(self.references)))
         try:
@@ -305,10 +307,15 @@ class ILinkClient:
         finally:
             self.ready = False
 
+    def prompt(self, name, **values):
+        if self.settings:
+            return self.settings.added(name, **values)
+        return render_template(getattr(AddedPrompts, name), **values)
+
     async def message_data(self, msg, event_id):
         peer = msg['from_user_id']
         lines, attachments, original_text = [], [], []
-        verified_quotes = set()
+        verified_quotes = []
         has_text = False
         for index, item in enumerate(msg.get('item_list', [])):
             kind = item.get('type')
@@ -318,7 +325,7 @@ class ILinkClient:
                 original_text.append(text)
                 has_text = has_text or bool(text.strip())
             elif kind == 3 and (item.get('voice_item') or {}).get('text'):
-                lines.append('[语音转写] ' + item['voice_item']['text'])
+                lines.append(self.prompt('ilink_voice', message=dict(transcript=item['voice_item']['text'])))
                 has_text = has_text or bool(item['voice_item']['text'].strip())
             elif kind in (2, 4):
                 try:
@@ -334,23 +341,31 @@ class ILinkClient:
                         reason = '下载失败'
                     else:
                         reason = '下载或解密失败'
-                    lines.append(f'[图片/文件：{reason}，未读取内容]')
+                    lines.append(self.prompt('media_unavailable', file=dict(type='图片' if kind == 2 else '文件', reason=reason)))
             else:
-                lines.append('[不支持的 iLink 附件：未读取内容]')
+                lines.append(self.prompt('media_unavailable', file=dict(type='iLink 附件', reason='不支持此类型')))
             quote = item.get('ref_msg') or {}
             if quote:
                 cached = self.references.get(self._reference_key(peer, quote.get('svr_id')), {})
                 inline = ((quote.get('message_item') or {}).get('text_item') or {}).get('text') or ''
                 quoted = inline if inline.strip() else cached.get('text') or quote.get('title') or ''
-                lines.append('[引用背景] ' + (quoted if quoted.strip() else '[未能获取引用原文]'))
                 if cached.get('sent') is True and cached['text'] == quoted:
-                    verified_quotes.add(quoted)
+                    verified_quotes.append(cached)
+                if kind == 1 and text.strip() == '/enable':
+                    continue  # Route the command itself. Only verified_quote can supply its target.
+                background = self.prompt('ilink_quote', message=dict(quote=quoted if quoted.strip() else self.prompt('quote_missing')))
+                if kind == 1 or (kind == 3 and (item.get('voice_item') or {}).get('text')):
+                    lines[-1] = self.prompt('ilink_quoted_request', message=dict(text=lines[-1], quote=background))
+                else:
+                    lines.append(background)
         self._remember_text(peer, msg.get('message_id'), '\n'.join(original_text), sent=False)
         data = dict(kind='文本', content='\n'.join(lines), sender=peer, origin='ilink',
             context_token=msg['context_token'], attachments=attachments, has_text=has_text,
             create_time=msg.get('create_time_ms', 0) / 1000)
         if len(verified_quotes) == 1:
-            data['verified_quote'] = verified_quotes.pop()
+            verified = verified_quotes[0]
+            data['verified_quote'] = verified['text']
+            data['verified_cc_session_id'] = verified.get('cc_session_id')
         return data
 
     async def download(self, item, event_id, index):
@@ -387,7 +402,7 @@ class ILinkClient:
             return store_attachment(directory, index, plain, 'image' if item['type'] == 2 else 'file',
                                     value.get('file_name'), limit_mib=MAX_ATTACHMENT_MIB)
 
-    async def send(self, peer, text, context_token=None):
+    async def send(self, peer, text, context_token=None, *, cc_session_id=''):
         try:
             result = await self.post('sendmessage', {'msg': {'from_user_id': '', 'to_user_id': peer,
                 'client_id': 'bridge-' + secrets.token_hex(12), 'message_type': 2, 'message_state': 2,
@@ -397,7 +412,7 @@ class ILinkClient:
             return 'failed', str(exc)
         except Exception:
             return 'unknown', 'ilink_delivery_unconfirmed'
-        self._remember_text(peer, result.get('message_id'), text, sent=True)
+        self._remember_text(peer, result.get('message_id'), text, sent=True, cc_session_id=cc_session_id)
         return 'sent', None
 
     async def send_file(self, peer, path, context_token, *, sent_images=None):

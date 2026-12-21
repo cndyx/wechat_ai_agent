@@ -21,7 +21,8 @@ def test_codex_project_for_sources_and_daily_briefing(config):
 
     path, data = config
     assert load(path).codex_project_id is None
-    data.update(codex_project_id=" project-id ", daily_briefing={"time": "20:00"})
+    data['sources'].append(dict(conversation='ilink:team:staff', ilink_account='team', label='员工 iLink'))
+    data.update(codex_project_id=" project-id ", daily_briefing={"time": "20:00", "recipients": ["ilink:team:staff"]})
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     settings = load(path)
     service = Service(settings, Sessions(settings.state_dir / "sessions.json", settings.account), sender=Sender())
@@ -53,7 +54,7 @@ def test_bad_config_rejected(config, patch):
 
 
 @pytest.mark.parametrize("patch", [dict(label="中" * 81), dict(label="a\nb"),
-    dict(session_id=123), dict(conversation="test@chatroom"), dict(prefix=5)])
+    dict(session_id=123), dict(conversation="test@chatroom"), dict(conversation="daily-briefing"), dict(prefix=5)])
 def test_bad_source_rejected(config, patch):
     path, data = config
     data["sources"][0].update(patch)
@@ -113,7 +114,7 @@ async def test_direct_reply_and_persistent_session(service):
     await service.handle(event(service))
     assert service.adapter.calls[0][1].prompt == "你好"
     assert service.bot.calls[0][0] == "test-group"
-    assert service.bot.calls[0][1].startswith("来源：测试来源\n任务：")
+    assert service.bot.calls[0][1].startswith("💬来源：测试来源\n任务：")
     restored = Sessions(service.sessions.path, service.settings.account)
     assert restored.get("wxid_test") == "test-thread"
     restarted = Service(service.settings, restored, Adapter(), Sender())
@@ -129,7 +130,7 @@ async def test_direct_reply_and_persistent_session(service):
 async def test_media_never_faked_as_model_input(service, kind):
     await service.handle(event(service, type=kind))
     assert service.adapter.calls == []
-    assert "未读取或解析" in service.bot.calls[0][1]
+    assert not service.bot.calls
 
 
 @pytest.mark.parametrize("error", [RuntimeError("secret-token"), asyncio.TimeoutError()])
@@ -240,7 +241,7 @@ from agent_bridge.relay.settings import Settings, Source, BotSettings
 from agent_bridge.relay.sessions import Sessions
 path = Path(sys.argv[1])
 sessions = Sessions(path / 'sessions.json', 'test')
-service = Service(Settings('test', path, path, (Source('wxid_test', 'test'),), aibot=BotSettings('test-group')), sessions)
+service = Service(Settings('test', path, path, (Source('wxid_test', 'test'),), aibot=BotSettings()), sessions)
 assert service.adapter.settings.approval_mode == 'never'
 from openai_codex._approval_mode import _approval_mode_settings
 assert service.adapter._sdk_options()['sandbox'].value == 'full-access'
@@ -283,3 +284,16 @@ async def test_legacy_timeout_cannot_interrupt_model_task(config, monkeypatch):
     assert len(adapter.calls) == 1
     assert bridge.sessions.get('wecom:tester')
     assert bridge.bot.calls
+
+
+def test_bridge_normalizes_ipv6_loopback_for_httpx(monkeypatch):
+    import os
+    import httpx
+    from agent_bridge.relay import normalize_no_proxy
+    monkeypatch.setenv('HTTPS_PROXY', 'http://127.0.0.1:7890')
+    monkeypatch.setenv('NO_PROXY', 'localhost,::1,[::1],.local')
+    normalize_no_proxy()
+    assert os.environ['NO_PROXY'] == 'localhost,::1,.local'
+    assert os.environ['HTTPS_PROXY'] == 'http://127.0.0.1:7890'
+    with httpx.Client():
+        pass

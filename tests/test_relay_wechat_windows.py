@@ -52,8 +52,9 @@ def test_enum_filters_process_main_and_hidden_windows_without_foreground_checks(
 
 def test_command_reads_only_cached_configured_names(config, monkeypatch, capsys):
     path, raw = config
-    raw['sources'][0]['reply_to'] = 'ilink:test'
-    raw['sources'].extend([dict(conversation='ilink:test', label='私聊'),
+    raw['group_reply_to'] = 'ilink:first:test'
+    raw['sources'][0]['reply_to'] = 'ilink:first:test'
+    raw['sources'].extend([dict(conversation='ilink:first:test', label='私聊', ilink_account='first'),
                            dict(conversation='1@chatroom', label='群', prefix='/ai')])
     path.write_text(yaml.safe_dump(raw), encoding='utf8')
     cache = load(path).state_dir / 'database-cache'

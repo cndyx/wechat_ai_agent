@@ -7,22 +7,22 @@ import re
 CC_NOTICE = '【Bridge 抄送】请引用本条消息追问。\n'
 
 
-def source_hint(quote):
+def source_location(quote, *, session_id=None):
     """Locate the original turn without resuming or forwarding its session."""
-    if not quote.startswith(CC_NOTICE):
+    if session_id is None and quote.startswith(CC_NOTICE):
+        # Only old sent records predate the cached source ID.
+        match = re.match(r'来源：[^\n]+\n源对话 ID：([^\n]+)\n\n', quote[len(CC_NOTICE):])
+        session_id = match[1] if match else ''
+    if not isinstance(session_id, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', session_id):
         return ''
-    match = re.match(r'来源：[^\n]+\n源对话 ID：([a-zA-Z0-9_-]+)\n\n', quote[len(CC_NOTICE):])
-    if not match:
-        return ''
-    if match[1].startswith('ses_'):
-        return (f'\n[Bridge 已核对抄送来源] 如需反查，请用 opencode session export --standalone {match[1]} '
-                '只读查找与本条抄送直接相关的原对话片段。')
+    if session_id.startswith('ses_'):
+        return f'opencode session export --standalone {session_id}'
     home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
-    filename = f'rollout-*-{match[1]}.jsonl'
+    filename = f'rollout-*-{session_id}.jsonl'
     for folder, pattern in [('sessions', '*/*/*/' + filename), ('archived_sessions', filename)]:
         path = next((home / folder).glob(pattern), None)
         if path:
-            return f'\n[Bridge 已核对抄送来源] 如需反查，只读查找与本条抄送直接相关的原对话片段：{path}'
+            return str(path)
     return ''
 
 
@@ -58,29 +58,33 @@ def split_copies(text):
         if marker[0] != '[[/CC]]':
             if depth:
                 valid = False
-                errors.append('抄送标记不能嵌套')
+                errors.append((name, '抄送标记不能嵌套'))
             else:
                 body.append(text[position:marker.start()])
                 name = (marker[1] or '').strip()
                 valid = bool(name)
                 content_start = marker.end()
                 if not valid:
-                    errors.append('抄送开始标记不完整或收件人为空')
+                    errors.append((name, '抄送开始标记不完整或收件人为空'))
             depth += 1
         elif depth:
             depth -= 1
             if not depth:
                 if valid:
-                    copies.append((name, text[content_start:marker.start()].strip()))
+                    content = text[content_start:marker.start()].strip()
+                    if content:
+                        copies.append((name, content))
+                    else:
+                        errors.append((name, '抄送正文为空'))
                 position = marker.end()
         else:
             body.append(text[position:marker.start()])
             position = marker.end()
-            errors.append('抄送结束标记没有对应的开始标记')
-    if depth:
-        errors.append('抄送标记未闭合')
-    else:
+            errors.append(('', '抄送结束标记没有对应的开始标记'))
+    if not depth:
         body.append(text[position:])
+    elif valid:
+        errors.append((name, '抄送标记未闭合'))
     return ''.join(body).strip(), copies, errors
 
 

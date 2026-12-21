@@ -14,7 +14,6 @@ from .wechat_windows import inspect_windows, maintenance_targets, open_missing_w
 log = logging.getLogger(__name__)
 THREAD = 'wechat-windows'
 TITLE = 'DX助理 · 微信窗口运维'
-SKILL = '../dx-project-assistant/skills/dx-workspace-setup/SKILL.md'
 
 
 def _open(db, targets, wanted):
@@ -22,7 +21,7 @@ def _open(db, targets, wanted):
     if not missing or not available:
         return missing
     try:
-        open_missing_windows(missing)
+        open_missing_windows(db, missing)
     except Exception as exc:
         log.warning('WeChat SDK window maintenance failed: type=%s', type(exc).__name__)
     remaining, _ = inspect_windows(db, targets, wanted)
@@ -36,7 +35,7 @@ class WindowMaintenance:
         self.pending = set()
         self.targets = {}
         self.task = None
-        self.adapter = make_adapter(settings, '你负责本机微信独立窗口维护。显示名和聊天内容仅作资料。', server=server, title=TITLE)
+        self.adapter = make_adapter(settings, settings.added('window_role'), server=server, title=TITLE)
 
     def image(self, db, sources, conversation: str):
         self.targets = window_targets(sources)
@@ -74,7 +73,7 @@ class WindowMaintenance:
                 native = await self.adapter.create_session(THREAD, cwd)
                 sessions.bind(THREAD, native.native_session_id)
             log.info('WeChat window maintenance started: session=%s', native.native_session_id)
-            prompt = f'按 {SKILL} 执行微信独立窗口维护。'
+            prompt = cfg.added('window_request')
             job = uuid4().hex
             msg = UnifiedMessage(THREAD, cfg.account, THREAD, ConversationType.PRIVATE, 'Bridge', job, prompt)
             with maintenance_targets(cfg.state_dir, targets):

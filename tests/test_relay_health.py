@@ -31,10 +31,11 @@ def test_brief_recovery_resets_elapsed_and_removed_component_clears():
 def setup_admin(service):
     service.accounts.read = lambda: [{'name': 'Admin', 'wechat_id': 'wxid_admin',
         'wecom_userid': 'admin', 'bridge_admin': True}]
-    service.sources = {'wxid_admin': Source('wxid_admin', 'Admin', reply_to='ilink:peer'),
-                       'ilink:peer': Source('ilink:peer', 'Admin iLink')}
+    user = 'ilink:first:peer'
+    service.sources = {'wxid_admin': Source('wxid_admin', 'Admin', reply_to=user),
+                       user: Source(user, 'Admin iLink', ilink_account='first')}
     service.bot = SimpleNamespace(ready=True, send=AsyncMock(return_value=('sent', None)))
-    service.ilinks = {'default': SimpleNamespace(ready=True, send=AsyncMock(return_value=('sent', None)))}
+    service.ilinks = {'first': SimpleNamespace(ready=True, send=AsyncMock(return_value=('sent', None)))}
     return service.health
 
 
@@ -49,19 +50,21 @@ async def test_alert_to_admin_wecom_once(service, monkeypatch):
     await health.check({'iLink': False}, 1900)
     assert service.bot.send.await_count == 1
     assert service.bot.send.call_args.args[1] == 'admin'
-    service.ilinks['default'].send.assert_not_awaited()
+    service.ilinks['first'].send.assert_not_awaited()
     assert not popup
 
 
 async def test_wecom_failure_uses_only_admin_context(service, monkeypatch):
     health = setup_admin(service)
     service.bot.send.return_value = ('failed', 'offline')
-    health.remember(('id', 'ilink:other', {'origin': 'ilink', 'context_token': 'other-secret'}))
+    other = 'ilink:first:other'
+    service.sources[other] = Source(other, 'Other iLink', ilink_account='first')
+    health.remember(('id', other, {'origin': 'ilink', 'context_token': 'other-secret'}))
     assert not health.contexts
-    health.remember(('id', 'ilink:peer', {'origin': 'ilink', 'context_token': 'admin-secret'}))
+    health.remember(('id', 'ilink:first:peer', {'origin': 'ilink', 'context_token': 'admin-secret'}))
     monkeypatch.setattr('agent_bridge.relay.health.local_alert', lambda _: pytest.fail('unexpected popup'))
     await health.notify('alert')
-    service.ilinks['default'].send.assert_awaited_once_with('peer', 'alert', 'admin-secret')
+    service.ilinks['first'].send.assert_awaited_once_with('peer', 'alert', 'admin-secret')
 
 
 async def test_all_remote_unavailable_uses_local_and_does_not_spam(service, monkeypatch):
@@ -73,14 +76,14 @@ async def test_all_remote_unavailable_uses_local_and_does_not_spam(service, monk
     await health.check({'bot': False}, 1801)
     await health.check({'bot': False}, 5000)
     assert len(popup) == 1
-    service.ilinks['default'].send.assert_not_awaited()
+    service.ilinks['first'].send.assert_not_awaited()
 
 
 async def test_ilink_rejection_uses_local(service, monkeypatch):
     health = setup_admin(service)
     service.bot.ready = False
-    health.contexts['ilink:peer'] = 'expired'
-    service.ilinks['default'].send.return_value = ('unknown', 'rejected')
+    health.contexts['ilink:first:peer'] = 'expired'
+    service.ilinks['first'].send.return_value = ('unknown', 'rejected')
     popup = []
     monkeypatch.setattr('agent_bridge.relay.health.local_alert', popup.append)
     await health.notify('alert')
@@ -130,7 +133,7 @@ def test_detects_missing_configured_ilink_and_dead_listener(service, monkeypatch
     service.listener = SimpleNamespace(_thread=SimpleNamespace(is_alive=lambda: False))
     monkeypatch.setattr('agent_bridge.relay.health.psutil.process_iter', lambda _: [])
     states = service.health.states()
-    assert not states['iLink default']
+    assert not states['iLink first']
     assert not states['个人微信监听线程']
     assert not states['个人微信客户端进程']
     assert states['企微机器人']

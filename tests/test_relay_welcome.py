@@ -10,8 +10,7 @@ from agent_bridge.models import ProviderRun
 from agent_bridge.relay import ilink
 from agent_bridge.relay.history import MessageHistory
 from agent_bridge.relay.management import private_help
-from agent_bridge.relay.service import WELCOME_PROMPT
-from agent_bridge.relay.settings import BRIDGE_PROTOCOL, AddedPrompts, Source, check_source_update, load
+from agent_bridge.relay.settings import BRIDGE_PROTOCOL, WELCOME_PROMPT, AddedPrompts, Source, check_source_update, load
 from tests.helpers import CREDS, frame, message, personal_event
 
 
@@ -24,13 +23,13 @@ def test_greeting_prompt_is_short_and_separate_from_delivery_instructions():
 def test_shared_prompts_load_from_config_and_require_restart(config):
     path, raw = config
     original = load(path)
-    raw['added_prompts'] = {'protocol': '公共 <DPG>', 'welcome': '问候 <DP>'}
+    raw['added_prompts'] = {'protocol': '公共 <role.group>', 'welcome': '问候 <role.private>'}
     path.write_text(yaml.safe_dump(raw), encoding='utf-8')
     updated = load(path)
     with pytest.raises(ValueError, match='重启'):
         check_source_update(original, updated)
     for user in ('ilink:peer', 'wecom:peer', 'g@chatroom', 'daily-briefing'):
-        assert updated.prompt_for(user, '独立角色') == '独立角色\n\n公共 ' + updated.instructions
+        assert updated.prompt_for(user, '独立角色') == '公共 ' + updated.instructions + '\n独立角色'
     assert updated.added('welcome') == '问候 ' + original.private_instructions
     empty = replace(updated, added_prompts=AddedPrompts(protocol=''))
     assert empty.prompt_for('ilink:peer') == original.private_instructions
@@ -42,7 +41,7 @@ def test_private_help_matches_channel_and_fits_one_message(origin, bound):
     assert len(tip.encode("utf-8")) <= 1800
     assert "单独" not in tip
     assert [line.split()[0] for line in tip.splitlines() if line.startswith("/")] == [
-        "/new", "/clear", "/prompt", "/help"]
+        "/new", "/bind" if origin == "ilink" and not bound else "/clear", "/prompt", "/help"]
     assert "/prompt set 内容" in tip and "设置提示词" in tip
     if origin == "ilink":
         sections = [section.splitlines() for section in tip.split("\n\n")]
@@ -51,25 +50,26 @@ def test_private_help_matches_channel_and_fits_one_message(origin, bound):
         assert all(lines[1] == "━━━━━━━━━━" and lines[2] for lines in sections)
         assert "##" not in tip and "**" not in tip
         assert sections[0][2:] == ["打字或发语音提问、下指令。"]
-        assert sections[1][2:] == ["可连续发图或文件，发文字指令后一起处理。", "停顿 10 秒会提示已收数量，可继续添加。"]
-        assert sections[2][-1] == "注：暂不支持读取合并转发中的文件。"
+        assert sections[1][2:] == ["可连续发图或文件，发文字/语音指令后一起处理。"]
         assert "/status" not in tip and "插件" not in tip
         if bound:
-            assert "转发给已绑定的个人微信私聊" in tip and "/bind" not in tip
+            assert '转发给👤"已绑定的个人微信私聊"' in tip and "/bind" not in tip
+            assert sections[2][-1] == "注：合并转发中的文件可能无法读取。"
         else:
-            assert "/bind" in tip and "回这里提问" in tip
+            assert sections[2][2] == "发送 /bind，添加👤DX助理的微信小号到联系人。"
+            assert sections[2][-1] == '绑定后，把资料转发给👤"已接入的个人微信私聊"，回这里提问。'
     else:
-        assert tip.startswith("**使用提示**\n") and "/bind" not in tip
-        assert "**批量处理图片和文件**" in tip and "5 秒" not in tip
+        assert tip.startswith("**📌使用提示**\n") and "/bind" not in tip
+        assert "**📎批量处理图片和文件**" in tip and "**⚡常用指令**" in tip
     assert "「。」" not in tip and "合并发送模式" not in tip and "20 秒" not in tip
-    assert "停顿 10 秒会提示已收数量" in tip and "发文字指令后一起处理" in tip
+    assert "停顿 10 秒" not in tip and "发文字/语音指令后一起处理" in tip
 
 
 @pytest.mark.parametrize("bound", [True, False])
 def test_help_names_the_receiving_wechat_account(bound):
     nickname = "测试助理(只读)"
     tip = private_help("ilink", bound=bound, nickname=nickname)
-    assert tip.count(f"「{nickname}」") == (1 if bound else 2)
+    assert tip.count(f'👤"{nickname}"') == 1
     assert "那个私聊" not in tip and "已接入的个人微信私聊" not in tip
     assert len(tip.encode("utf-8")) <= 1800
     assert nickname not in private_help("wecom_private", nickname=nickname)
@@ -95,19 +95,51 @@ def scanned(service, monkeypatch):
     return Source(user, '新用户', ilink_account=account), client
 
 
-@pytest.mark.parametrize('welcome,expected', [('问候 <DP>', '问候 私聊角色'), ('  ', WELCOME_PROMPT)])
-async def test_configured_welcome_for_scan_and_new_keeps_help_first(service, scanned, welcome, expected):
+async def test_configured_welcome_for_scan_and_new_keeps_help_first(service, scanned):
     source, client = scanned
     service.sources[source.conversation] = source
-    service.settings = replace(service.settings, private_instructions='私聊角色', added_prompts=AddedPrompts(welcome=welcome))
+    service.settings = replace(service.settings, private_instructions='私聊角色',
+                               added_prompts=AddedPrompts(welcome='问候 <role.private>'))
     service.adapter.archive_session = AsyncMock()
     await service.start_ilinks()
     await finish(service)
     service.enqueue(message(source.conversation, '/new', 'reset'))
     await finish(service)
-    assert [request.prompt for _, request in service.adapter.calls] == [expected, expected]
+    assert [request.prompt for _, request in service.adapter.calls] == ['问候 私聊角色'] * 2
     sent = [call.args[1] for call in client.send.await_args_list]
     assert sent[:2] == sent[-2:] == [private_help('ilink'), '回答']
+
+
+async def test_blank_welcome_keeps_guide_without_model_for_scan_and_new(service, scanned):
+    source, client = scanned
+    user = source.conversation
+    service.sources[user] = source
+    service.settings = replace(service.settings, added_prompts=AddedPrompts(welcome=' \n '))
+    await service.start_ilinks()
+    await finish(service)
+    client.send.assert_awaited_once_with('peer', private_help('ilink'), None)
+    service.adapter.archive_session = AsyncMock()
+    service.sessions.bind(user, 'old')
+    service.enqueue(message(user, '/new', 'reset'))
+    await finish(service)
+    service.adapter.archive_session.assert_awaited_once_with('old')
+    assert not service.sessions.get(user) and not service.ilink_welcomes
+    assert not service.adapter.created and not service.adapter.calls
+    _, confirm, tip = [call.args for call in client.send.await_args_list]
+    assert '已重置' in confirm[1] and tip == ('peer', private_help('ilink'), 'reset')
+
+
+async def test_empty_welcome_keeps_wecom_guide_and_first_user_turn(service):
+    user = 'wecom:operator'
+    service.sources[user] = Source(user, '用户')
+    service.settings = replace(service.settings, added_prompts=AddedPrompts(welcome=''))
+    route = dict(kind='文本', origin='wecom_private', reply_target='operator', sender=user)
+    await service.handle(('reset', user, dict(route, content='/new')))
+    assert not service.adapter.created and not service.adapter.calls
+    confirm, tip = service.bot.calls
+    assert '已重置' in confirm[1] and tip == ('operator', private_help('wecom_private'))
+    await service.handle(('question', user, dict(route, content='你好')))
+    assert [req.prompt for _, req in service.adapter.calls] == ['你好']
 
 
 async def test_hot_added_qr_runs_one_turn_then_help_and_greeting_before_any_input(service, config, scanned):

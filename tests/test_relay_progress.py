@@ -107,7 +107,7 @@ async def test_typing_tasks_keep_accounts_and_peers_independent():
         assert client.send_typing.await_args_list[-1] == call(peer, client.account + ':' + peer, 2)
 
 
-async def test_ilink_typing_continues_during_question_and_final_delivery(service, monkeypatch):
+async def test_ilink_typing_continues_during_steer_and_final_delivery(service, monkeypatch):
     from agent_bridge.relay import progress as module
     from agent_bridge.relay.settings import Source
     waiting, resume = asyncio.Queue(), asyncio.Queue()
@@ -116,35 +116,35 @@ async def test_ilink_typing_continues_during_question_and_final_delivery(service
         await resume.get()
     monkeypatch.setattr(module.asyncio, 'sleep', sleep)
     user = 'ilink:first:peer'
-    source = service.sources[user] = Source(user, 'iLink', ilink_account='first')
+    service.sources[user] = Source(user, 'iLink', ilink_account='first')
     client = SimpleNamespace(typing_ticket=AsyncMock(return_value='ticket'), send_typing=AsyncMock(),
         send=AsyncMock(return_value=('sent', None)))
     service.ilinks['first'] = client
     incoming = ('event', user, dict(kind='文本', content='帮我确认。', sender='peer',
         origin='ilink', context_token='context'))
+    release_turn, final_started, release_final = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original_run = service.adapter.run
     async def run(native, request, on_progress=None):
-        answer = await service.request_input({'questions': [{'id': 'choice', 'question': '需要哪一种？'}]},
-            'event', user, incoming[2], source)
-        assert answer == {'answers': {'choice': {'answers': ['第二种']}}}
+        await release_turn.wait()
         return await original_run(native, request, on_progress=on_progress)
     service.adapter.run = run
-    final_started, release_final = asyncio.Event(), asyncio.Event()
-    original_send = service.send_model_reply
-    async def send_final(*args, **kwargs):
+    service.adapter.steer = AsyncMock(return_value=True)
+    async def send_final(*args):
         final_started.set()
         await release_final.wait()
-        return await original_send(*args, **kwargs)
-    service.send_model_reply = send_final
+        return 'sent', None
+    client.send.side_effect = send_final
     task = asyncio.create_task(service.handle(incoming))
     try:
         assert await asyncio.wait_for(waiting.get(), 1) == 5
-        assert user in service.input_waiters
+        assert user in service.live_requests
         resume.put_nowait(None)
         assert await asyncio.wait_for(waiting.get(), 1) == 5
         assert client.send_typing.await_args_list == [call('peer', 'ticket', 1)] * 2
-        assert await service.route_active(('answer', user, dict(kind='文本', content='第二种',
+        assert await service.route_active(('supplement', user, dict(kind='文本', content='按新版图纸确认',
             sender='peer', origin='ilink', context_token='new-context')))
+        service.adapter.steer.assert_awaited_once_with('event', '按新版图纸确认', ())
+        release_turn.set()
         await asyncio.wait_for(final_started.wait(), 1)
         resume.put_nowait(None)
         assert await asyncio.wait_for(waiting.get(), 1) == 5
@@ -211,7 +211,7 @@ async def test_relay_explicit_has_progress_but_silent_review_does_not(service):
     await service.handle(event(service))
     assert callbacks[-1] is not None
     assert len(service.bot.calls) == 2  # Even short turns forward completed commentary.
-    assert '正在处理中：\n短任务进度' in service.bot.calls[0][1]
+    assert '✍️正在处理中：\n短任务进度' in service.bot.calls[0][1]
     await service.handle(group_event(service, '群内背景'))
     service.group_deadlines['test@chatroom'] = 0
     await service.handle(await service.next_event())

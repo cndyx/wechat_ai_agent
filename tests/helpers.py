@@ -1,13 +1,11 @@
 """Shared relay test doubles, message builders and panel lifecycle."""
 from contextlib import contextmanager
-from dataclasses import replace
 import os
 from types import SimpleNamespace
 
 from agent_bridge.models import NativeSession, ProviderRun
-from agent_bridge.relay.aibot import BotSender
 from agent_bridge.relay.service import accept
-from agent_bridge.relay.settings import BotSettings, Source
+from agent_bridge.relay.settings import Source
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -99,22 +97,13 @@ def frame(**changes):
     return {'body': body}
 
 
-async def configure(service):
-    service.settings = replace(service.settings, aibot=BotSettings('destination'))
-    bot = BotSender(service.settings.aibot, Client(ack={'errcode': 0}))
-    await bot.start()
-    service.bot = bot
-    bot.on_message(service.ingest_wecom)
-    service.sessions.bind('wxid_test', 'original-thread')
-    return bot
-
-
 def message(user, text, ident='event'):
     return ident, user, dict(kind='文本', content=text, sender='peer', origin='ilink', context_token=ident)
 
 
 @contextmanager
 def panel_window(path, monkeypatch):
+    from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication
     from agent_bridge.relay.panel import RelayPanel
 
@@ -129,4 +118,6 @@ def panel_window(path, monkeypatch):
             window.quitting = True
             window.dirty = False
             window.close()
+            window.deleteLater()
+            app.sendPostedEvents(window, QEvent.DeferredDelete)
             app.processEvents()

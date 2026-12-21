@@ -51,7 +51,7 @@ async def test_sdk_rechecks_after_error_and_does_not_wake_for_recovered_window(s
     monitor.image(db, SOURCES, 'wxid_a')
     await monitor.task
     assert scan.call_args_list == [call(db, TARGETS, {'wxid_a'})] * 2
-    sdk.assert_called_once_with(missing)
+    sdk.assert_called_once_with(db, missing)
     assert not adapter.created and not monitor.pending
     await monitor.close()
 
@@ -65,7 +65,7 @@ async def test_only_remaining_images_use_private_thread_and_reuse_it(service, mo
     for key in both:
         monitor.image(db, SOURCES, key)
     await monitor.task
-    sdk.assert_called_once_with(both)
+    sdk.assert_called_once_with(db, both)
     maintenance.maintenance_targets.assert_called_once_with(service.settings.state_dir, group)
     assert not (service.settings.state_dir / PENDING).exists()
     native, request = adapter.calls[0]
@@ -87,7 +87,8 @@ async def test_only_remaining_images_use_private_thread_and_reuse_it(service, mo
 
 
 async def test_opencode_window_maintenance_uses_configured_model_and_shared_server(service, monkeypatch):
-    settings = replace(service.settings, backend='opencode', opencode_model='example/model')
+    prompts = replace(service.settings.added_prompts, window_role='微信窗口管理员', window_request='检查独立窗口')
+    settings = replace(service.settings, backend='opencode', opencode_model='example/model', added_prompts=prompts)
     sessions = Sessions(settings.state_dir / 'wechat-window-session.json', settings.account)
     sessions.bind(maintenance.THREAD, 'ses_window')
     adapter, server = Adapter(), object()
@@ -95,11 +96,12 @@ async def test_opencode_window_maintenance_uses_configured_model_and_shared_serv
     monkeypatch.setattr(maintenance, 'make_adapter', factory)
 
     monitor = maintenance.WindowMaintenance(settings, server=server)
+    assert factory.call_args.args[1] == '微信窗口管理员'
     assert factory.call_args.kwargs['server'] is server
     await monitor.repair(TARGETS)
     native, request = adapter.calls[0]
     assert (native.provider, native.model, native.native_session_id) == ('opencode', 'example/model', 'ses_window')
-    assert maintenance.SKILL in request.prompt
+    assert request.prompt == '检查独立窗口'
 
 
 async def test_images_during_repair_are_serialized_and_deduplicated(service, monkeypatch):
@@ -122,7 +124,7 @@ async def test_images_during_repair_are_serialized_and_deduplicated(service, mon
     assert monitor.task is first and sdk.call_count == 1
     finish.set()
     await first
-    assert sdk.call_args_list == [call(one), call(two)]
+    assert sdk.call_args_list == [call(db, one), call(db, two)]
     assert adapter.run.await_count == 1 and not monitor.pending
     await monitor.close()
 

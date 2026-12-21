@@ -7,9 +7,11 @@ import io
 import re
 import xml.etree.ElementTree as ET
 from concurrent.futures import Future
+from functools import partial
 from pathlib import Path
 
 from agent_bridge.models import Attachment
+from .settings import AddedPrompts, render_template
 
 log = logging.getLogger(__name__)
 
@@ -54,12 +56,16 @@ def xml_root(text):
     return ET.fromstring(text)
 
 
-def forward_text(app, image_reader=None):
+def _default_prompt(name, **fields):
+    return render_template(getattr(AddedPrompts, name), **fields)
+
+
+def forward_text(app, image_reader=None, *, prompt=_default_prompt):
     """Flatten text and identify unsupported entries without treating summaries as bodies."""
     record = app.findtext('recorditem')
     if not record:
-        return '[合并转发：缺少记录正文，未读取]'
-    lines = ['合并转发：' + (app.findtext('title') or '聊天记录')]
+        return prompt('media_unavailable', file=dict(type='合并转发', reason='缺少记录正文'))
+    lines = [prompt('forward_header', record=dict(title=app.findtext('title') or '聊天记录'))]
     count = 0
     def walk(root, depth):
         nonlocal count
@@ -68,14 +74,19 @@ def forward_text(app, image_reader=None):
             kind = item.get('datatype', '')
             who = item.findtext('sourcename') or item.findtext('dataitemsource/realchatname') or '未知发送者'
             when = item.findtext('sourcetime') or ''
-            label = f'{who} {when}'.strip()
             if kind == '1':
                 value = item.findtext('datadesc') or item.findtext('datatitle') or '[空文字]'
-                lines.append(f'{label}: {value}')
             elif kind == '2' and image_reader is not None:
-                lines.append(f'{label}: {image_reader(item, count)}')
+                value = image_reader(item, count)
             elif kind == '17':
-                lines.append(f'{label}: [嵌套聊天记录]')
+                value = '[嵌套聊天记录]'
+            else:
+                title = item.findtext('datatitle') or ''
+                kind_name = {'2': '图片', '3': '语音', '4': '视频', '8': '文件'}.get(kind, '附件/卡片')
+                value = prompt('forward_item', file=dict(type=kind_name, display_name=title))
+            lines.append(prompt('forward_line', sender=dict(name=who),
+                                message=dict(time=' ' + when if when else '', text=value)))
+            if kind == '17':
                 nested = item.find('recordinfo')
                 if nested is None:
                     value = item.findtext('recorditem') or item.findtext('datadesc') or ''
@@ -87,10 +98,6 @@ def forward_text(app, image_reader=None):
                     walk(nested, depth + 1)
                 else:
                     lines.append('[嵌套记录未展开]')
-            else:
-                title = item.findtext('datatitle') or ''
-                kind_name = {'2': '图片', '3': '语音', '4': '视频', '8': '文件'}.get(kind, '附件/卡片')
-                lines.append(f'{label}: [{kind_name}：{title}；正文未读取]')
     walk(xml_root(record), 0)
     if count == 0:
         lines.append('[未提取到记录项，不以摘要代替正文]')
@@ -98,9 +105,8 @@ def forward_text(app, image_reader=None):
 
 
 class MediaReader:
-    def __init__(self, db, root, downloader=None, forward_instructions=None):
-        from .settings import AddedPrompts
-        self.forward_instructions = AddedPrompts.forward_record if forward_instructions is None else forward_instructions
+    def __init__(self, db, root, downloader=None, *, settings=None):
+        self.settings = settings
         self.db, self.root = db, Path(root).resolve()
         self.downloader = downloader
         self.files = None
@@ -179,7 +185,12 @@ class MediaReader:
         return None, None
 
     def prepare(self, event_id, user, data):
+        prompt = partial(self.settings.added, conversation=user) if self.settings else _default_prompt
         kind = data['kind']
+
+        def unavailable(reason, media_type=kind):
+            return prompt('media_unavailable', file=dict(type=media_type, reason=reason))
+
         directory = self.root / event_id
         try:
             directory.mkdir(parents=True, exist_ok=True)
@@ -187,7 +198,7 @@ class MediaReader:
             if kind == '图片':
                 path = self._downloader().download_image(user, data['local_id'], tier='best', **args)
                 if not path:
-                    return '[图片：本地缓存不可用，未读取图片内容]', ()
+                    return unavailable('本地缓存不可用'), ()
                 attachment = self._attachment(path, directory, 'image')
                 stem = Path(path).stem
                 label = '[原图]' if stem.endswith('_h') else '[缩略图]' if stem.endswith('_thumb') else '[图片]'
@@ -195,15 +206,15 @@ class MediaReader:
             root = xml_root(data['content'])
             if kind == '位置':
                 location = root.find('location')
-                if location is None:
-                    return '[位置：缺少位置元数据，未读取]', ()
                 fields = [('名称', 'poiname'), ('地址', 'label'), ('纬度', 'x'), ('经度', 'y')]
-                lines = [f'{label}：{location.get(key).strip()}' for label, key in fields
-                         if location.get(key, '').strip()]
-                return ('[位置]\n' + '\n'.join(lines) if lines else '[位置：元数据为空，未读取]'), ()
+                lines = [prompt('wechat_field', field=dict(label=label, value=location.get(key).strip()))
+                         for label, key in fields if location is not None and location.get(key, '').strip()]
+                if not lines:
+                    return unavailable('缺少位置元数据'), ()
+                return prompt('wechat_location', location=dict(fields='\n'.join(lines))), ()
             app = root.find('appmsg')
             if app is None:
-                return '[文件/卡片：缺少元数据，正文未读取]', ()
+                return unavailable('缺少元数据'), ()
             subtype = app.findtext('type')
             title = app.findtext('title') or '未命名'
             if subtype == '19':
@@ -218,9 +229,9 @@ class MediaReader:
                     attachment, tier = self._forward_image(item, index, directory, cache_files)
                     if attachment:
                         images.append(attachment)
-                        return f'[图片附件：{attachment.name}；本地{tier}]'
-                    return '[图片：本地缓存缺失或校验未通过，内容未读取]'
-                text = forward_text(app, read_image)
+                        return prompt('forward_image', file=dict(display_name=attachment.name), image=dict(quality=tier))
+                    return unavailable('本地缓存缺失或校验未通过', '图片')
+                text = forward_text(app, read_image, prompt=prompt)
                 path = directory / 'forward.txt'
                 path.write_text(text, encoding='utf-8')
                 attachments = [self._attachment(path, directory, 'file', '合并转发文字记录.txt'), *images]
@@ -231,35 +242,35 @@ class MediaReader:
                         if item.get('md5_ok'):
                             attachments.append(self._attachment(item['path'], directory, 'file', item.get('title')))
                         else:
-                            notes.append('[记录内文件校验未通过，正文未读取]')
+                            notes.append(unavailable('校验未通过', '记录内文件'))
                     if (manifest or {}).get('missing'):
-                        notes.append('[部分记录内文件未下载或校验失败，正文未读取]')
+                        notes.append(unavailable('未下载或校验失败', '部分记录内文件'))
                 except Exception as exc:
                     log.warning('Forward files unavailable: type=%s', type(exc).__name__)
-                    notes.append('[记录内文件导出失败，正文未读取]')
-                return '\n'.join(notes + [text[:800], self.forward_instructions]), tuple(attachments)
+                    notes.append(unavailable('导出失败', '记录内文件'))
+                record = dict(notes='\n'.join(notes), excerpt=text[:800], hint=prompt('forward_record'))
+                return prompt('forward_summary', record=record).strip('\n'), tuple(attachments)
             if subtype in {'6', '74'}:
                 if self.files:
                     future = data.get('_file_result') or self._request_file(user, data)
                     if not future.done():
                         data['_file_result'] = future
-                        return f'[文件：{title}；等待微信下载]', ()
+                        return prompt('wechat_file_pending', file=dict(display_name=title)), ()
                     path = future.result()
                     directory = Path(self.files.save_dir)
                 else:
                     path = self._downloader().download_file(user, data['local_id'], **args)
                 if not path:
-                    return f'[文件：{title}；本地未下载或校验未通过，正文未读取]', ()
+                    return prompt('wechat_file_missing', file=dict(display_name=title)), ()
                 attachment = self._attachment(path, directory, 'file', title)
                 return '[文件]', (attachment,)
-            lines = [f'[卡片：{title}；类型{subtype or "未知"}]']
+            lines = []
             for label, tag in [('说明', 'des'), ('内容', 'content'), ('链接', 'url')]:
                 value = (app.findtext(tag) or '').strip()
                 if value:
-                    lines.append(f'{label}：{value}')
-            if len(lines) == 1:
-                lines.append('[卡片未提供说明、内容或链接]')
-            return '\n'.join(lines), ()
+                    lines.append(prompt('wechat_field', field=dict(label=label, value=value)))
+            fields = '\n'.join(lines) if lines else '[卡片未提供说明、内容或链接]'
+            return prompt('wechat_card', card=dict(title=title, type=subtype or '未知', fields=fields)), ()
         except Exception as exc:
             log.warning('Media unavailable: id=%s type=%s', event_id[:12], type(exc).__name__)
-            return f'[{kind}：已收到，但读取失败，正文未提供]', ()
+            return unavailable('读取失败'), ()

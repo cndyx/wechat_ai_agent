@@ -76,19 +76,19 @@ async def test_incomplete_report_consumed_on_generation_without_auto_retry(daily
     assert briefing.due()  # Explicit manual retry remains possible.
 
 
-@pytest.mark.parametrize('empty_response', [False, True])
-async def test_failed_generation_keeps_pending_and_successful_cutoff(daily, empty_response):
+@pytest.mark.parametrize('response', [None, ' \n ', '[[NO_REPLY]]', '[[CC:张三]]单独抄送[[/CC]]'])
+async def test_failed_generation_keeps_pending_and_successful_cutoff(daily, response):
     briefing, history, adapter = daily
     await briefing.generate()
     cutoff = briefing.state['cutoff']
     history.append('received', event_id='before-failure', content='生成前消息')
     async def fail(*args):
         history.append('received', event_id='during-failure', content='生成中新消息')
-        if empty_response:
-            return ProviderRun((), SimpleNamespace(final_response=' \n '), 'test-thread')
+        if response is not None:
+            return ProviderRun((), SimpleNamespace(final_response=response), 'test-thread')
         raise TimeoutError('provider failure')
     adapter.run = fail
-    with pytest.raises(ValueError if empty_response else TimeoutError):
+    with pytest.raises(TimeoutError if response is None else ValueError):
         await briefing.generate()
     assert briefing.state['cutoff'] == cutoff and 'cursors' not in briefing.state
     pending = history.path.read_text(encoding='utf-8')
@@ -223,41 +223,27 @@ def test_legacy_cursors_migrate_once_using_cutoff(daily, monkeypatch, local_was_
     assert 'later-import-with-old-time' in history.path.read_text(encoding='utf-8')
 
 
-async def test_unquoted_mention_uses_briefing_session_without_advancing_range(daily):
-    briefing, history, adapter = daily
-    briefing.state.update(session_id='briefing-thread', cutoff=history.header['recorded_at'],
-        last_attempt_date='2026-12-02')
-    history.append('received', event_id='pending-before-followup')
-    briefing.save()
-    before = dict(briefing.state)
-    sent = []
-    class Bot:
-        async def send(self, text):
-            sent.append(text)
-            return 'sent', None
-    service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), Adapter(), Bot())
-    service.daily, service.history = briefing, history
-    incoming = frame(chatid='target', quote=None)
-    service.ingest_wecom(incoming)
-    service.ingest_wecom(incoming)
-    assert service.pending.qsize() == 1
-    await service.handle(await service.next_event())
-    assert adapter.calls[0][0].native_session_id == 'briefing-thread'
-    assert '请把结论压缩成一句话' in adapter.calls[0][1].prompt
-    assert not service.adapter.calls and not adapter.created
-    assert briefing.state == before
-    assert len(sent) == 1 and sent[0].startswith('每日简报助手\n任务：')
-    records = history.path.read_text(encoding='utf-8')
-    assert 'received' in records and 'reply' in records and 'delivery' in records
-    assert 'pending-before-followup' in records
+async def test_daily_source_only_accepts_internal_generation_events(daily_service):
+    service = daily_service
+    await service.handle(('external', 'daily-briefing', dict(kind='文本', sender='peer', content='追问')))
+    assert not service.daily.adapter.calls and not service.adapter.calls
+    service.ilinks['first'].send.assert_not_awaited()
+    service.daily.request_path.touch()
+    event = await asyncio.wait_for(service.next_event(), 1)
+    assert event[1] == 'daily-briefing' and event[2]['daily_briefing']
+    await service.handle(event)
+    assert service.daily.adapter.created == ['daily-briefing'] and not service.adapter.calls
+    assert not service.daily.request_path.exists()
 
 
-async def test_first_unquoted_request_creates_only_one_briefing_session(daily):
-    briefing, _, adapter = daily
-    await briefing.respond('request', dict(sender='operator', content='@机器人 你好'))
-    await briefing.generate()
-    assert adapter.created == ['daily-briefing']
-    assert adapter.calls[0][0].native_session_id == adapter.calls[1][0].native_session_id
+async def test_recipient_quoting_copy_stays_in_own_ilink_chat(daily_service):
+    service = daily_service
+    service.daily.state['session_id'] = 'ses_briefing'
+    user = 'ilink:first:peer'
+    await service.handle(('question', user, dict(origin='ilink', kind='文本', sender='peer', content='请说明',
+        verified_quote='每日简报', verified_cc_session_id='ses_briefing')))
+    assert service.adapter.created == [user] and not service.daily.adapter.calls
+    assert service.daily.state['session_id'] == 'ses_briefing'
 
 
 async def test_opencode_daily_uses_configured_model_and_shared_server(daily, monkeypatch):
@@ -271,23 +257,19 @@ async def test_opencode_daily_uses_configured_model_and_shared_server(daily, mon
     resumed = DailyBriefing(settings, server=server)
     factory.assert_called_once_with(settings, settings.prompt_for('daily-briefing'), server=server, title='每日简报')
     assert (await resumed.generate())[1] == '简报正文'
-    assert await resumed.respond('followup', dict(sender='operator', content='核对这项')) == '简报正文'
     assert not adapter.created
     for native, _ in adapter.calls:
         assert (native.provider, native.model, native.native_session_id) == ('opencode', 'example/model', 'ses_daily')
 
 
-async def test_service_reuses_delivery_and_does_not_rollback_on_send_failure(daily):
-    briefing, history, adapter = daily
+async def test_delivery_failure_does_not_rollback_generated_briefing(daily, daily_service):
+    briefing, history, _ = daily
     history.append('received', event_id='before-failed-delivery')
-    class Bot:
-        async def send(self, text):
-            assert text.startswith('每日简报\n任务：')
-            return 'failed', 'test'
-    service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), adapter, Bot())
-    service.daily = briefing
+    service = daily_service
+    service.ilinks['first'].send.return_value = ('failed', 'test')
     await service.handle_daily()
     assert briefing.state['cutoff'] and briefing.state['delivery'] == 'failed'
+    service.ilinks['first'].send.assert_awaited_once()
     assert 'before-failed-delivery' not in history.path.read_text(encoding='utf-8')
     assert 'cursors' not in briefing.state
     assert not briefing.due()
@@ -295,18 +277,19 @@ async def test_service_reuses_delivery_and_does_not_rollback_on_send_failure(dai
 
 def test_settings_and_panel_roundtrip(config, monkeypatch):
     path, raw = config
-    raw['sources'][0].pop('webhook_env', None)
-    raw['aibot'] = dict(chat_id='target')
-    raw['daily_briefing'] = dict(time='20:00', start_at='', timeout=1800, additional_histories=[])
+    raw['sources'].append(dict(conversation='ilink:a:peer', label='张三 iLink', ilink_account='a'))
+    raw['daily_briefing'] = dict(time='20:00', start_at='', recipients=['ilink:a:peer'], timeout=1800, additional_histories=[])
     path.write_text(yaml.safe_dump(raw), encoding='utf-8')
-    assert load(path, validate_credentials=False).daily_briefing.time == '20:00'
+    options = load(path, validate_credentials=False).daily_briefing
+    assert options.time == '20:00' and options.recipients == ('ilink:a:peer',)
     raw['daily_briefing']['skills_directory'] = str(path.parent / 'removed-skills')
     path.write_text(yaml.safe_dump(raw), encoding='utf-8')
     settings = load(path, validate_credentials=False)
     assert not hasattr(settings.daily_briefing, 'skills_directory')
     with panel_window(path, monkeypatch) as window:
         window.timer.stop()
-        assert window.form_data()['daily_briefing'] == {k: v for k, v in raw['daily_briefing'].items() if k not in {'start_at', 'timeout', 'skills_directory'}}
+        assert window.form_data()['daily_briefing'] == dict(
+            time='20:00', additional_histories=[], recipients=['ilink:a:peer'])
         assert not hasattr(window, 'daily_skills')
         window.daily_time.setText('21:15')
         assert window.form_data()['daily_briefing']['time'] == '21:15'
@@ -318,28 +301,37 @@ def test_settings_and_panel_roundtrip(config, monkeypatch):
         load(path, validate_credentials=False)
 
 
-@pytest.mark.parametrize('title', ['每日简报', '每日简报（未完成）', '每日简报助手'])
-async def test_quoted_briefing_reuses_thread_and_preserves_range(daily, title):
-    from unittest.mock import AsyncMock
+@pytest.mark.parametrize('recipients', [
+    [], 'ilink:a:user', ['ilink:a:missing'], ['wecom:employee'], ['ilink:a:user', 'ilink:a:user'],
+])
+def test_recipients_require_distinct_connected_ilink_conversations(config, recipients):
+    path, raw = config
+    raw['sources'].extend([dict(conversation='ilink:a:user', label='张三 iLink', ilink_account='a'),
+                           dict(conversation='wecom:employee', label='员工企微')])
+    raw['daily_briefing'] = dict(recipients=recipients)
+    path.write_text(yaml.safe_dump(raw), encoding='utf-8')
+    with pytest.raises(ValueError):
+        load(path)
+
+
+async def test_quoted_briefing_in_wecom_stays_in_group(daily):
     briefing, history, adapter = daily
     briefing.state.update(session_id='briefing-thread', cutoff='2026-12-03T20:00:00+08:00')
     history.append('received', event_id='pending-before-followup')
     pending = history.path.read_bytes()
     before = dict(briefing.state)
-    service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), Adapter())
+    from tests.helpers import Sender
+    service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), Adapter(), Sender())
     service.daily = briefing
-    service.deliver = AsyncMock(return_value='sent')
-    quoted = title + '\n任务：36d8bf3ebaba\n订单核查未完成'
-    message = frame(chatid='target', quote={'msgtype':'text', 'text':{'content':quoted}})
-    service.ingest_wecom(message); service.ingest_wecom(message)
-    assert service.pending.qsize()==1
-    await service.handle(await service.next_event())
-    assert adapter.calls[-1][0].native_session_id=='briefing-thread'
-    assert quoted.replace('\n', r'\n') in adapter.calls[-1][1].prompt
-    assert '请把结论压缩成一句话' in adapter.calls[-1][1].prompt
-    assert briefing.state==before and not service.adapter.calls
+    quoted = '每日简报\n任务：36d8bf3ebaba\n订单核查未完成'
+    item = frame(chatid='target', quote={'msgtype': 'text', 'text': {'content': quoted}})
+    service.ingest_wecom(item)
+    await service.handle(service.pending.get_nowait())
+    assert service.adapter.created == ['wecom:group:target']
+    assert '订单核查未完成' in service.adapter.calls[0][1].prompt
+    assert not adapter.calls and briefing.state == before
     assert history.path.read_bytes() == pending
-    service.deliver.assert_awaited_once()
+    assert service.bot.calls[0][0] == 'target'
 
 
 async def test_daily_model_run_has_no_task_deadline(daily, monkeypatch):
@@ -357,15 +349,14 @@ async def test_daily_model_run_has_no_task_deadline(daily, monkeypatch):
     assert text == '简报正文'
 
 
-async def test_push_exception_still_consumes_range_and_preserves_new_messages(daily):
+async def test_push_exception_still_consumes_range_and_preserves_new_messages(daily, daily_service):
     briefing, history, adapter = daily
     history.append('received', event_id='before-push', content='旧消息')
-    class Bot:
-        async def send(self, text):
-            history.append('received', event_id='during-push', content='新消息')
-            raise ConnectionError('send failed')
-    service = Service(briefing.settings, Sessions(briefing.settings.state_dir / 'sessions.json', 'test-account'), adapter, Bot())
-    service.daily = briefing
+    async def fail(*args, **kwargs):
+        history.append('received', event_id='during-push', content='新消息')
+        raise ConnectionError('send failed')
+    service = daily_service
+    service.ilinks['first'].send.side_effect = fail
     await service.handle_daily()
     assert briefing.state['cutoff'] and briefing.state['delivery'] == 'unknown'
     pending = history.path.read_text(encoding='utf-8')

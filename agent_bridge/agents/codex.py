@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
+from agent_bridge.agents.codex_cli import resolve_codex_cli
 from agent_bridge.models import (
     AgentRequest,
     HealthStatus,
@@ -27,20 +29,19 @@ class CodexAdapterSettings:
     approval_mode: str = "deny_all"
     base_instructions: str | None = None
     project_id: str | None = None
+    cli_source: str = "sdk"
 
 
 class CodexAdapter:
     provider = "codex"
-    supports_user_input = True
 
     def __init__(self, settings: CodexAdapterSettings | None = None) -> None:
         self.settings = settings or CodexAdapterSettings()
         self._client: Any = None
+        self.cli_path = None
         self._threads: dict[str, Any] = {}
         self._thread_models: dict[str, str | None] = {}
         self._turns: dict[str, Any] = {}
-        self._input_handlers = {}
-        self._input_requests = set()
 
     async def _get_client(self) -> Any:
         if self._client is None:
@@ -51,18 +52,18 @@ class CodexAdapter:
                     "Codex adapter requires: pip install -e .[codex]"
                 ) from exc
             from openai_codex.client import CodexConfig
-            from .codex_input import install_input_handler
-            self._client = AsyncCodex(CodexConfig(config_overrides=(
-                'features.default_mode_request_user_input=false',
-                'memories.use_memories=false',
-                'memories.generate_memories=false',
-            )))
-            install_input_handler(self._client, self._request_input, self._input_requests)
-        return self._client
+            from codex_cli_bin import bundled_path_dir
 
-    async def _request_input(self, params):
-        handler = self._input_handlers.get(params.get('threadId'))
-        return await handler(params) if handler else {'answers': {}}
+            path = await asyncio.to_thread(resolve_codex_cli, self.settings.cli_source)
+            # With an explicit binary, the SDK no longer adds its bundled rg to PATH.
+            tools = bundled_path_dir()
+            self._client = AsyncCodex(CodexConfig(
+                codex_bin=str(path),
+                env={"PATH": os.pathsep.join((str(tools), os.environ["PATH"]))} if tools else None,
+                config_overrides=('memories.use_memories=false', 'memories.generate_memories=false'),
+            ))
+            self.cli_path = path
+        return self._client
 
     def _sdk_options(self) -> dict[str, Any]:
         from openai_codex import ApprovalMode, Sandbox
@@ -183,7 +184,6 @@ class CodexAdapter:
         request: AgentRequest,
         on_text_delta: TextDeltaCallback | None = None,
         on_progress: TextDeltaCallback | None = None,
-        on_user_input=None,
     ) -> ProviderRun:
         await self.resume_session(native)
         thread = self._threads[native.native_session_id]
@@ -192,8 +192,6 @@ class CodexAdapter:
         for index, model in enumerate(candidates):
             turn = None
             try:
-                if on_user_input is not None:
-                    self._input_handlers[thread.id] = on_user_input
                 turn = await thread.turn(turn_input, model=model, effort="medium")
                 self._turns[request.job_id] = turn
                 if on_text_delta is None and on_progress is None:
@@ -215,7 +213,6 @@ class CodexAdapter:
                 )
                 continue
             finally:
-                self._input_handlers.pop(thread.id, None)
                 if self._turns.get(request.job_id) is turn:
                     self._turns.pop(request.job_id, None)
             self._thread_models[thread.id] = model
@@ -310,11 +307,10 @@ class CodexAdapter:
         return HealthStatus(True, f"Codex SDK ready; account={bool(account)}")
 
     async def close(self) -> None:
-        for pending in list(self._input_requests):
-            pending.cancel()
         if self._client is not None:
             await self._client.close()
         self._client = None
+        self.cli_path = None
         self._threads.clear()
         self._thread_models.clear()
         self._turns.clear()
