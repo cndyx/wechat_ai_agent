@@ -1,6 +1,7 @@
 from pathlib import Path
 from types import SimpleNamespace
 import hashlib
+import zipfile
 
 import pytest
 from PIL import Image
@@ -40,11 +41,11 @@ def test_file_and_image_export_pass_exact_identity(tmp_path, filename, marker):
         calls.append((user, local_id, kwargs['shard']))
         if kind == '图片':
             assert kwargs['tier'] == 'best'
+            assert set(kwargs) == {'tier', 'save_dir', 'shard'}
         path = Path(kwargs['save_dir']) / filename
         Image.new('RGB', (2, 2)).save(path)
         return str(path)
     reader = MediaReader(None, tmp_path, SimpleNamespace(download_image=download, download_file=download))
-    reader.keys = (b'0' * 16, 0)
     for kind, content, expected in [('图片', '', 'image'), ('文件/链接/卡片', card(6), 'file')]:
         text, attachments = reader.prepare(expected, 'group', dict(kind=kind, content=content, local_id=7, shard='shard2'))
         assert text == (marker if expected == 'image' else '[文件]')
@@ -82,7 +83,6 @@ async def test_group_media_reaches_next_request(service, tmp_path):
         Image.new('RGB', (2, 2)).save(path)
         return path
     service.media = MediaReader(None, tmp_path, SimpleNamespace(download_image=download))
-    service.media.keys = (b'0' * 16, 0)
     event = accept(raw(username='test@chatroom', type='图片', content='sensitive raw xml'),
                    service.sources, service.self_id, service.settings.account)
     await service.handle(event)
@@ -107,9 +107,8 @@ def test_forward_image_verified_and_attached(tmp_path, encrypted, thumbnail):
     if encrypted:
         image.unlink()
         (cache / (digest + '.dat')).write_bytes(b'encrypted')
-    downloader = SimpleNamespace(download_forward_files=lambda *a, **k: {}, decrypt_image=lambda *a: data)
+    downloader = SimpleNamespace(download_forward_files=lambda *a, **k: {}, decrypt_image=lambda path: data)
     reader = MediaReader(SimpleNamespace(account_dir=cache.parent), tmp_path / 'exports', downloader)
-    reader.keys = ('0' * 16, 0)
     tag, size = ('thumbfullmd5', 'thumbsize') if thumbnail else ('fullmd5', 'datasize')
     record = f'<recordinfo><datalist><dataitem datatype="17"><recordinfo><datalist><dataitem datatype="2">'
     record += f'<{tag}>{digest}</{tag}><{size}>{len(data)}</{size}>'
@@ -201,15 +200,34 @@ def test_large_valid_xml_is_not_rejected_by_arbitrary_size():
     assert len(xml_root('<x>' + 'a' * 2_000_001 + '</x>').text) == 2_000_001
 
 
-@pytest.mark.parametrize('subtype,dbtype', [(6, 6), (74, 6), (74, 74)])
-async def test_file_cards_use_existing_downloader_and_reach_group_model(service, tmp_path, subtype, dbtype, monkeypatch):
+def test_type74_uses_native_result_first(tmp_path):
+    def download(user, local_id, *, save_dir, shard):
+        assert (user, local_id, shard) == ('room', 9, 'shard2')
+        path = Path(save_dir) / 'ok.txt'
+        path.write_bytes(b'from SDK')
+        return str(path)
+
+    reader = MediaReader(None, tmp_path, SimpleNamespace(download_file=download))
+    text, files = reader.prepare('native', 'room', dict(
+        kind='文件', content=card(74), local_id=9, shard='shard2'))
+    assert text == '[文件]'
+    assert Path(files[0].path).read_bytes() == b'from SDK'
+
+
+@pytest.fixture
+def media_sdk(monkeypatch):
     import io
     import sys
-    import zipfile
-    # The dependency wraps stdout on import; do not let it close pytest's capture.
+
+    # The dependency wraps stdout on import. Keep pytest's capture stream open.
     with monkeypatch.context() as patch:
         patch.setattr(sys, 'stdout', io.StringIO())
         import wechatauto
+    return wechatauto
+
+
+@pytest.mark.parametrize('subtype,dbtype', [(6, 6), (74, 6), (74, 74)])
+async def test_file_cards_use_existing_downloader_and_reach_group_model(service, tmp_path, subtype, dbtype, media_sdk):
     cache = tmp_path / 'wechat' / 'msg' / 'file' / '2026-12'
     cache.mkdir(parents=True)
     path = cache / '气割.zip'
@@ -234,6 +252,18 @@ async def test_file_cards_use_existing_downloader_and_reach_group_model(service,
     attachment = request.input_attachments[0]
     assert attachment.name == '气割.zip'
     assert Path(attachment.path).read_bytes() == path.read_bytes()
+    assert type(service.media.downloader) is media_sdk.MediaDownloader
     assert row['content'] == xml  # Compatibility changes only a metadata copy.
     assert request.prompt.count(f'[已接收文件：气割.zip | {attachment.path}]') == 1
     assert '尚未解析正文' not in request.prompt
+
+
+def test_file74_rejects_same_name_with_wrong_digest(tmp_path, media_sdk):
+    cache = tmp_path / 'msg' / 'file'
+    cache.mkdir(parents=True)
+    (cache / '测试.txt').write_bytes(b'wrong')
+    xml = card(74, '<md5>' + hashlib.md5(b'right').hexdigest() + '</md5>').replace('测试', '测试.txt')
+    db = SimpleNamespace(account_dir=str(tmp_path), get_message_rows_for_media=lambda *_: [])
+    reader = MediaReader(db, tmp_path / 'exports')
+    text, files = reader.prepare('bad', 'room', dict(kind='文件', content=xml, local_id=9))
+    assert not files and '校验未通过' in text

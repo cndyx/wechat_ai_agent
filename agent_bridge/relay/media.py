@@ -5,9 +5,9 @@ import logging
 import hashlib
 import io
 import re
-import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 from agent_bridge.models import Attachment
 
@@ -103,57 +103,33 @@ class MediaReader:
         self.forward_instructions = AddedPrompts.forward_record if forward_instructions is None else forward_instructions
         self.db, self.root = db, Path(root).resolve()
         self.downloader = downloader
-        self.keys = None
 
     def _downloader(self):
         if self.downloader is None:
             from wechatauto import MediaDownloader
-            class FileCardDownloader(MediaDownloader):
-                def _file_info(self, row):
-                    # WeChat stores type-74 cards as ordinary file rows. The installed
-                    # downloader supports their fields, but only accepts XML type 6.
-                    row = dict(row)
-                    for field in ('content', 'compress_content'):
-                        content = row.get(field)
-                        if isinstance(content, bytes):
-                            content = self.db._friendly_content(content, '文件')
-                        if not isinstance(content, str) or '<' not in content:
-                            continue
-                        try:
-                            root = xml_root(content[content.index('<'):])
-                        except (ET.ParseError, ValueError):
-                            continue
-                        app = root if root.tag == 'appmsg' else root.find('appmsg')
-                        if app is not None and app.findtext('type') == '74':
-                            app.find('type').text = '6'
-                            row[field] = ET.tostring(root, encoding='unicode')
-                    return super()._file_info(row)
-            self.downloader = FileCardDownloader(self.db, save_dir=str(self.root), image_key_scan_timeout=0)
+            self.downloader = MediaDownloader(self.db, save_dir=str(self.root), image_key_scan_timeout=0)
         return self.downloader
 
-    def _keys(self):
-        if self.keys:
-            return self.keys
-        downloader = self._downloader()
-        derived = downloader._derive_cfg_key()
-        if derived:
-            self.keys = derived
-            return derived
-        # Read the small process configuration seed; do not enter a full memory scan.
-        from wechatauto.db import extract_image_key_seed
-        for pid in self.db._find_weixin_pids():
-            seed = extract_image_key_seed(pid)
-            if seed:
-                cfg, digest = seed
-                key = digest[:16] if digest else downloader.derive_image_keys(cfg, self.db.wxid)[0]
-                if downloader._validate_key(key):
-                    self.keys = (key, cfg & 0xff)
-                    return self.keys
-        cached = downloader._load_persisted_key()
-        if cached:
-            self.keys = (cached, None)
-            return self.keys
-        raise ValueError('Image key unavailable')
+    def _file74(self, user, local_id, root, save_dir, shard):
+        """Retry a received type-74 card as type 6 using the SDK's file checks."""
+        from wechatauto import MediaDownloader
+
+        # 1.3.0.10 accepts type 6 only. Preserve the original message and DB row.
+        app = root.find('appmsg')
+        file_type = (6 << 32) | 49
+        if not app.findtext('md5'):
+            # Only ordinary file rows previously supported legacy cards without a digest.
+            rows = self.db.get_message_rows_for_media(user, local_id)
+            if not any(r['local_type'] in (49, file_type) and
+                       (not shard or r.get('shard') == shard) for r in rows):
+                return None
+        app.find('type').text = '6'
+        row = dict(content=ET.tostring(root, encoding='unicode'), local_type=file_type, shard=shard)
+        # Give the public downloader a read-only view of just this card.
+        card = SimpleNamespace(account_dir=self.db.account_dir,
+                               get_message_rows_for_media=lambda *_: [row],
+                               get_message_row=lambda *_, **__: row)
+        return MediaDownloader(card, save_dir=save_dir).download_file(user, local_id, shard=shard, save_dir=save_dir)
 
     def _attachment(self, path, directory, kind, name=None):
         path = Path(path).resolve()
@@ -186,8 +162,7 @@ class MediaReader:
                     if hashlib.md5(data).hexdigest() != expected:
                         if not named:
                             continue
-                        key, xor = self._keys()
-                        data = self._downloader().decrypt_image(str(path), key, xor)
+                        data = self._downloader().decrypt_image(str(path))
                     if hashlib.md5(data).hexdigest() != expected:
                         continue
                     with Image.open(io.BytesIO(data)) as image:
@@ -206,9 +181,7 @@ class MediaReader:
             directory.mkdir(parents=True, exist_ok=True)
             args = dict(save_dir=str(directory), shard=data.get('shard'))
             if kind == '图片':
-                key, xor = self._keys()
-                path = self._downloader().download_image(user, data['local_id'],
-                    aes_key=key, xor_key=xor, tier='best', **args)
+                path = self._downloader().download_image(user, data['local_id'], tier='best', **args)
                 if not path:
                     return '[图片：本地缓存不可用，未读取图片内容]', ()
                 attachment = self._attachment(path, directory, 'image')
@@ -264,22 +237,7 @@ class MediaReader:
             if subtype in {'6', '74'}:
                 path = self._downloader().download_file(user, data['local_id'], **args)
                 if not path and subtype == '74':
-                    # Type 74 can be filtered out before the dependency reads XML.
-                    # Use the received card's metadata to locate the same local file.
-                    downloader = self._downloader()
-                    info = downloader._file_info({'content': data['content'], 'server_id': 0})
-                    if info:
-                        name, size, digest = info
-                        stem, ext = Path(name).stem, Path(name).suffix
-                        family = re.compile(re.escape(stem) + r'(?:\([1-9][0-9]*\))?' + re.escape(ext))
-                        for candidate in (Path(self.db.account_dir) / 'msg' / 'file').rglob('*'):
-                            if (digest and candidate.is_file() and family.fullmatch(candidate.name)
-                                    and downloader._file_matches(str(candidate), size, digest)):
-                                destination = directory / name
-                                shutil.copyfile(candidate, destination)
-                                if downloader._file_matches(str(destination), size, digest):
-                                    path = str(destination)
-                                break
+                    path = self._file74(user, data['local_id'], root, **args)
                 if not path:
                     return f'[文件：{title}；本地未下载或校验未通过，正文未读取]', ()
                 attachment = self._attachment(path, directory, 'file', title)

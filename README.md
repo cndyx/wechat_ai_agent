@@ -1,8 +1,8 @@
 # 微信 / 企业微信 ↔ Codex / OpenCode Bridge
 
-在本分支查看 [Bridge 2.0 路线图](ROADMAP.md)，包括 Rust 服务、Windows 原生面板、离线验收样本和版本回退方案。当前可运行代码仍为 1.1。
+[Bridge 2.0 路线图](ROADMAP.md)采用 Rust 消息服务和 Windows 原生面板。个人微信继续用上游 [wechatauto-replica](https://github.com/fanyuantaier/wechatauto-replica)，由独立 Python 进程接入。以下运行说明适用于 1.1 的 Python 服务。
 
-当前正式版 [1.1](https://github.com/cndyx/wechat_ai_agent/releases/tag/v1.1) 是 Bridge 最后一个 Python 版本。2.0 计划使用 Rust 和 Windows 原生界面。
+当前正式版 [1.1](https://github.com/cndyx/wechat_ai_agent/releases/tag/v1.1) 是最后一个以 Python 实现主服务和面板的版本。
 
 Bridge 基于 hcr707305003/wechat_ai_agent 0.1.7（568a1ea）。现行入口是 `agent_bridge.relay`，`agent-bridge` 和 `python -m agent_bridge` 指向同一实现。
 
