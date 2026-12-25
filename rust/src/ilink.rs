@@ -14,7 +14,11 @@ use std::{
     collections::VecDeque,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, RecvTimeoutError, TryRecvError},
+    },
+    thread,
     time::Duration,
 };
 use ureq::{Agent, http::Uri};
@@ -23,6 +27,18 @@ mod media;
 
 pub const BASE_URL: &str = "https://ilinkai.weixin.qq.com";
 const HISTORY: usize = 512;
+const TYPING_INTERVAL: Duration = Duration::from_secs(5);
+
+/// RAII guard that keeps iLink "typing..." active on a background thread until dropped.
+pub struct TypingGuard {
+    stop: Option<mpsc::Sender<()>>,
+}
+
+impl Drop for TypingGuard {
+    fn drop(&mut self) {
+        self.stop.take();
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Login {
@@ -437,6 +453,75 @@ impl Client {
             self.remember(&result["message_id"], text, true, cc_session_id);
         }
         receipt
+    }
+
+    pub fn typing_ticket(&self, context_token: Option<&str>) -> Result<String> {
+        let mut body = json!({"ilink_user_id": self.login.ilink_user_id});
+        if let Some(token) = context_token.filter(|s| !s.is_empty()) {
+            body["context_token"] = json!(token);
+        }
+        let (receipt, result) = self
+            .post("getconfig", body, 5)
+            .map_err(|_| anyhow::anyhow!("iLink getconfig 请求失败"))?;
+        ensure!(
+            receipt.status == Status::Sent,
+            "iLink getconfig 未确认 · {}",
+            receipt.error
+        );
+        Ok(result["typing_ticket"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
+    pub fn send_typing(&self, ticket: &str, status: u8) -> Result<()> {
+        let body = json!({
+            "ilink_user_id": self.login.ilink_user_id,
+            "typing_ticket": ticket,
+            "status": status,
+        });
+        let (receipt, _) = self
+            .post("sendtyping", body, 5)
+            .map_err(|_| anyhow::anyhow!("iLink sendtyping 请求失败"))?;
+        ensure!(
+            receipt.status == Status::Sent,
+            "iLink sendtyping 未确认 · {}",
+            receipt.error
+        );
+        Ok(())
+    }
+
+    /// Start periodic iLink "typing..." heartbeats (`status: 1`) until the guard drops (`status: 2`).
+    /// Failures are ignored so typing never disrupts or blocks the owning model turn.
+    pub fn start_typing(&self, context_token: Option<&str>) -> TypingGuard {
+        let client = self.clone();
+        let token = context_token
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let (tx, rx) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            let Ok(ticket) = client.typing_ticket(token.as_deref()) else {
+                return;
+            };
+            if ticket.is_empty() {
+                return;
+            }
+            loop {
+                match rx.try_recv() {
+                    Ok(()) | Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Empty) => {}
+                }
+                if client.send_typing(&ticket, 1).is_err() {
+                    break;
+                }
+                match rx.recv_timeout(TYPING_INTERVAL) {
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            let _ = client.send_typing(&ticket, 2);
+        });
+        TypingGuard { stop: Some(tx) }
     }
 
     fn send_item(&self, item: Value, context_token: Option<&str>) -> (Receipt, Value) {

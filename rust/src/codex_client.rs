@@ -4,7 +4,7 @@ use crate::session::SteerResult;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -29,10 +29,14 @@ pub struct RateLimits {
     pub secondary: Option<RateLimitWindow>,
 }
 
+pub type ModelEfforts = BTreeMap<String, Vec<String>>;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProbeInfo {
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_efforts: ModelEfforts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limits: Option<RateLimits>,
 }
@@ -251,7 +255,12 @@ impl CodexClient {
     }
 
     pub fn models(&mut self) -> Result<Vec<String>> {
+        Ok(self.models_with_efforts()?.0)
+    }
+
+    pub fn models_with_efforts(&mut self) -> Result<(Vec<String>, ModelEfforts)> {
         let mut names = Vec::new();
+        let mut efforts_by_model = BTreeMap::new();
         let mut params = json!({"includeHidden":false});
         loop {
             let id = self.next_id();
@@ -261,19 +270,27 @@ impl CodexClient {
                 .as_array()
                 .context("Codex 模型列表缺少 data")?
             {
-                names.push(
-                    model["id"]
-                        .as_str()
-                        .context("Codex 模型缺少 ID")?
-                        .to_owned(),
-                );
+                let model_id = model["id"]
+                    .as_str()
+                    .context("Codex 模型缺少 ID")?
+                    .to_owned();
+                let supported: Vec<String> = model["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| item["reasoningEffort"].as_str().map(str::to_owned))
+                    .collect();
+                if !supported.is_empty() {
+                    efforts_by_model.insert(model_id.clone(), supported);
+                }
+                names.push(model_id);
             }
             let Some(cursor) = result["nextCursor"].as_str().filter(|s| !s.is_empty()) else {
                 break;
             };
             params["cursor"] = cursor.into();
         }
-        Ok(names)
+        Ok((names, efforts_by_model))
     }
 
     pub fn rate_limits(&mut self) -> Option<RateLimits> {
@@ -305,10 +322,11 @@ pub fn probe(executable: &Path, timeout: Duration) -> Result<Vec<String>> {
 
 pub fn probe_info(executable: &Path, timeout: Duration) -> Result<ProbeInfo> {
     let mut client = CodexClient::connect(executable, timeout)?;
-    let models = client.models()?;
+    let (models, model_efforts) = client.models_with_efforts()?;
     let rate_limits = client.rate_limits();
     Ok(ProbeInfo {
         models,
+        model_efforts,
         rate_limits,
     })
 }

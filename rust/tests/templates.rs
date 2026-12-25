@@ -27,11 +27,11 @@ fn templates() -> Templates {
 #[test]
 fn catalog_integrity_and_flat_export_round_trip() {
     let catalog = Catalog::global();
-    assert_eq!(catalog.templates.len(), 39);
+    assert_eq!(catalog.templates.len(), 41);
     for (group, count) in [
         (TemplateGroup::Conversation, 11),
         (TemplateGroup::Prompt, 16),
-        (TemplateGroup::Menu, 12),
+        (TemplateGroup::Menu, 14),
     ] {
         assert_eq!(
             catalog.templates.iter().filter(|s| s.group == group).count(),
@@ -72,9 +72,9 @@ fn catalog_integrity_and_flat_export_round_trip() {
 
     let exported = catalog.export_flat_yaml();
     let all: BTreeMap<String, String> = serde_yaml_ng::from_str(&exported).unwrap();
-    assert_eq!(all.len(), 39);
+    assert_eq!(all.len(), 41);
     let t = Templates::new(&all).unwrap();
-    assert_eq!(t.len(), 39);
+    assert_eq!(t.len(), 41);
     let help = t.render("command_help", &[]).unwrap();
     assert!(help.contains("/prompt") && !help.contains("/sources") && !help.contains("/newall"));
 

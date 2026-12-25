@@ -5,7 +5,7 @@ use crate::{
     config::Config,
     delivery::{self, Delivery, Kind, Plan},
     message::{Message, MessageItem},
-    model::{Channel, Contact, Platform, SessionKind},
+    model::{Channel, Contact, ModelTiers, Platform, SessionKind},
     prompt,
     session::{Action, Batch, Run, Sessions, SteerResult},
     state::State,
@@ -217,6 +217,13 @@ impl<'a> Scope<'a> {
             Some(("wechat_bot", "qr")) => Ok(FieldValue::Attachment(wechat_qr_path(self.config))),
             Some(("session", field)) => match field {
                 "backend" => Ok(self.config.backend_name().into()),
+                "tier" => {
+                    let tier = self
+                        .channel
+                        .and_then(|ch| self.state.tiers.get(&ch.id))
+                        .map(String::as_str);
+                    Ok(ModelTiers::effective_tier_label(tier, &self.config.default_tier).into())
+                }
                 "id" => {
                     if let Some(id) = self.session_id_override {
                         return Ok(id.into());
@@ -260,6 +267,50 @@ fn wechat_qr_path(config: &Config) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+enum ModelCmd {
+    Show,
+    Reset,
+    Set(&'static str),
+}
+
+fn parse_model_arg(arg: &str) -> Option<ModelCmd> {
+    if matches!(
+        arg.to_ascii_lowercase().as_str(),
+        "default" | "reset" | "默认"
+    ) {
+        return Some(ModelCmd::Reset);
+    }
+    ModelTiers::normalize_tier(arg).map(ModelCmd::Set)
+}
+
+fn parse_model_command(command: &str) -> Option<ModelCmd> {
+    let trimmed = command.trim();
+    for prefix in ["/model", "/m"] {
+        if trimmed.len() >= prefix.len()
+            && trimmed.is_char_boundary(prefix.len())
+            && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let rest = &trimmed[prefix.len()..];
+            if rest.is_empty() {
+                return Some(ModelCmd::Show);
+            }
+            if rest.starts_with(char::is_whitespace) {
+                let arg = rest.trim();
+                if arg.is_empty() {
+                    return Some(ModelCmd::Show);
+                }
+                return Some(parse_model_arg(arg).unwrap_or(ModelCmd::Show));
+            }
+            // Allow no-space shorthand (e.g. /m快速, /m深度, /mflash, /model默认)
+            // only when the suffix is a valid tier/reset alias so unrelated /m* words don't collide.
+            if let Some(cmd) = parse_model_arg(rest) {
+                return Some(cmd);
+            }
+        }
+    }
+    None
+}
+
 fn parts_to_effects(target: &str, parts: Vec<OutboundPart>) -> Vec<Effect> {
     parts
         .into_iter()
@@ -283,6 +334,7 @@ pub struct Service {
     pub sessions: Sessions,
     // The original batch belongs to the outstanding steer until acknowledged.
     pending_steers: BTreeMap<u64, Batch>,
+    state_dirty: bool,
 }
 
 impl Service {
@@ -294,7 +346,12 @@ impl Service {
             templates,
             sessions: Sessions::default(),
             pending_steers: BTreeMap::new(),
+            state_dirty: false,
         })
+    }
+
+    pub fn take_state_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.state_dirty)
     }
 
     pub(crate) fn material_sources(&self, id: &str) -> Vec<String> {
@@ -501,6 +558,26 @@ impl Service {
         }
         if !is_group && command.split_whitespace().next() == Some("/bind") {
             return self.binding_guide(&route.reply_to, command != "/bind");
+        }
+        if !is_group && let Some(cmd) = parse_model_command(&command) {
+            match cmd {
+                ModelCmd::Show => {
+                    let scope = self.scope_for(&id);
+                    return self.render_effects(&route.reply_to, "model_usage", &scope);
+                }
+                ModelCmd::Reset => {
+                    self.state.tiers.remove(&id);
+                    self.state_dirty = true;
+                    let scope = self.scope_for(&id);
+                    return self.render_effects(&route.reply_to, "model_switched", &scope);
+                }
+                ModelCmd::Set(tier) => {
+                    self.state.tiers.insert(id.clone(), tier.to_owned());
+                    self.state_dirty = true;
+                    let scope = self.scope_for(&id);
+                    return self.render_effects(&route.reply_to, "model_switched", &scope);
+                }
+            }
         }
         if command == "/clear" && !is_group {
             self.sessions.clear(&id, &bound);

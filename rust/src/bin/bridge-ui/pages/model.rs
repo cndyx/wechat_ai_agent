@@ -1,6 +1,9 @@
 //! Dedicated model, backend, reasoning effort, and quota/usage page ("模型与消耗").
 use super::*;
-use bridge::codex_client::{RateLimitWindow, RateLimits};
+use bridge::{
+    codex_client::{RateLimitWindow, RateLimits},
+    model::ModelTiers,
+};
 use chrono::{DateTime, FixedOffset};
 
 fn format_window_name(mins: u64, fallback: &str) -> String {
@@ -52,14 +55,61 @@ fn quota_card(fallback_name: &str, win: &RateLimitWindow) -> View {
     .into()
 }
 
-fn effort_options() -> Vec<(String, String)> {
-    vec![
-        (String::new(), "跟随 CLI 默认".into()),
-        ("low".into(), "低（low）".into()),
-        ("medium".into(), "中（medium）".into()),
-        ("high".into(), "高（high）".into()),
-        ("xhigh".into(), "极高（xhigh）".into()),
-    ]
+const DEFAULT_EFFORTS: &[&str] = &[
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+
+fn effort_label(effort: &str) -> String {
+    match effort {
+        "low" => "低（low）".into(),
+        "medium" => "中（medium）".into(),
+        "high" => "高（high）".into(),
+        "xhigh" => "极高（xhigh）".into(),
+        "max" => "最高（max）".into(),
+        "ultra" => "深度（ultra）".into(),
+        "persistent" => "持久（persistent）".into(),
+        other => other.into(),
+    }
+}
+
+fn effort_options(
+    supported: Option<&[String]>,
+    current: &str,
+    default_label: &str,
+) -> Vec<(String, String)> {
+    let mut opts = vec![(String::new(), default_label.into())];
+    match supported {
+        Some(list) if !list.is_empty() => {
+            for e in list {
+                if !options_contains(&opts, e) {
+                    opts.push((e.clone(), effort_label(e)));
+                }
+            }
+        }
+        _ => {
+            for &e in DEFAULT_EFFORTS {
+                opts.push((e.into(), effort_label(e)));
+            }
+        }
+    }
+    if !current.is_empty() && !options_contains(&opts, current) {
+        opts.push((current.into(), effort_label(current)));
+    }
+    opts
+}
+
+fn default_tier_options() -> Vec<(String, String)> {
+    let mut opts = vec![(String::new(), "不指定档位（跟随 CLI 默认）".into())];
+    for &(key, title, _) in ModelTiers::TIERS.iter() {
+        opts.push((key.into(), title.into()));
+    }
+    opts
 }
 
 fn backend_options() -> Vec<(String, String)> {
@@ -141,10 +191,24 @@ impl Panel {
         let can_probe_quota = self.runtime.is_some() && sc.backend == "codex";
 
         let mut model_options = vec![(String::new(), "跟随 CLI 默认".to_string())];
-        for m in self.models.iter().chain(std::iter::once(&sc.model)) {
+        for m in self
+            .models
+            .iter()
+            .chain(std::iter::once(&sc.model))
+            .chain([
+                &sc.model_tiers.flash.model,
+                &sc.model_tiers.medium.model,
+                &sc.model_tiers.ultra.model,
+            ])
+        {
             if !options_contains(&model_options, m) {
                 model_options.push((m.clone(), m.clone()));
             }
+        }
+
+        let mut tier_model_options = vec![(String::new(), "跟随上方默认模型".to_string())];
+        for (k, v) in model_options.iter().skip(1) {
+            tier_model_options.push((k.clone(), v.clone()));
         }
 
         let inference = section(
@@ -179,20 +243,73 @@ impl Panel {
                 .into(),
                 card(setting_row(
                     StackPanel::new().spacing(2.).children((
-                        label("推理强度"),
-                        description("控制每轮推理投入的思考深度（Codex 通过 turn/start effort 传递）。"),
+                        label("默认模型档位"),
+                        description("未单独切换档位的会话与虚拟会话默认使用此档位，具体映射在下方「模型档位」维护。"),
                     )),
                     choice(
                         ctx,
-                        "推理强度",
-                        effort_options(),
-                        &sc.reasoning_effort,
-                        Field::Effort,
+                        "默认模型档位",
+                        default_tier_options(),
+                        &sc.default_tier,
+                        Field::DefaultTier,
                         can,
                     )
                     .width(220.),
                 ))
                 .into(),
+            ],
+        );
+
+        let tier_rows: Vec<View> = ModelTiers::TIERS
+            .iter()
+            .map(|&(tier_key, tier_title, tier_desc)| {
+                let preset = sc.model_tiers.get(tier_key).unwrap();
+                let effective_model = if preset.model.is_empty() {
+                    sc.model.as_str()
+                } else {
+                    preset.model.as_str()
+                };
+                let supported = self
+                    .model_efforts
+                    .get(effective_model)
+                    .map(Vec::as_slice);
+                setting_row(
+                    StackPanel::new()
+                        .spacing(2.)
+                        .children((label(tier_title), description(tier_desc))),
+                    row().spacing(8.).children((
+                        choice(
+                            ctx,
+                            &format!("{tier_title}模型"),
+                            tier_model_options.clone(),
+                            &preset.model,
+                            Field::TierModel(tier_key.into()),
+                            can,
+                        )
+                        .width(200.),
+                        choice(
+                            ctx,
+                            &format!("{tier_title}推理强度"),
+                            effort_options(supported, &preset.reasoning_effort, "跟随 CLI 默认"),
+                            &preset.reasoning_effort,
+                            Field::TierEffort(tier_key.into()),
+                            can,
+                        )
+                        .width(160.),
+                    )),
+                )
+                .into()
+            })
+            .collect();
+        let tiers = section(
+            "模型档位",
+            vec![
+                description(
+                    "维护三档对应的实际模型与推理强度；用户也可在聊天中发送 /model flash | medium | ultra 自行切换，保存后热更新生效。",
+                )
+                .margin(Thickness::new(0., 0., 0., 4.))
+                .into(),
+                settings_card(tier_rows).into(),
             ],
         );
 
@@ -207,7 +324,11 @@ impl Panel {
             ),
         );
 
-        scroll(StackPanel::new().spacing(22.).children((inference, quota)))
+        scroll(
+            StackPanel::new()
+                .spacing(22.)
+                .children((inference, tiers, quota)),
+        )
     }
 }
 

@@ -26,15 +26,21 @@ impl Panel {
                     .is_enabled(enabled),
             )
         };
-        let model = if cfg.model.is_empty() {
+        let (resolved_model, resolved_effort) = cfg.resolve_model(None);
+        let model = if resolved_model.is_empty() {
             "CLI 默认"
         } else {
-            &cfg.model
+            resolved_model
         };
-        let effort = if cfg.reasoning_effort.is_empty() {
+        let tier_tag = if cfg.default_tier.is_empty() {
             String::new()
         } else {
-            format!(" · 推理 {}", cfg.reasoning_effort)
+            format!(" · 默认档位 {}", cfg.default_tier)
+        };
+        let effort = if resolved_effort.is_empty() {
+            String::new()
+        } else {
+            format!(" · 推理 {resolved_effort}")
         };
         let pid = self
             .snap
@@ -51,7 +57,7 @@ impl Panel {
                     Signal::Info
                 },
                 self.service_status(),
-                format!("{}  ·  {model}{effort}{pid}", cfg.backend_name()),
+                format!("{}  ·  {model}{tier_tag}{effort}{pid}", cfg.backend_name()),
                 26.,
             ),
             control,

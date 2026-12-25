@@ -3,8 +3,8 @@
 //! - `contacts` owning exclusive `channels` (including 1-to-1 paired iLink channels)
 //! - System `virtual_channels` (e.g. daily briefing, self-ops), `roles`, and `templates`.
 use crate::model::{
-    Channel, Contact, InputTarget, PendingChannel, Platform, Roles, Route, TriggerConfig,
-    VirtualChannel, WeChatConfig, WeComConfig,
+    Channel, Contact, InputTarget, ModelTiers, PendingChannel, Platform, Roles, Route,
+    TriggerConfig, VirtualChannel, WeChatConfig, WeComConfig,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,11 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_tier: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reasoning_effort: String,
+    #[serde(default, skip_serializing_if = "ModelTiers::is_empty")]
+    pub model_tiers: ModelTiers,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub codex_project_id: String,
     #[serde(default, skip_serializing_if = "Roles::is_empty")]
@@ -62,7 +66,9 @@ impl Default for Config {
             working_directory: default_working_directory(),
             backend: default_backend(),
             model: String::new(),
+            default_tier: String::new(),
             reasoning_effort: String::new(),
+            model_tiers: ModelTiers::default(),
             codex_project_id: String::new(),
             roles: Roles::default(),
             wechat: WeChatConfig::default(),
@@ -82,6 +88,28 @@ impl Config {
         } else {
             "OpenCode"
         }
+    }
+
+    /// Resolve the effective `(model, reasoning_effort)` for a session's chosen tier
+    /// (`flash` / `medium` / `ultra`), falling back to `default_tier`, then global defaults.
+    pub fn resolve_model<'a>(&'a self, tier: Option<&str>) -> (&'a str, &'a str) {
+        let active_tier = tier
+            .and_then(ModelTiers::normalize_tier)
+            .or_else(|| ModelTiers::normalize_tier(&self.default_tier));
+        if let Some(preset) = active_tier.and_then(|t| self.model_tiers.get(t)) {
+            let model = if preset.model.is_empty() {
+                self.model.as_str()
+            } else {
+                preset.model.as_str()
+            };
+            let effort = if preset.reasoning_effort.is_empty() {
+                self.reasoning_effort.as_str()
+            } else {
+                preset.reasoning_effort.as_str()
+            };
+            return (model, effort);
+        }
+        (self.model.as_str(), self.reasoning_effort.as_str())
     }
 
     /// A standalone template file replaces `templates` and optional `role.*` in memory.
@@ -135,12 +163,23 @@ impl Config {
             "模型后端须为 codex 或 opencode"
         );
         ensure!(
-            matches!(
-                self.reasoning_effort.as_str(),
-                "" | "low" | "medium" | "high" | "xhigh"
-            ),
-            "推理强度须为空或 low / medium / high / xhigh"
+            matches!(self.default_tier.as_str(), "" | "flash" | "medium" | "ultra"),
+            "默认模型档位须为空或 flash / medium / ultra"
         );
+        for effort in [
+            self.reasoning_effort.as_str(),
+            self.model_tiers.flash.reasoning_effort.as_str(),
+            self.model_tiers.medium.reasoning_effort.as_str(),
+            self.model_tiers.ultra.reasoning_effort.as_str(),
+        ] {
+            ensure!(
+                matches!(
+                    effort,
+                    "" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
+                ),
+                "推理强度须为空或 low / medium / high / xhigh / max / ultra / persistent"
+            );
+        }
         ensure!(
             !self.wechat.group_prefix.is_empty()
                 && !self.wechat.group_prefix.contains(char::is_whitespace),

@@ -1,5 +1,5 @@
 //! Offline inspection. This reader never advances a cursor or consumes a QR welcome.
-use crate::config::Config;
+use crate::{config::Config, model::ModelTiers};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, fs, io::ErrorKind, path::Path};
 pub struct State {
     pub bindings: BTreeMap<String, String>,
     inactive: BTreeMap<String, String>,
+    pub tiers: BTreeMap<String, String>,
     pub cursors: BTreeMap<String, String>,
     pub bot_ids: BTreeMap<String, String>,
 }
@@ -19,6 +20,8 @@ struct Bindings {
     account: String,
     backend: Option<String>,
     sessions: BTreeMap<String, String>,
+    #[serde(default)]
+    tiers: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +90,11 @@ impl State {
                 );
             }
             same_backend = saved.backend.as_deref().unwrap_or("codex") == config.backend;
+            for (id, tier) in saved.tiers {
+                if let Some(normalized) = ModelTiers::normalize_tier(&tier) {
+                    state.tiers.insert(id, normalized.to_owned());
+                }
+            }
             if same_backend {
                 (state.bindings, state.inactive) =
                     saved.sessions.into_iter().partition(|(id, _)| {

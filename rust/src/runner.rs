@@ -166,6 +166,7 @@ struct ActiveTurn {
     turn: TurnHandle,
     token: String,
     started: Instant,
+    _typing: Option<ilink::TypingGuard>,
 }
 
 struct ActiveVirtual {
@@ -444,7 +445,6 @@ impl Runner {
                 pending: Vec::new(),
             });
             self.wechat_active_key = key;
-            eprintln!("个人微信只读监听已就绪");
         }
         Ok(())
     }
@@ -655,6 +655,19 @@ impl Runner {
     /// Run the main event loop with an already-connected backend (used directly by tests).
     pub fn run(mut self, mut backend: BackendClient, opts: RunOptions) -> Result<()> {
         let _ctrlc_guard = ctrlc::Guard::install(!opts.once);
+        let enabled_virtual = self
+            .service
+            .config
+            .virtual_channels
+            .iter()
+            .filter(|vc| vc.session.enabled)
+            .count();
+        eprintln!(
+            "Bridge 2.0 已启动 · 后端 {} · {} 个 iLink 账号 · {} 个启用虚拟会话",
+            self.service.config.backend,
+            self.clients.len(),
+            enabled_virtual
+        );
         let mut pollers = Vec::new();
         if !opts.virtual_only {
             for (source_id, client) in &self.clients {
@@ -1151,6 +1164,9 @@ impl Runner {
         }
 
         let effects = self.service.ingest(msg, now)?;
+        if self.service.take_state_dirty() {
+            self.save_sessions()?;
+        }
         let acted = !effects.is_empty();
         if effects.iter().any(|e| {
             matches!(
@@ -1242,6 +1258,9 @@ impl Runner {
             .clone();
         ensure!(vc.session.enabled, "虚拟会话 {} 已停用", vc.name);
 
+        let (model, effort) = self.service.config.resolve_model(None);
+        let model = model.to_owned();
+        let effort = effort.to_owned();
         let session_id = if let Some(existing) = self.virtual_threads.get(vc_id) {
             existing.clone()
         } else {
@@ -1252,7 +1271,7 @@ impl Runner {
                 native,
                 &self.service.config.working_directory.to_string_lossy(),
                 &vc.name,
-                &self.service.config.model,
+                &model,
                 &base,
                 &self.service.config.codex_project_id,
             )?;
@@ -1270,12 +1289,7 @@ impl Runner {
             prompt: prompt_text.to_owned(),
             images: vec![],
         };
-        let turn = backend.start_turn(
-            &session_id,
-            &self.service.config.model,
-            &self.service.config.reasoning_effort,
-            &input,
-        )?;
+        let turn = backend.start_turn(&session_id, &model, &effort, &input)?;
         eprintln!("{} · 虚拟会话已触发 ({trigger_kind})", vc.name);
         self.virtual_active.insert(
             vc_id.to_owned(),
@@ -1411,7 +1425,9 @@ impl Runner {
         let chat = self.chats.get_mut(id).context("未登记会话")?;
         if chat.thread.is_none() {
             let native = self.service.state.bindings.get(id).map(String::as_str);
+            let tier = self.service.state.tiers.get(id).map(String::as_str);
             let cfg = &self.service.config;
+            let (model, _) = cfg.resolve_model(tier);
             let (contact, _) = cfg.channel(id).context("未找到入口配置")?;
             let base = prompt::build_base_instructions(cfg, id, &self.service.templates)?;
             let cwd = cfg.working_directory.to_string_lossy();
@@ -1419,7 +1435,7 @@ impl Runner {
                 native,
                 &cwd,
                 &contact.name,
-                &cfg.model,
+                model,
                 &base,
                 &cfg.codex_project_id,
             )?);
@@ -1441,12 +1457,10 @@ impl Runner {
     ) -> Result<TurnHandle> {
         self.open_chat(backend, id)?;
         let session_id = self.chats[id].thread.as_deref().unwrap().to_owned();
-        backend.start_turn(
-            &session_id,
-            &self.service.config.model,
-            &self.service.config.reasoning_effort,
-            input,
-        )
+        let tier = self.service.state.tiers.get(id).map(String::as_str);
+        let (model, effort) = self.service.config.resolve_model(tier);
+        let (model, effort) = (model.to_owned(), effort.to_owned());
+        backend.start_turn(&session_id, &model, &effort, input)
     }
 
     fn execute(
@@ -1517,9 +1531,19 @@ impl Runner {
                         .pop_front()
                         .unwrap_or_default();
                     let started = Instant::now();
+                    let typing_token = if !turn_token.is_empty() {
+                        Some(turn_token.as_str())
+                    } else {
+                        self.contexts.get(&run.reply_to).map(String::as_str)
+                    };
+                    let typing = self
+                        .clients
+                        .get(&run.reply_to)
+                        .map(|client| client.start_typing(typing_token));
                     let turn = match self.start_turn(backend, id, &input) {
                         Ok(turn) => turn,
                         Err(_) => {
+                            drop(typing);
                             self.send(&run.reply_to, "无法启动模型对话，请检查运行日志。", &turn_token);
                             self.failed = true;
                             eprintln!("{} 启动回合失败，请检查 CLI 登录与工作目录", backend.name());
@@ -1538,6 +1562,7 @@ impl Runner {
                         turn,
                         token: turn_token,
                         started,
+                        _typing: typing,
                     });
                 }
                 Effect::Steer { run, input } => {
@@ -1697,6 +1722,7 @@ impl Runner {
             "account": self.service.config.state_account(),
             "backend": self.service.config.backend,
             "sessions": self.service.state.all_bindings(),
+            "tiers": self.service.state.tiers,
         });
         fs::write(&temp, serde_json::to_vec(&state)?)?;
         fs::rename(temp, path)?;

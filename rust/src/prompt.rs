@@ -257,6 +257,7 @@ fn sample_var_value(var: &str, templates: &Templates) -> Value {
         "wechat_bot.name" => json!("DX助理小号"),
         "session.id" => json!("thread-demo-001"),
         "session.backend" => json!("Codex"),
+        "session.tier" => json!("medium（均衡）"),
         "session.info" => json!(r#"{"会话所属人":"张三","渠道":"iLink","消息入口":"ilink:demo:peer"}"#),
         "session.materials" => json!([{"类型":"文件","名称":"报价单.pdf","路径":r"C:\Workspace\报价单.pdf"}]),
         "session.messages" => json!([{"发言人":"李四","时间":"2025-12-24 12:00:00","消息":"图纸已审核完成"}]),

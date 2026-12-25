@@ -179,6 +179,13 @@ pub(super) fn value(text: impl AsRef<str>) -> TextBlock {
         .text_wrapping(TextWrapping::Wrap)
 }
 
+/// WinUI 3 `TextBox` stores multiline breaks internally as `\r`. Matching that
+/// representation lets `windows-reactor::set_edit_text` skip redundant `SetText()`
+/// calls during typing, which otherwise cancel active Windows IME composition.
+pub(super) fn to_winui_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r")
+}
+
 pub(super) fn input(
     ctx: &ViewContext<Panel>,
     name: &str,
@@ -188,7 +195,7 @@ pub(super) fn input(
 ) -> TextBox {
     TextBox::new()
         .automation_name(name)
-        .text(text)
+        .text(to_winui_text(text))
         .is_read_only(!enabled)
         .on_text_changed(ctx.callback(move |s: Rc<str>| {
             Action::Change(field.clone(), s.replace("\r\n", "\n").replace('\r', "\n"))
@@ -227,7 +234,7 @@ pub(super) fn text_area(text: &str, name: &str) -> TextBox {
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .vertical_alignment(VerticalAlignment::Stretch)
         .text_wrapping(TextWrapping::Wrap)
-        .text(text)
+        .text(to_winui_text(text))
 }
 
 impl Panel {

@@ -17,7 +17,7 @@ fn full_catalog_and_roles_round_trip_through_bridge() {
     );
     fs::write(&path, &original).unwrap();
     let mut editor = Editor::load(&path).unwrap();
-    assert_eq!(catalog.templates.len(), 39);
+    assert_eq!(catalog.templates.len(), 41);
     for spec in &catalog.templates {
         assert_eq!(editor.body(&spec.key), Some(spec.body.as_str()), "{}", spec.key);
     }
@@ -30,7 +30,7 @@ fn full_catalog_and_roles_round_trip_through_bridge() {
     editor.save("private_reply", "💬 <content>").unwrap();
 
     let cfg = Config::load_with_templates("tests/fixtures/demo.yaml", Some(&path)).unwrap();
-    assert_eq!(cfg.templates.len(), 39);
+    assert_eq!(cfg.templates.len(), 41);
     assert_eq!(cfg.roles.private, "<literal.text>");
     assert_eq!(cfg.roles.group, "群聊\n第二行");
     assert_eq!(cfg.roles.general, "");

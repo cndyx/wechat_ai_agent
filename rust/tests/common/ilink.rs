@@ -63,64 +63,100 @@ pub fn incoming_file(id: u64, name: &str, bytes: &[u8]) -> (Value, Reply) {
 }
 
 pub fn mock_media(replies: impl FnOnce(&str) -> Vec<Reply>) -> (Login, Receiver<Call>) {
+    mock_media_inner(replies, true)
+}
+
+#[allow(dead_code)]
+pub fn mock_raw(replies: Vec<(u16, Value)>) -> (Login, Receiver<Call>) {
+    mock_media_inner(
+        |_| {
+            replies
+                .into_iter()
+                .map(|(code, body)| Reply::Json(code, body))
+                .collect()
+        },
+        false,
+    )
+}
+
+fn mock_media_inner(
+    replies: impl FnOnce(&str) -> Vec<Reply>,
+    auto_typing: bool,
+) -> (Login, Receiver<Call>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let login = login(&format!("http://{}", listener.local_addr().unwrap()));
     let replies = replies(&login.baseurl);
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         for reply in replies {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(&stream);
-            let mut request = String::new();
-            reader.read_line(&mut request).unwrap();
-            let mut headers = BTreeMap::new();
-            for line in reader.by_ref().lines() {
-                let line = line.unwrap();
-                if line.is_empty() {
-                    break;
+            let mut pending = Some(reply);
+            while let Some(current) = pending.take() {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut headers = BTreeMap::new();
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (key, val) = line.split_once(':').unwrap();
+                    headers.insert(key.to_ascii_lowercase(), val.trim().to_owned());
                 }
-                let (key, val) = line.split_once(':').unwrap();
-                headers.insert(key.to_ascii_lowercase(), val.trim().to_owned());
-            }
-            let len = headers
-                .get("content-length")
-                .map_or(0, |s| s.parse().unwrap());
-            let mut bytes = vec![0; len];
-            reader.read_exact(&mut bytes).unwrap();
-            let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            let _ = sender.send(Call {
-                request,
-                headers,
-                body,
-                bytes,
-            });
-            let (status, headers, bytes) = match reply {
-                Reply::Json(status, body) => (
-                    status,
-                    "Content-Type: application/json".into(),
-                    body.to_string().into_bytes(),
-                ),
-                Reply::Download(data) => {
-                    (200, "Content-Type: application/octet-stream".into(), data)
-                }
-                Reply::Upload(reference) => {
-                    (200, format!("X-Encrypted-Param: {reference}"), vec![])
-                }
-                Reply::Oversized => {
-                    write!(
+                let len = headers
+                    .get("content-length")
+                    .map_or(0, |s| s.parse().unwrap());
+                let mut bytes = vec![0; len];
+                reader.read_exact(&mut bytes).unwrap();
+                let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if auto_typing
+                    && (request.contains("/getconfig") || request.contains("/sendtyping"))
+                {
+                    let ack = b"{\"ret\":0}";
+                    let _ = write!(
                         stream,
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 524288017\r\n\r\n"
-                    )
-                    .unwrap();
+                        "HTTP/1.1 200 Mock\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        ack.len()
+                    );
+                    let _ = stream.write_all(ack);
+                    pending = Some(current);
                     continue;
                 }
-            };
-            if status == 0 {
-                thread::sleep(Duration::from_millis(500));
-                continue;
+                let _ = sender.send(Call {
+                    request,
+                    headers,
+                    body,
+                    bytes,
+                });
+                let (status, headers, bytes) = match current {
+                    Reply::Json(status, body) => (
+                        status,
+                        "Content-Type: application/json".into(),
+                        body.to_string().into_bytes(),
+                    ),
+                    Reply::Download(data) => {
+                        (200, "Content-Type: application/octet-stream".into(), data)
+                    }
+                    Reply::Upload(reference) => {
+                        (200, format!("X-Encrypted-Param: {reference}"), vec![])
+                    }
+                    Reply::Oversized => {
+                        write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 524288017\r\n\r\n"
+                        )
+                        .unwrap();
+                        continue;
+                    }
+                };
+                if status == 0 {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                write!(stream, "HTTP/1.1 {status} Mock\r\nConnection: close\r\n{headers}\r\nContent-Length: {}\r\n\r\n", bytes.len()).unwrap();
+                stream.write_all(&bytes).unwrap();
             }
-            write!(stream, "HTTP/1.1 {status} Mock\r\nConnection: close\r\n{headers}\r\nContent-Length: {}\r\n\r\n", bytes.len()).unwrap();
-            stream.write_all(&bytes).unwrap();
         }
     });
     (login, receiver)

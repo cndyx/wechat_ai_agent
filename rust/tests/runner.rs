@@ -767,9 +767,11 @@ fn hot_reload_updates_templates_and_model_live_and_survives_invalid_yaml() -> Re
                         json!({"ret":-14})
                     }
                 }
-            } else {
+            } else if req_line.contains("/sendmessage") {
                 sends += 1;
                 json!({"ret":0,"message_id":999})
+            } else {
+                json!({"ret":0})
             };
             let body = serde_json::to_vec(&reply).unwrap();
             let _ = write!(
@@ -818,6 +820,118 @@ fn hot_reload_updates_templates_and_model_live_and_survives_invalid_yaml() -> Re
         })
         .collect();
     assert_eq!(sent_texts, vec!["旧清空提示", "新热更新提示", "reloaded-ok"]);
+    Ok(())
+}
+
+#[test]
+fn self_service_model_tiers_flash_medium_ultra_persist_and_apply_to_turns() -> Result<()> {
+    let dir = tempdir()?;
+    let (login, calls) = mock(vec![
+        (
+            200,
+            json!({
+                "ret": 0,
+                "get_updates_buf": "m1",
+                "msgs": [
+                    inbound(60, "/m"),
+                    inbound(61, "/m快速"),
+                    inbound(62, "fast-question")
+                ]
+            }),
+        ),
+        (200, json!({"ret":0,"message_id":601})),
+        (200, json!({"ret":0,"message_id":602})),
+        (200, json!({"ret":0,"message_id":603})),
+        (
+            200,
+            json!({
+                "ret": 0,
+                "get_updates_buf": "m2",
+                "msgs": [
+                    inbound(63, "/m深度"),
+                    inbound(64, "deep-question")
+                ]
+            }),
+        ),
+        (200, json!({"ret":0,"message_id":604})),
+        (200, json!({"ret":0,"message_id":605})),
+        (
+            200,
+            json!({
+                "ret": 0,
+                "get_updates_buf": "m3",
+                "msgs": [
+                    inbound(65, "/new")
+                ]
+            }),
+        ),
+        (200, json!({"ret":0,"message_id":606})),
+        (200, json!({"ret":0,"message_id":607})),
+    ]);
+    let path = provision(dir.path(), &login)?;
+    let mut cfg = bridge::config::Config::parse_raw(&fs::read_to_string(&path)?)?;
+    cfg.model = "gpt-6.2-astra".into();
+    cfg.reasoning_effort = "medium".into();
+    cfg.model_tiers.flash.model = "gpt-6-luna".into();
+    cfg.model_tiers.flash.reasoning_effort = "low".into();
+    cfg.model_tiers.ultra.model = "gpt-6.3-astra".into();
+    cfg.model_tiers.ultra.reasoning_effort = "xhigh".into();
+    fs::write(&path, serde_yaml_ng::to_string(&cfg)?)?;
+
+    let codex1 = fake_codex(
+        r#"
+        $app = Receive-Rpc thread/start '"result":{"thread":{"id":"tier-t"}}'
+        if ($app.model -ne 'gpt-6-luna') { throw ('expected flash model, got ' + $app.model) }
+        $turn = Receive-Rpc turn/start '"result":{"turn":{"id":"1"}}'
+        if ($turn.model -ne 'gpt-6-luna' -or $turn.effort -ne 'low') { throw 'wrong flash turn params' }
+        Complete-Turn tier-t 1 flash-ok
+    "#,
+    )?;
+    Runner::open(&path, None)?.run(BackendClient::Codex(codex1), once_opts())?;
+    receive(&calls); // getupdates m1
+    assert!(sent(&calls, 60).contains("/m快速"));
+    assert!(sent(&calls, 61).contains("flash（快速）"));
+    assert_eq!(sent(&calls, 62), "flash-ok");
+
+    let account = account_id(&login.ilink_bot_id);
+    let ch_id = format!("ilink:{account}:peer-a");
+    let saved: Value = serde_json::from_slice(&fs::read(dir.path().join("state/sessions.json"))?)?;
+    assert_eq!(saved["tiers"][&ch_id], "flash");
+
+    let codex2 = fake_codex(
+        r#"
+        $app = Receive-Rpc thread/resume '"result":{"thread":{"id":"tier-t"}}'
+        if ($app.model -ne 'gpt-6.3-astra') { throw ('expected ultra model, got ' + $app.model) }
+        $turn = Receive-Rpc turn/start '"result":{"turn":{"id":"2"}}'
+        if ($turn.model -ne 'gpt-6.3-astra' -or $turn.effort -ne 'xhigh') { throw 'wrong ultra turn params' }
+        Complete-Turn tier-t 2 ultra-ok
+    "#,
+    )?;
+    Runner::open(&path, None)?.run(BackendClient::Codex(codex2), once_opts())?;
+    receive(&calls); // getupdates m2
+    assert!(sent(&calls, 63).contains("ultra（深度）"));
+    assert_eq!(sent(&calls, 64), "ultra-ok");
+
+    let saved: Value = serde_json::from_slice(&fs::read(dir.path().join("state/sessions.json"))?)?;
+    assert_eq!(saved["tiers"][&ch_id], "ultra");
+
+    // /new preserves the ultra tier and uses the tier's configured model & effort.
+    let codex3 = fake_codex(
+        r#"
+        Receive-Rpc thread/archive '"result":{}' | Out-Null
+        $app = Receive-Rpc thread/start '"result":{"thread":{"id":"tier-t2"}}'
+        if ($app.model -ne 'gpt-6.3-astra') { throw ('expected ultra model on /new, got ' + $app.model) }
+        $turn = Receive-Rpc turn/start '"result":{"turn":{"id":"3"}}'
+        if ($turn.model -ne 'gpt-6.3-astra' -or $turn.effort -ne 'xhigh') { throw ('expected xhigh effort on /new, got ' + $turn.effort) }
+        Complete-Turn tier-t2 3 welcome-ok
+    "#,
+    )?;
+    Runner::open(&path, None)?.run(BackendClient::Codex(codex3), once_opts())?;
+    receive(&calls); // getupdates m3
+    assert_eq!(sent(&calls, 65), "guide");
+    assert_eq!(sent(&calls, 65), "welcome-ok");
+    let saved: Value = serde_json::from_slice(&fs::read(dir.path().join("state/sessions.json"))?)?;
+    assert_eq!(saved["tiers"][&ch_id], "ultra");
     Ok(())
 }
 

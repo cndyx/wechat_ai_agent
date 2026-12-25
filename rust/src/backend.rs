@@ -151,6 +151,7 @@ pub fn probe(backend: &str, executable: &Path, timeout: Duration) -> Result<Prob
         "codex" => codex_client::probe_info(executable, timeout),
         "opencode" => Ok(ProbeInfo {
             models: opencode_client::probe(executable, timeout)?,
+            model_efforts: Default::default(),
             rate_limits: None,
         }),
         other => bail!("不支持的模型后端 · {other}"),

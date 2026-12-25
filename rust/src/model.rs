@@ -12,6 +12,93 @@ pub const DEFAULT_PRIVATE_BASE: &str = "<bridge.protocol>\n\n<session.info>\n\n<
 pub const DEFAULT_GROUP_BASE: &str = "<bridge.protocol>\n\n<session.info>\n\n<role.group>";
 pub const DEFAULT_VIRTUAL_BASE: &str = "<bridge.protocol>\n\n<session.info>\n\n<role.general>";
 
+/// Mapping target for one user-facing model tier (`flash` / `medium` / `ultra`).
+/// Blank fields inherit the global default `model` / `reasoning_effort`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TierPreset {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning_effort: String,
+}
+
+impl TierPreset {
+    pub fn is_empty(&self) -> bool {
+        self.model.is_empty() && self.reasoning_effort.is_empty()
+    }
+}
+
+/// Three fixed self-service model tiers exposed to chat users via `/model`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelTiers {
+    #[serde(default, skip_serializing_if = "TierPreset::is_empty")]
+    pub flash: TierPreset,
+    #[serde(default, skip_serializing_if = "TierPreset::is_empty")]
+    pub medium: TierPreset,
+    #[serde(default, skip_serializing_if = "TierPreset::is_empty")]
+    pub ultra: TierPreset,
+}
+
+impl ModelTiers {
+    pub const TIERS: [(&'static str, &'static str, &'static str); 3] = [
+        ("flash", "Flash · 快速档", "/m快速 · /model flash · 响应最快，适合日常问答与轻量任务"),
+        ("medium", "Medium · 均衡档", "/m均衡 · /model medium · 速度与深度兼顾，适合常规协作"),
+        ("ultra", "Ultra · 深度档", "/m深度 · /model ultra · 最强推理能力，适合复杂分析与长任务"),
+    ];
+
+    pub fn is_empty(&self) -> bool {
+        self.flash.is_empty() && self.medium.is_empty() && self.ultra.is_empty()
+    }
+
+    pub fn normalize_tier(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "flash" | "快速" | "极速" => Some("flash"),
+            "medium" | "均衡" => Some("medium"),
+            "ultra" | "深度" => Some("ultra"),
+            _ => None,
+        }
+    }
+
+    pub fn tier_label(tier: Option<&str>) -> &'static str {
+        match tier.and_then(Self::normalize_tier) {
+            Some("flash") => "flash（快速）",
+            Some("medium") => "medium（均衡）",
+            Some("ultra") => "ultra（深度）",
+            _ => "默认",
+        }
+    }
+
+    pub fn effective_tier_label(session_tier: Option<&str>, default_tier: &str) -> String {
+        if let Some(t) = session_tier.and_then(Self::normalize_tier) {
+            return Self::tier_label(Some(t)).to_owned();
+        }
+        if let Some(d) = Self::normalize_tier(default_tier) {
+            return format!("默认 · {}", Self::tier_label(Some(d)));
+        }
+        "默认".to_owned()
+    }
+
+    pub fn get(&self, tier: &str) -> Option<&TierPreset> {
+        match Self::normalize_tier(tier)? {
+            "flash" => Some(&self.flash),
+            "medium" => Some(&self.medium),
+            "ultra" => Some(&self.ultra),
+            _ => None,
+        }
+    }
+
+    pub fn get_mut(&mut self, tier: &str) -> Option<&mut TierPreset> {
+        match Self::normalize_tier(tier)? {
+            "flash" => Some(&mut self.flash),
+            "medium" => Some(&mut self.medium),
+            "ultra" => Some(&mut self.ultra),
+            _ => None,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }

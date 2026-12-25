@@ -55,7 +55,7 @@ WinUI 3 使用 [windows-reactor 0.101](https://docs.rs/windows-reactor/0.101.0/w
 
 ## 模板引擎与消息格式
 
-全部 **39 条**内置模板及变量元数据集中定义在单一真相源 [src/templates/defaults.yaml](src/templates/defaults.yaml)（用户消息 11 · 模型提示词 16 · 自助菜单 12），外加 `roles` 中 3 条预设角色。`templates/` 模块对业务领域零依赖，业务变量由 [service.rs](src/service.rs) 的受控 `Scope` 读取器和 [prompt.rs](src/prompt.rs) 按需提供。
+全部 **41 条**内置模板及变量元数据集中定义在单一真相源 [src/templates/defaults.yaml](src/templates/defaults.yaml)（用户消息 11 · 模型提示词 16 · 自助菜单 14），外加 `roles` 中 3 条预设角色。`templates/` 模块对业务领域零依赖，业务变量由 [service.rs](src/service.rs) 的受控 `Scope` 读取器和 [prompt.rs](src/prompt.rs) 按需提供。
 
 - **单遍防注入替换**：首次展开后，用户输入、文件名与模型正文中的 `<...>`、`<bridge:file path="..."/>`、`<message.split>` 均保持原文，绝不二次解析。
 - **消息分节符 `<message.split>`**：适用于所有「用户消息」与「自助菜单」模板，在变量替换前将模板切分为多条独立消息依次发送；可与 `<wechat_bot.qr>` 及静态 `<bridge:file path="本地路径"/>` 配合按声明顺序输出文字与附件（例如 `/bind` 依次发送说明文字 → 二维码名片 → 可复制的 `/bind <channel.id>`）。

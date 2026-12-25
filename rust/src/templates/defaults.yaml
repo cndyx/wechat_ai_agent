@@ -49,6 +49,9 @@ vars:
   session.backend:
     label: 模型后端
     desc: 当前使用的模型后端名称（Codex / OpenCode）
+  session.tier:
+    label: 模型档位
+    desc: 当前会话生效的自助模型档位（flash / medium / ultra / 默认）
   session.info:
     label: 会话信息
     desc: 由 private_info 或 group_info 渲染的会话元数据
@@ -285,7 +288,8 @@ templates:
     usage: 由 <bridge.protocol> 引用，嵌入新对话基础指令的 Bridge 公共协作交互协议
     optional: [bridge.actions]
     body: |-
-      你通过 Bridge 与用户协作沟通。调用工具前及关键进展时简短同步进度；如需发送本地文件或抄送他人，在最终回复中使用以下标记：
+      你通过 Bridge 与微信用户协作沟通。每条过程说明都会作为独立微信消息推送给用户，请严格克制进度播报：仅在开始处理、取得重大阶段性进展、或即将执行长耗时任务前各简短同步一句；常规读文件、检索、核对等连续工具调用静默执行，不要逐条播报。
+      如需发送本地文件或抄送他人，在最终回复中使用以下标记：
       <bridge.actions>
 
   - key: private_info
@@ -320,7 +324,7 @@ templates:
     title: 首次问候指令
     usage: 私聊新会话触发首次问候时发给模型的指令
     body: |-
-      请用一句话简短问候用户，并询问需要什么协作或帮助。
+      仅本条问候直接用一句话简短问候用户，并询问需要什么协作或帮助；本条不要调用任何工具。
 
   - key: private_request
     group: prompt
@@ -430,7 +434,7 @@ templates:
     body: |-
       {"类型":<item.type>,"状态":"读取失败","原因":<item.reason>}
 
-  # ── 自助菜单 (12) ─────────────────────────────────────────
+  # ── 自助菜单 (14) ─────────────────────────────────────────
   - key: command_help
     group: menu
     title: /help · 指令菜单
@@ -440,23 +444,49 @@ templates:
       ━━━━━━━━━━
       /help 查看帮助
       /status 会话状态
+      /model（或 /m）切换模型档位（快速 / 均衡 / 深度）
       /whoami 当前入口与绑定
       /bind 绑定个人微信
       /clear 清空暂存资料
       /new 新建对话
       /prompt 查看当前提示词
 
+  - key: model_usage
+    group: menu
+    title: /model · 档位说明
+    usage: 发送 /model 或 /m 查看当前档位及 快速 / 均衡 / 深度（flash / medium / ultra）切换说明
+    optional: [session.tier]
+    body: |-
+      【⚡模型档位】
+      ━━━━━━━━━━
+      当前档位：<session.tier>
+
+      发送以下指令随时切换（支持 /m 简写与无空格，下条消息生效）：
+      /m快速　或 /model flash（响应最快）
+      /m均衡　或 /model medium（速度与深度兼顾）
+      /m深度　或 /model ultra（复杂分析与长任务）
+      /m默认　或 /model default（恢复默认）
+
+  - key: model_switched
+    group: menu
+    title: /model · 切换确认
+    usage: 发送 /model flash|medium|ultra|default 切换模型档位后的确认消息
+    optional: [session.tier]
+    body: |-
+      ✅ 已切换模型档位为：<session.tier>（下条消息立即生效）。
+
   - key: status_source
     group: menu
     title: /status · 会话状态
     usage: 发送 /status 查看当前聊天入口模型会话与角色的状态卡片
-    optional: [contact.name, contact.icon, channel.id, session.backend, session.id, channel.role]
+    optional: [contact.name, contact.icon, channel.id, session.backend, session.id, session.tier, channel.role]
     body: |-
       【📋会话状态】
       ━━━━━━━━━━
       💬 会话：<contact.name>
       🔑 入口 ID：<channel.id>
       🤖 <session.backend>：<session.id>
+      ⚡ 档位：<session.tier>
       🎭 角色：<channel.role>
 
   - key: status_unbound

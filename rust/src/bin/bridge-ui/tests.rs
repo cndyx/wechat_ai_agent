@@ -546,18 +546,49 @@ fn nested_navigation_keeps_drafts_and_cross_group_search() -> Result<()> {
 }
 
 #[test]
-fn model_page_edits_backend_model_and_reasoning_effort() -> Result<()> {
+fn model_page_edits_backend_model_and_default_tier() -> Result<()> {
     let (_dir, files, mut panel) = editable_panel()?;
     panel.apply(Action::Page(MODEL), &files)?;
     panel.apply(Action::Change(Field::Backend, "opencode".into()), &files)?;
-    panel.apply(Action::Change(Field::Model, "gpt-5.4".into()), &files)?;
-    panel.apply(Action::Change(Field::Effort, "high".into()), &files)?;
+    panel.apply(Action::Change(Field::Model, "gpt-6.3-astra".into()), &files)?;
+    panel.apply(Action::Change(Field::DefaultTier, "medium".into()), &files)?;
+    panel.apply(
+        Action::Change(Field::TierModel("flash".into()), "gpt-6-luna".into()),
+        &files,
+    )?;
+    panel.apply(
+        Action::Change(Field::TierEffort("flash".into()), "low".into()),
+        &files,
+    )?;
+    panel.apply(
+        Action::Change(Field::TierModel("medium".into()), String::new()),
+        &files,
+    )?;
+    panel.apply(
+        Action::Change(Field::TierEffort("medium".into()), "medium".into()),
+        &files,
+    )?;
+    panel.apply(
+        Action::Change(Field::TierModel("ultra".into()), "gpt-6.3-astra".into()),
+        &files,
+    )?;
+    panel.apply(
+        Action::Change(Field::TierEffort("ultra".into()), "ultra".into()),
+        &files,
+    )?;
     assert!(panel.config_dirty());
     panel.apply(Action::Save, &files)?;
     let cfg = panel.config.as_ref().unwrap();
     assert_eq!(cfg.backend, "opencode");
-    assert_eq!(cfg.model, "gpt-5.4");
-    assert_eq!(cfg.reasoning_effort, "high");
+    assert_eq!(cfg.model, "gpt-6.3-astra");
+    assert_eq!(cfg.default_tier, "medium");
+    assert_eq!(cfg.resolve_model(Some("flash")), ("gpt-6-luna", "low"));
+    assert_eq!(
+        cfg.resolve_model(Some("medium")),
+        ("gpt-6.3-astra", "medium")
+    );
+    assert_eq!(cfg.resolve_model(Some("ultra")), ("gpt-6.3-astra", "ultra"));
+    assert_eq!(cfg.resolve_model(None), ("gpt-6.3-astra", "medium"));
     Ok(())
 }
 

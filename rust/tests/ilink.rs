@@ -348,6 +348,36 @@ fn errors_are_redacted_and_do_not_advance_cursor_or_confirm_delivery() {
 }
 
 #[test]
+fn typing_guard_fetches_ticket_pulses_and_cancels_on_drop() {
+    let dir = tempdir().unwrap();
+    let (login, calls) = ilink_mock::mock_raw(vec![
+        (200, json!({"ret":0,"typing_ticket":"ticket-42"})),
+        (200, json!({"ret":0})),
+        (200, json!({"ret":0})),
+    ]);
+    let client = Client::new(&account_id("demo-bot"), login, dir.path()).unwrap();
+    let guard = client.start_typing(Some("ctx-99"));
+
+    let config_call = calls.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(config_call.request.starts_with("POST /ilink/bot/getconfig "));
+    assert_eq!(config_call.body["ilink_user_id"], "peer-a");
+    assert_eq!(config_call.body["context_token"], "ctx-99");
+
+    let start_call = calls.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(start_call.request.starts_with("POST /ilink/bot/sendtyping "));
+    assert_eq!(start_call.body["ilink_user_id"], "peer-a");
+    assert_eq!(start_call.body["typing_ticket"], "ticket-42");
+    assert_eq!(start_call.body["status"], 1);
+
+    drop(guard);
+
+    let cancel_call = calls.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(cancel_call.request.starts_with("POST /ilink/bot/sendtyping "));
+    assert_eq!(cancel_call.body["typing_ticket"], "ticket-42");
+    assert_eq!(cancel_call.body["status"], 2);
+}
+
+#[test]
 fn long_poll_timeout_is_empty_but_send_timeout_is_unconfirmed() {
     let dir = tempdir().unwrap();
     for poll in [true, false] {

@@ -159,7 +159,9 @@ enum Operation {
 enum Field {
     Backend,
     Model,
-    Effort,
+    DefaultTier,
+    TierModel(String),
+    TierEffort(String),
     Prefix,
     Outlet,
     PreferSender(bool),
@@ -212,6 +214,7 @@ struct Panel {
     restart: bool,
     preview: bool,
     models: Vec<String>,
+    model_efforts: std::collections::BTreeMap<String, Vec<String>>,
     rate_limits: Option<RateLimits>,
     model_probed: bool,
     paused: bool,
@@ -378,7 +381,20 @@ impl Panel {
         match field {
             Field::Backend => cfg.backend = text,
             Field::Model => cfg.model = text,
-            Field::Effort => cfg.reasoning_effort = text,
+            Field::DefaultTier => {
+                cfg.default_tier = text;
+                cfg.reasoning_effort.clear();
+            }
+            Field::TierModel(tier) => {
+                if let Some(preset) = cfg.model_tiers.get_mut(&tier) {
+                    preset.model = text;
+                }
+            }
+            Field::TierEffort(tier) => {
+                if let Some(preset) = cfg.model_tiers.get_mut(&tier) {
+                    preset.reasoning_effort = text;
+                }
+            }
             Field::Prefix => cfg.wechat.group_prefix = text,
             Field::Outlet => cfg.wechat.group_reply_to = text,
             Field::Label(contact_id) if self.editing_name => {
@@ -603,6 +619,7 @@ impl Panel {
             .unwrap_or_else(|| "codex".into());
         let info = self.runtime()?.probe(&backend_kind)?;
         self.models = info.models;
+        self.model_efforts = info.model_efforts;
         self.rate_limits = info.rate_limits;
         self.model_probed = true;
         Ok(())

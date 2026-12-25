@@ -419,7 +419,7 @@ impl Panel {
                 .automation_name(&entry_title)
                 .grid_row(2)
                 .is_read_only(!writable)
-                .text(body);
+                .text(pages::to_winui_text(body));
             if writable {
                 let edit_key = key.clone();
                 field = field.on_text_changed(ctx.callback(move |s| Action::Edit(edit_key.clone(), s)));
@@ -441,7 +441,7 @@ impl Panel {
                             .vertical_alignment(VerticalAlignment::Stretch)
                             .is_read_only(true)
                             .automation_name("样例预览")
-                            .text(rendered),
+                            .text(pages::to_winui_text(&rendered)),
                     ));
                 Grid::new()
                     .rows([AUTO, AUTO, FILL, GridLength::Pixel(160.)])
