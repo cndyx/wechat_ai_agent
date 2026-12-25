@@ -12,7 +12,14 @@ const SPLIT_TOKEN: &str = "<message.split>";
 static TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*)>").unwrap());
 static OUTBOUND_MARKER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"<([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*)>|\[\[FILE:([^\r\n]+?)\]\]").unwrap()
+    Regex::new(r#"<([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*)>|<bridge:file\s+path="([^"\r\n]+)"\s*/>"#)
+        .unwrap()
+});
+static BRIDGE_ACTION_TAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"<bridge:file\s+path="[^"\r\n]+"\s*/>|<bridge:cc\s+to="[^"\r\n]+"\s*>|</bridge:cc\s*>|<bridge:no_reply\s*/>"#,
+    )
+    .unwrap()
 });
 
 /// Single-pass expansion of known `<token>` spans without re-scanning substituted text.
@@ -434,6 +441,7 @@ fn validate_body(spec: &TemplateSpec, body: &str) -> Result<()> {
         ensure!(spec.allows(var), "{name} 不支持 {}", &caps[0]);
     }
     let remainder = TOKEN.replace_all(body, "");
+    let remainder = BRIDGE_ACTION_TAG.replace_all(&remainder, "");
     ensure!(
         !remainder
             .split('<')

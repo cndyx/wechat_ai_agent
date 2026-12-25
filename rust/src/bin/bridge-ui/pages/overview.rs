@@ -98,16 +98,26 @@ impl Panel {
                     },
                 ),
             ));
-        let paused = row().children((
-            Signal::Info.icon(16.),
-            hint("接管测试期间，企业微信与每日简报已暂停。"),
+        let active_virtual = cfg
+            .virtual_channels
+            .iter()
+            .filter(|vc| vc.session.enabled)
+            .count();
+        let virtual_summary = card(setting_row(
+            StackPanel::new().spacing(3.).children((
+                title("虚拟会话调度"),
+                description(format!(
+                    "{active_virtual} / {} 项已启用（定时简报与自我运维随主服务自动调度）",
+                    cfg.virtual_channels.len()
+                )),
+            )),
+            action("管理虚拟会话", ctx, Action::Page(VIRTUAL)),
         ));
         let sources = card(setting_row(
             StackPanel::new().spacing(3.).children((
                 title("联系人与会话"),
                 description(format!(
-                    "{people} 人 · {chats} 个群 · {} 个虚拟会话 · {} 个已绑定会话",
-                    cfg.virtual_channels.len(),
+                    "{people} 人 · {chats} 个群 · {} 个已绑定会话",
                     self.bindings
                         .keys()
                         .filter(|id| !id.starts_with("virtual:"))
@@ -132,8 +142,9 @@ impl Panel {
                 main,
                 StackPanel::new()
                     .spacing(8.)
-                    .children((channels, connections, paused)),
+                    .children((channels, connections)),
                 sources,
+                virtual_summary,
                 dirs,
             )),
         )

@@ -23,7 +23,10 @@ use bridge::{
     codex_client::RateLimits,
     config::Config,
     editor::Editor,
-    model::{Channel, Contact, Platform, SessionConfig, TriggerConfig},
+    model::{
+        Channel, Contact, ContactKind, Platform, Roles, SessionConfig, TriggerConfig,
+        VIRTUAL_BRIEFING, VIRTUAL_SELF_OPS, VirtualChannel,
+    },
     state::State,
     templates::Templates,
 };
@@ -133,6 +136,13 @@ enum Action {
     Pause,
     LogFile(usize),
     Drive(Operation),
+    TriggerVirtual(String),
+    ResetSession(String),
+    AddContact(ContactKind),
+    AddVirtualChannel,
+    DeleteVirtualChannel(String),
+    AddRole,
+    DeleteRole(String),
     Open(PathBuf),
     Ignore,
 }
@@ -157,11 +167,14 @@ enum Field {
     WeChatQr,
     WeComName,
     VirtualEnabled(String, bool),
+    VirtualName(String),
     VirtualIcon(String),
     VirtualCcTo(String),
+    VirtualTriggerKind(String),
     VirtualDailyTime(String),
     VirtualHealthInterval(String),
     VirtualHealthCooldown(String),
+    PendingGroupId,
     Label(String),
     Reply(String),
     MaterialsTo(String),
@@ -187,6 +200,7 @@ struct Panel {
     selected: String,
     search: String,
     draft: Option<String>,
+    pending_role: Option<String>,
     status: String,
     config: Option<Config>,
     settings: Option<Settings>,
@@ -235,6 +249,7 @@ impl Panel {
         self.saved = Some(settings.clone());
         self.settings = Some(settings);
         self.draft = None;
+        self.pending_role = None;
         self.status.clear();
         self.ensure_visible();
         // A valid runtime template can still use YAML syntax that the editor cannot preserve.
@@ -254,6 +269,14 @@ impl Panel {
         matches!((&self.settings, &self.saved), (Some(a), Some(b))
             if a.channel_change.is_none() && a.pending_channels != b.pending_channels && a.config == b.config)
     }
+    fn enrolling_new_contact(&self) -> bool {
+        self.page == 0
+            && self.pending().is_some()
+            && self
+                .selected_id()
+                .and_then(|id| self.settings.as_ref()?.config.contact(id))
+                .is_some_and(|c| c.channels.is_empty())
+    }
     fn writable(&self) -> bool {
         self.runtime.is_some() && self.settings.is_some()
     }
@@ -268,7 +291,7 @@ impl Panel {
                 Action::Link(enroll::Event::Poll)
             }));
         } else if self.runtime.is_some()
-            && (self.restart || (matches!(self.page, OVERVIEW | LOGS) && !self.paused))
+            && (self.restart || (matches!(self.page, OVERVIEW | LOGS | VIRTUAL) && !self.paused))
         {
             self.timer = Some(ctx.set_local_timeout(Duration::from_secs(2), || Action::Tick));
         } else {
@@ -276,19 +299,25 @@ impl Panel {
         }
     }
     fn refresh(&mut self) -> Result<()> {
+        let state_dir = self.config.as_ref().map(|c| c.state_dir.as_path());
+        let backend_kind = self
+            .config
+            .as_ref()
+            .map(|c| c.backend.clone())
+            .unwrap_or_else(|| "codex".into());
         if let Some(rt) = &self.runtime {
-            self.snap = rt.snapshot();
+            self.snap = rt.snapshot(state_dir);
             if self.restart && self.snap.pid.is_none() {
                 self.restart = false;
-                rt.start()?;
+                rt.start(&backend_kind)?;
                 self.status = "已重新启动，等待各账号就绪".into();
-                self.snap = rt.snapshot();
+                self.snap = rt.snapshot(state_dir);
             }
         }
         if self.page == LOGS {
             self.read_logs()?;
         }
-        if self.page == OVERVIEW
+        if matches!(self.page, OVERVIEW | VIRTUAL)
             && let Some(cfg) = self.config.as_ref()
         {
             self.bindings = State::load(cfg)?.bindings;
@@ -296,13 +325,18 @@ impl Panel {
         Ok(())
     }
     fn drive(&mut self, op: Operation, files: &Files) -> Result<()> {
+        let backend_kind = self
+            .config
+            .as_ref()
+            .map(|c| c.backend.clone())
+            .unwrap_or_else(|| "codex".into());
         match op {
             Operation::Check => {
                 self.status = self.runtime()?.check()?;
             }
             Operation::Start => {
                 self.runtime()?.check()?;
-                self.runtime()?.start()?;
+                self.runtime()?.start(&backend_kind)?;
                 self.status = "正在启动 2.0，等待各账号就绪".into();
             }
             Operation::Restart | Operation::Stop => {
@@ -362,6 +396,11 @@ impl Panel {
                     self.preview = false;
                 }
             }
+            Field::VirtualName(id) => {
+                if let Some(vc) = cfg.virtual_channel_mut(&id) {
+                    vc.name = text;
+                }
+            }
             Field::VirtualIcon(id) => {
                 if let Some(vc) = cfg.virtual_channel_mut(&id) {
                     vc.icon = text;
@@ -370,6 +409,20 @@ impl Panel {
             Field::VirtualCcTo(id) => {
                 if let Some(vc) = cfg.virtual_channel_mut(&id) {
                     vc.cc_to = text;
+                }
+            }
+            Field::VirtualTriggerKind(id) => {
+                if let Some(vc) = cfg.virtual_channel_mut(&id) {
+                    vc.trigger = match text.as_str() {
+                        "daily" => TriggerConfig::Daily {
+                            time: "21:00".into(),
+                        },
+                        "health" => TriggerConfig::Health {
+                            interval_minutes: 30,
+                            cooldown_minutes: 30,
+                        },
+                        _ => TriggerConfig::Manual,
+                    };
                 }
             }
             Field::VirtualDailyTime(id) => {
@@ -397,6 +450,23 @@ impl Panel {
                     && let Ok(val) = text.trim().parse::<u32>()
                 {
                     *cooldown_minutes = val;
+                }
+            }
+            Field::PendingGroupId => {
+                if let Some(index) = self.enrollment.pending
+                    && let Some(slot) = settings.pending_channels.get_mut(index)
+                {
+                    let trimmed = text.trim().to_owned();
+                    slot.edit.id = trimmed.clone();
+                    if trimmed.is_empty() {
+                        settings.channel_change = None;
+                    } else {
+                        settings.channel_change = Some(settings::ChannelChange::Add {
+                            contact_id: slot.owner.clone(),
+                            channel_id: trimmed,
+                            pending: index,
+                        });
+                    }
                 }
             }
             Field::BaseInstructions(id) if cfg.virtual_channel(&id).is_some() => {
@@ -447,6 +517,14 @@ impl Panel {
     fn save_changes(&mut self, files: &Files) -> Result<()> {
         let pending_only = self.pending_only();
         let pending = self.enrollment.pending;
+        let prev_restart_key = self.config.as_ref().map(|c| {
+            (
+                c.backend.clone(),
+                c.state_dir.clone(),
+                c.working_directory.clone(),
+                c.wechat.account.clone(),
+            )
+        });
         let channel = self
             .settings
             .as_ref()
@@ -485,16 +563,45 @@ impl Panel {
             self.selected = id;
             self.ensure_visible();
         }
+        let needs_restart = prev_restart_key.is_some_and(|prev| {
+            self.config.as_ref().is_some_and(|c| {
+                (
+                    c.backend.as_str(),
+                    c.state_dir.as_path(),
+                    c.working_directory.as_path(),
+                    c.wechat.account.as_str(),
+                ) != (
+                    prev.0.as_str(),
+                    prev.1.as_path(),
+                    prev.2.as_path(),
+                    prev.3.as_str(),
+                )
+            })
+        });
         if pending_only {
             self.enrollment.pending = pending;
-            self.status = "渠道设置已保存".into();
+            self.status = "渠道草稿已保存".into();
+        } else if self.running() {
+            if needs_restart {
+                self.status = "已保存（切换了后端、目录或微信账号，需重启 2.0 后生效）".into();
+            } else if let (Some(rt), Some(cfg)) = (&self.runtime, &self.config) {
+                rt.reload_config(&cfg.state_dir)?;
+                self.status = "已保存并热更新，立即生效".into();
+            } else {
+                self.status = "已保存".into();
+            }
         } else {
-            self.status = "已保存，重启 2.0 后生效".into();
+            self.status = "已保存".into();
         }
         Ok(())
     }
     fn load_models(&mut self) -> Result<()> {
-        let info = self.runtime()?.probe()?;
+        let backend_kind = self
+            .settings
+            .as_ref()
+            .map(|s| s.config.backend.clone())
+            .unwrap_or_else(|| "codex".into());
+        let info = self.runtime()?.probe(&backend_kind)?;
         self.models = info.models;
         self.rate_limits = info.rate_limits;
         self.model_probed = true;
@@ -597,6 +704,16 @@ impl Panel {
                     self.page = page;
                     self.enrollment = Default::default();
                     self.selected = id;
+                    if page == 0
+                        && self
+                            .settings
+                            .as_ref()
+                            .and_then(|s| s.config.contact(&self.selected))
+                            .is_some_and(|c| c.channels.is_empty())
+                    {
+                        let first_pending = self.pending_for_contact().next().map(|(i, _)| i);
+                        self.enrollment.pending = first_pending;
+                    }
                     self.editing_name = false;
                     self.preview = false;
                     self.status.clear();
@@ -607,8 +724,13 @@ impl Panel {
                     && cur_key == key
                 {
                     let value = text.replace("\r\n", "\n").replace('\r', "\n");
-                    if self.draft.as_deref().unwrap_or(&saved) != value {
-                        self.draft = (value != saved).then_some(value);
+                    let is_pending_role = self.pending_role.as_deref() == Some(cur_key.as_str());
+                    if is_pending_role || self.draft.as_deref().unwrap_or(&saved) != value {
+                        self.draft = if is_pending_role || value != saved {
+                            Some(value)
+                        } else {
+                            None
+                        };
                         self.status.clear();
                     }
                 }
@@ -659,8 +781,10 @@ impl Panel {
                 self.enrollment = Default::default();
                 self.editing_name = false;
                 self.draft = None;
+                self.pending_role = None;
                 self.settings = self.saved.clone();
                 self.confirm = None;
+                self.ensure_visible();
                 self.status.clear();
             }
             Action::Save if dirty => self.save_changes(files)?,
@@ -669,6 +793,11 @@ impl Panel {
                 let flag = !editor.omit_empty_json();
                 editor.save(bridge::templates::OMIT_EMPTY_JSON, &flag.to_string())?;
                 self.reload(files)?;
+                if self.running()
+                    && let (Some(rt), Some(cfg)) = (&self.runtime, &self.config)
+                {
+                    let _ = rt.reload_config(&cfg.state_dir);
+                }
                 self.status = if flag {
                     "已开启全局空值省略"
                 } else {
@@ -701,7 +830,7 @@ impl Panel {
             Action::Preview => self.preview = !self.preview,
             Action::Link(event)
                 if self.page == 0
-                    && (!dirty || self.pending_only())
+                    && (!dirty || self.pending_only() || self.enrolling_new_contact())
                     && (self.writable()
                         || matches!(
                             event,
@@ -744,6 +873,178 @@ impl Panel {
             }
             Action::FilterErrors => self.errors_only = !self.errors_only,
             Action::Drive(op) => self.drive(op, files)?,
+            Action::AddContact(kind) if self.writable() && !dirty => {
+                let settings = self.settings.as_mut().context("无法读取设置")?;
+                let prefix = if kind == ContactKind::Group {
+                    "group"
+                } else {
+                    "person"
+                };
+                let mut n = 1usize;
+                let contact_id = loop {
+                    let cand = format!("{prefix}-{n}");
+                    if settings.config.contact(&cand).is_none() {
+                        break cand;
+                    }
+                    n += 1;
+                };
+                let base_name = if kind == ContactKind::Group {
+                    "新群聊"
+                } else {
+                    "新联系人"
+                };
+                let name = if n == 1
+                    && !settings.config.contacts.iter().any(|c| c.name == base_name)
+                {
+                    base_name.to_owned()
+                } else {
+                    format!("{base_name} {n}")
+                };
+                settings.config.contacts.push(Contact {
+                    id: contact_id.clone(),
+                    name,
+                    kind,
+                    channels: Vec::new(),
+                });
+                let platform = if kind == ContactKind::Group {
+                    Platform::WeChat
+                } else {
+                    Platform::ILink
+                };
+                let mut edit = Channel::pending(platform, String::new());
+                if kind == ContactKind::Group {
+                    edit.session.enabled = true;
+                    edit.merge_enabled = false;
+                    edit.notifications = false;
+                }
+                settings.pending_channels.push(settings::PendingChannel {
+                    owner: contact_id.clone(),
+                    platform,
+                    edit,
+                });
+                let slot = settings.pending_channels.len() - 1;
+                self.page = 0;
+                self.search.clear();
+                self.selected = contact_id;
+                self.enrollment = Default::default();
+                self.enrollment.pending = Some(slot);
+                self.editing_name = false;
+                self.preview = false;
+                self.status = if kind == ContactKind::Group {
+                    "已新建群聊草稿，请填写微信群 ID 后保存".into()
+                } else {
+                    "已新建联系人草稿，可修改名称并扫码接入 iLink".into()
+                };
+            }
+            Action::AddVirtualChannel if self.writable() && !dirty => {
+                let settings = self.settings.as_mut().context("无法读取设置")?;
+                let mut n = 1usize;
+                let id = loop {
+                    let cand = format!("virtual:custom-{n}");
+                    if settings.config.virtual_channel(&cand).is_none() {
+                        break cand;
+                    }
+                    n += 1;
+                };
+                let name = if n == 1
+                    && !settings
+                        .config
+                        .virtual_channels
+                        .iter()
+                        .any(|v| v.name == "新虚拟会话")
+                {
+                    "新虚拟会话".to_owned()
+                } else {
+                    format!("新虚拟会话 {n}")
+                };
+                settings.config.virtual_channels.push(VirtualChannel {
+                    id: id.clone(),
+                    name,
+                    icon: "🤖".into(),
+                    trigger: TriggerConfig::Manual,
+                    cc_to: String::new(),
+                    session: SessionConfig {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                });
+                self.page = VIRTUAL;
+                self.search.clear();
+                self.selected = id;
+                self.preview = false;
+                self.status = "已新增虚拟会话，配置完成后点击保存".into();
+            }
+            Action::DeleteVirtualChannel(id) if self.writable() => {
+                if matches!(id.as_str(), VIRTUAL_BRIEFING | VIRTUAL_SELF_OPS) {
+                    bail!("内置虚拟会话不可删除，可将其停用");
+                }
+                let settings = self.settings.as_mut().context("无法读取设置")?;
+                settings.config.virtual_channels.retain(|vc| vc.id != id);
+                self.preview = false;
+                self.ensure_visible();
+                self.status = "已移除该虚拟会话，保存后生效".into();
+            }
+            Action::AddRole if self.editor.is_some() && !dirty => {
+                let existing = self.role_entries();
+                let mut n = 1usize;
+                let key = loop {
+                    let cand = format!("role.custom_{n}");
+                    if !existing.iter().any(|(_, k)| k == &cand) {
+                        break cand;
+                    }
+                    n += 1;
+                };
+                self.page = 4;
+                self.search.clear();
+                self.pending_role = Some(key.clone());
+                self.selected = key.clone();
+                self.draft = Some("你是一个专业的自定义助手角色。请在此编写角色说明。".into());
+                self.status = format!("已新建预设角色 <{key}>，编辑完成后点击保存");
+            }
+            Action::DeleteRole(key) if self.editor.is_some() && !dirty => {
+                if Roles::is_builtin(&key) {
+                    bail!("内置预设角色不可删除");
+                }
+                self.editor
+                    .as_mut()
+                    .context("未指定独立模板文件")?
+                    .remove(&key)?;
+                if let Some(settings) = self.settings.as_mut()
+                    && settings.config.roles.remove_custom(&key)
+                {
+                    settings.save(files.templates.as_deref())?;
+                    self.saved = self.settings.clone();
+                }
+                self.reload(files)?;
+                if self.running()
+                    && let (Some(rt), Some(cfg)) = (&self.runtime, &self.config)
+                {
+                    let _ = rt.reload_config(&cfg.state_dir);
+                }
+                self.page = 4;
+                self.ensure_visible();
+                self.status = format!("已删除预设角色 <{key}>");
+            }
+            Action::TriggerVirtual(id) => {
+                let state_dir = self
+                    .config
+                    .as_ref()
+                    .context("未加载配置")?
+                    .state_dir
+                    .clone();
+                self.runtime()?.trigger_virtual(&state_dir, &id)?;
+                self.status = format!("已提交触发请求 · {id}，结果将在完成后刷新");
+            }
+            Action::ResetSession(id) => {
+                let state_dir = self
+                    .config
+                    .as_ref()
+                    .context("未加载配置")?
+                    .state_dir
+                    .clone();
+                self.runtime()?.reset_session(&state_dir, &id)?;
+                self.status = format!("已提交会话重置请求 · {id}");
+            }
             Action::Open(path) => desktop::open_path(&path)?,
             _ => {}
         }
@@ -797,7 +1098,8 @@ impl Component for Panel {
             ui.page = OVERVIEW;
             match Runtime::load(dir) {
                 Ok(rt) => {
-                    ui.snap = rt.snapshot();
+                    let state_dir = ui.config.as_ref().map(|c| c.state_dir.as_path());
+                    ui.snap = rt.snapshot(state_dir);
                     if let Some(cfg) = &ui.config {
                         ui.wechat_nickname = desktop::wechat_sdk_nickname(
                             &rt.python,

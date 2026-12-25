@@ -52,13 +52,13 @@ impl CodexClient {
         Self::spawn(Self::app_server(executable, None), timeout)
     }
 
-    pub fn connect_trial(executable: &Path, timeout: Duration, cwd: &Path) -> Result<Self> {
+    pub fn connect_sandboxed(executable: &Path, timeout: Duration, cwd: &Path) -> Result<Self> {
         Self::spawn(Self::app_server(executable, Some(cwd)), timeout)
     }
 
-    fn app_server(executable: &Path, trial_dir: Option<&Path>) -> Command {
+    fn app_server(executable: &Path, sandbox_dir: Option<&Path>) -> Command {
         let mut command = Command::new(executable);
-        if let Some(dir) = trial_dir {
+        if let Some(dir) = sandbox_dir {
             command
                 .current_dir(dir)
                 .args(["--config", r#"sandbox_mode="workspace-write""#]);
@@ -314,13 +314,13 @@ pub fn probe_info(executable: &Path, timeout: Duration) -> Result<ProbeInfo> {
 }
 
 #[test]
-fn only_trial_uses_the_workspace_write_override() {
+fn only_sandboxed_connect_uses_the_workspace_write_override() {
     let dir = Path::new("sample-workspace");
-    let trial = CodexClient::app_server(Path::new("unstarted"), Some(dir));
-    assert_eq!(trial.get_current_dir(), Some(dir));
+    let sandboxed = CodexClient::app_server(Path::new("unstarted"), Some(dir));
+    assert_eq!(sandboxed.get_current_dir(), Some(dir));
     let policy = r#"sandbox_mode="workspace-write""#;
-    assert!(trial.get_args().any(|arg| arg == policy));
-    let probe = CodexClient::app_server(Path::new("unstarted"), None);
-    assert!(probe.get_current_dir().is_none());
-    assert!(!probe.get_args().any(|arg| arg == policy));
+    assert!(sandboxed.get_args().any(|arg| arg == policy));
+    let normal = CodexClient::app_server(Path::new("unstarted"), None);
+    assert!(normal.get_current_dir().is_none());
+    assert!(!normal.get_args().any(|arg| arg == policy));
 }

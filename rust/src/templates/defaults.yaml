@@ -126,14 +126,14 @@ vars:
     label: 任务编号
     desc: 当前会话的递增执行轮次号
   role.private:
-    label: 公司私聊角色
-    desc: 引用「消息与提示词 › 预设角色」中的公司私聊角色正文
+    label: 工作私聊角色
+    desc: 引用「消息与提示词 › 预设角色」中的工作私聊协作角色正文
   role.group:
-    label: 公司群聊角色
-    desc: 引用「消息与提示词 › 预设角色」中的公司群聊角色正文
+    label: 工作群聊角色
+    desc: 引用「消息与提示词 › 预设角色」中的工作群聊协作角色正文
   role.general:
     label: 通用助手角色
-    desc: 引用「消息与提示词 › 预设角色」中的通用助手角色正文
+    desc: 引用「消息与提示词 › 预设角色」中的通用协作助手角色正文
   bridge.protocol:
     label: 公共协议
     desc: 由 protocol 模板渲染的 Bridge 交互协议
@@ -282,10 +282,10 @@ templates:
   - key: protocol
     group: prompt
     title: 公共交互协议
-    usage: 由 <bridge.protocol> 引用，嵌入新对话基础指令的 Bridge 公共交互协议
+    usage: 由 <bridge.protocol> 引用，嵌入新对话基础指令的 Bridge 公共协作交互协议
     optional: [bridge.actions]
     body: |-
-      你通过 Bridge 与用户沟通。调用工具前及关键进展时简短同步进度；如需发送本地文件或抄送他人，在最终回复中使用以下标记：
+      你通过 Bridge 与用户协作沟通。调用工具前及关键进展时简短同步进度；如需发送本地文件或抄送他人，在最终回复中使用以下标记：
       <bridge.actions>
 
   - key: private_info
@@ -320,7 +320,7 @@ templates:
     title: 首次问候指令
     usage: 私聊新会话触发首次问候时发给模型的指令
     body: |-
-      请用一句话简短问候用户，并询问需要什么帮助。
+      请用一句话简短问候用户，并询问需要什么协作或帮助。
 
   - key: private_request
     group: prompt
@@ -375,7 +375,7 @@ templates:
     required: [session.messages]
     body: |-
       {"群聊消息队列":<session.messages>}
-      本次为群聊静默巡检，请按既定规则处理以上新增消息；无需回复时返回 [[NO_REPLY]]。
+      本次为群聊静默巡检，请按既定规则处理以上新增消息；无需回复时返回 <bridge:no_reply/>。
 
   - key: quote_missing
     group: prompt

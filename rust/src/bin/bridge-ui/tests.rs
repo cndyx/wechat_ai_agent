@@ -562,6 +562,84 @@ fn model_page_edits_backend_model_and_reasoning_effort() -> Result<()> {
 }
 
 #[test]
+fn add_buttons_create_and_save_contact_group_virtual_channel_and_custom_role() -> Result<()> {
+    let (_dir, files, mut p) = editable_panel()?;
+
+    // 1. Add a new person contact from the Contacts search bar row and verify direct enrollment is allowed before saving.
+    let before_contacts = p.settings.as_ref().unwrap().config.contacts.len();
+    p.apply(Action::AddContact(ContactKind::Person), &files)?;
+    assert_eq!(
+        p.settings.as_ref().unwrap().config.contacts.len(),
+        before_contacts + 1
+    );
+    assert!(p.pending().is_some());
+    assert!(p.enrolling_new_contact());
+    assert!(p.visible_channels().contains(&p.selected));
+    p.apply(Action::Save, &files)?;
+    assert_eq!(p.config.as_ref().unwrap().contacts.len(), before_contacts + 1);
+
+    // 2. Add a new group contact, verify WeChat group picker can open immediately (without pre-saving),
+    // cancel it, then fill its @chatroom ID manually and save.
+    p.apply(Action::AddContact(ContactKind::Group), &files)?;
+    assert!(p.enrolling_new_contact());
+    p.apply(Action::Link(enroll::Event::Wechat), &files)?;
+    assert!(p.enrollment.active());
+    p.apply(Action::Link(enroll::Event::Cancel), &files)?;
+    assert!(!p.enrollment.active());
+    p.change(Field::PendingGroupId, "99999@chatroom".into());
+    p.apply(Action::Save, &files)?;
+    assert!(p.config.as_ref().unwrap().channel("99999@chatroom").is_some());
+
+    // 3. Add a custom virtual channel, rename + switch trigger + save, then delete.
+    p.apply(Action::Page(VIRTUAL), &files)?;
+    p.apply(Action::AddVirtualChannel, &files)?;
+    let vc_id = p.selected.clone();
+    assert!(vc_id.starts_with("virtual:custom-"));
+    p.change(Field::VirtualName(vc_id.clone()), "周报汇总".into());
+    p.change(Field::VirtualTriggerKind(vc_id.clone()), "daily".into());
+    p.change(Field::VirtualDailyTime(vc_id.clone()), "18:00".into());
+    p.apply(Action::Save, &files)?;
+    let saved_vc = p.config.as_ref().unwrap().virtual_channel(&vc_id).unwrap();
+    assert_eq!(saved_vc.name, "周报汇总");
+    assert_eq!(
+        saved_vc.trigger,
+        TriggerConfig::Daily {
+            time: "18:00".into()
+        }
+    );
+    p.apply(Action::DeleteVirtualChannel(vc_id.clone()), &files)?;
+    p.apply(Action::Save, &files)?;
+    assert!(p.config.as_ref().unwrap().virtual_channel(&vc_id).is_none());
+
+    // 4. Add a custom preset role, edit + save, verify base_instructions resolves it, then delete.
+    p.apply(Action::Page(4), &files)?;
+    p.apply(Action::AddRole, &files)?;
+    let role_key = p.selected.clone();
+    assert_eq!(role_key, "role.custom_1");
+    p.apply(
+        Action::Edit(role_key.clone(), "你是严格的代码评审助手。".into()),
+        &files,
+    )?;
+    p.apply(Action::Save, &files)?;
+    assert_eq!(
+        p.config.as_ref().unwrap().roles.get(&role_key),
+        Some("你是严格的代码评审助手。")
+    );
+    let mut cfg = p.config.clone().unwrap();
+    cfg.channel_mut("ilink:demo:peer")
+        .unwrap()
+        .session
+        .base_instructions = format!("<{role_key}>");
+    let templates = bridge::templates::Templates::new(&cfg.templates)?;
+    let built = bridge::prompt::build_base_instructions(&cfg, "ilink:demo:peer", &templates)?;
+    assert_eq!(built, "你是严格的代码评审助手。");
+
+    p.apply(Action::DeleteRole(role_key.clone()), &files)?;
+    assert!(p.config.as_ref().unwrap().roles.get(&role_key).is_none());
+    Ok(())
+}
+
+#[test]
 fn group_sender_switch_uses_the_reported_state_and_can_revert() -> Result<()> {
     let (_dir, files, mut panel) = editable_panel()?;
     panel.apply(Action::Page(CHANNELS), &files)?;

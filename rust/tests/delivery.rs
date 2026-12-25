@@ -51,7 +51,7 @@ fn reply_and_copies_have_separate_targets_and_only_copies_reference_origin() {
         &config(),
         ORIGIN,
         "thread-at-send",
-        "处理完成\n[[FILE:C:/资料/发货单.pdf]]\n[[FILE:C:/图.JPG]]\n[[CC:乙]]请复核[[/CC]]",
+        "处理完成\n<bridge:file path=\"C:/资料/发货单.pdf\"/>\n<bridge:file path=\"C:/图.JPG\"/>\n<bridge:cc to=\"乙\">请复核</bridge:cc>",
     );
     assert!(reply.errors.is_empty());
     let items = &reply.deliveries;
@@ -78,7 +78,7 @@ fn reply_and_copies_have_separate_targets_and_only_copies_reference_origin() {
 
 #[test]
 fn local_images_and_explicit_file_markers_only() {
-    let text = r#"[[FILE:Z:/a.pdf]]
+    let text = r#"<bridge:file path="Z:/a.pdf"/>
 ![预览](C:/发货%20(1).PNG "图片")
 ![图片](<Z:/其他 图片.webp>)
 ![在线](https://example.invalid/a.png) [文档](Z:/资料.pdf)
@@ -108,7 +108,7 @@ fn split_text_preserves_utf8_and_bounds_each_message() {
 fn no_reply_does_not_create_a_message_or_suppress_an_explicit_copy() {
     let cfg = config();
     assert!(
-        plan(&cfg, ORIGIN, "thread", " [[NO_REPLY]] ")
+        plan(&cfg, ORIGIN, "thread", " <bridge:no_reply/> ")
             .deliveries
             .is_empty()
     );
@@ -116,7 +116,7 @@ fn no_reply_does_not_create_a_message_or_suppress_an_explicit_copy() {
         &cfg,
         "wecom:group:team",
         "thread",
-        "[[NO_REPLY]]\n[[CC:乙]]抄送文字[[/CC]]",
+        "<bridge:no_reply/>\n<bridge:cc to=\"乙\">抄送文字</bridge:cc>",
     );
     assert_eq!(cc.deliveries.len(), 1);
     assert_eq!(cc.deliveries[0].target, OTHER);
@@ -124,7 +124,7 @@ fn no_reply_does_not_create_a_message_or_suppress_an_explicit_copy() {
         &cfg,
         "wecom:group:team",
         "thread",
-        "正文[[FILE:C:/私人资料.pdf]]",
+        "正文<bridge:file path=\"C:/私人资料.pdf\"/>",
     );
     assert_eq!(file.deliveries[0].content, "正文");
     assert_eq!(file.errors.len(), 1);
@@ -139,7 +139,14 @@ fn copies_deliver_to_all_enabled_notification_targets_of_contact() {
         platform: bridge::model::Platform::WeCom,
         ..Default::default()
     });
-    let copy = |cfg: &Config| plan(cfg, ORIGIN, "thread", "[[CC:乙]]正文[[/CC]]");
+    let copy = |cfg: &Config| {
+        plan(
+            cfg,
+            ORIGIN,
+            "thread",
+            "<bridge:cc to=\"乙\">正文</bridge:cc>",
+        )
+    };
     let both = copy(&cfg);
     assert!(both.errors.is_empty());
     assert_eq!(
@@ -170,7 +177,7 @@ fn muted_outlet_keeps_normal_replies_but_receives_no_copies_or_briefings() {
         &cfg,
         OTHER,
         "thread",
-        "答复[[CC:乙]]私密[[/CC]][[CC:甲]]可发[[/CC]]",
+        "答复<bridge:cc to=\"乙\">私密</bridge:cc><bridge:cc to=\"甲\">可发</bridge:cc>",
     );
     assert_eq!(reply.deliveries.len(), 2);
     assert_eq!(reply.deliveries[0].kind, Kind::Reply);
@@ -192,7 +199,7 @@ fn exact_unique_contact_name_no_partial_or_duplicate_guessing() {
         &cfg,
         ORIGIN,
         "origin",
-        "正文[[CC:乙]]同名内容[[/CC]][[CC:测]]禁止部分匹配[[/CC]]",
+        "正文<bridge:cc to=\"乙\">同名内容</bridge:cc><bridge:cc to=\"测\">禁止部分匹配</bridge:cc>",
     );
     assert_eq!(failed.deliveries.len(), 1);
     assert_eq!(failed.deliveries[0].content, "正文");
@@ -203,18 +210,18 @@ fn exact_unique_contact_name_no_partial_or_duplicate_guessing() {
 #[test]
 fn code_examples_never_become_delivery_actions() {
     let examples = [
-        "示例 `[[CC:乙]]示例内容[[/CC]]` 和 `[[FILE:C:/文档.pdf]]`",
-        "使用 ```[[CC:乙]]`[[/CC]]```",
-        "```text\n[[CC:乙]]示例内容[[/CC]]\n[[FILE:C:/文档.pdf]]\n```",
-        "> ~~~\n> [[CC:乙]]内容[[/CC]]\n> ~~~",
-        "缩进代码\n    [[FILE:C:/资料.zip]]",
+        r#"示例 `<bridge:cc to="乙">示例内容</bridge:cc>` 和 `<bridge:file path="C:/文档.pdf"/>`"#,
+        r#"使用 ```<bridge:cc to="乙">`</bridge:cc>```"#,
+        "```text\n<bridge:cc to=\"乙\">示例内容</bridge:cc>\n<bridge:file path=\"C:/文档.pdf\"/>\n```",
+        "> ~~~\n> <bridge:cc to=\"乙\">内容</bridge:cc>\n> ~~~",
+        "缩进代码\n    <bridge:file path=\"C:/资料.zip\"/>",
     ];
     for sample in examples {
         let reply = plan(
             &config(),
             ORIGIN,
             "origin",
-            &format!("{sample}\n[[CC:乙]]真实抄送[[/CC]]"),
+            &format!("{sample}\n<bridge:cc to=\"乙\">真实抄送</bridge:cc>"),
         );
         assert!(reply.errors.is_empty(), "{sample}");
         assert_eq!(reply.deliveries.len(), 2, "{sample}");
@@ -229,7 +236,7 @@ fn invalid_or_nested_copies_do_not_leak_content() {
         &config(),
         ORIGIN,
         "origin",
-        "总结[[CC:乙]]秘密[[CC:甲]]嵌套[[/CC]][[/CC]][[CC:乙]]正常[[/CC]][[CC:甲]]未结束",
+        "总结<bridge:cc to=\"乙\">秘密<bridge:cc to=\"甲\">嵌套</bridge:cc></bridge:cc><bridge:cc to=\"乙\">正常</bridge:cc><bridge:cc to=\"甲\">未结束",
     );
     assert_eq!(reply.errors.len(), 2);
     assert_eq!(reply.deliveries.len(), 2);
@@ -239,7 +246,7 @@ fn invalid_or_nested_copies_do_not_leak_content() {
         &config(),
         ORIGIN,
         "origin",
-        "正文[[CC:乙]] [[/CC]][[CC:]]秘密[[/CC]]",
+        "正文<bridge:cc to=\"乙\"> </bridge:cc><bridge:cc to=\"\">秘密</bridge:cc>",
     );
     assert_eq!(broken.errors.len(), 2);
     assert_eq!(broken.deliveries.len(), 1);
@@ -261,21 +268,21 @@ fn virtual_channels_have_no_reply_target_and_deliver_only_single_cc_or_explicit_
     );
     assert_eq!(single.deliveries[0].content, "今日简报");
 
-    // Explicit [[CC:...]] overrides auto-CC and leaves main text unsent (no reply peer).
+    // Explicit <bridge:cc ...> overrides auto-CC and leaves main text unsent (no reply peer).
     let ops = cfg.virtual_channel(VIRTUAL_SELF_OPS).unwrap();
     let explicit = plan_virtual(
         &cfg,
         ops,
         "ops-thread",
-        "内部排查笔记（不发给用户）\n[[CC:甲]]iLink 连续异常[[/CC]]",
+        "内部排查笔记（不发给用户）\n<bridge:cc to=\"甲\">iLink 连续异常</bridge:cc>",
     );
     assert_eq!(explicit.deliveries.len(), 1);
     assert_eq!(explicit.deliveries[0].kind, Kind::Copy);
     assert_eq!(explicit.deliveries[0].target, ORIGIN);
     assert_eq!(explicit.deliveries[0].content, "iLink 连续异常");
 
-    // Healthy patrol with [[NO_REPLY]] produces zero deliveries and zero errors.
-    let quiet = plan_virtual(&cfg, ops, "ops-thread", "[[NO_REPLY]]");
+    // Healthy patrol with <bridge:no_reply/> produces zero deliveries and zero errors.
+    let quiet = plan_virtual(&cfg, ops, "ops-thread", "<bridge:no_reply/>");
     assert!(quiet.deliveries.is_empty());
     assert!(quiet.errors.is_empty());
 }

@@ -44,7 +44,43 @@ impl Panel {
         };
         let detail = self.connection_form(ctx).unwrap_or_else(|| {
             let mut fields: Vec<View> = Vec::new();
-            if platform == Platform::ILink || personal {
+            if platform == Platform::WeChat && is_group && pending {
+                let staged_id = staged.map(String::as_str).unwrap_or(entry.id.as_str());
+                fields.push(
+                    setting_row(
+                        description(
+                            "从 个微Bot🤖 已同步的本机微信群列表中直接选择，或在下方手动填写群 ID。",
+                        ),
+                        action("从微信选择群聊", ctx, Action::Link(enroll::Event::Wechat))
+                            .is_enabled(
+                                staged.is_none()
+                                    && self.writable()
+                                    && !self.editing_name
+                                    && sc.wechat.is_configured(),
+                            )
+                            .style(ButtonStyle::Accent),
+                    )
+                    .into(),
+                );
+                fields.push(
+                    setting_row(
+                        StackPanel::new().spacing(2.).children((
+                            label("微信群聊 ID（手动兜底）"),
+                            description("输入以 @chatroom 结尾的个人微信群 ID，点击保存后接入。"),
+                        )),
+                        input(
+                            ctx,
+                            "微信群聊 ID",
+                            staged_id,
+                            Field::PendingGroupId,
+                            self.writable() && !self.editing_name,
+                        )
+                        .width(240.)
+                        .placeholder_text("例如 1234567890@chatroom"),
+                    )
+                    .into(),
+                );
+            } else if platform == Platform::ILink || personal {
                 let (hint, button) = if platform == Platform::ILink {
                     let label = "微信扫码接入";
                     let button = Button::new()
@@ -407,25 +443,47 @@ impl Panel {
 
         let effective = session.effective_pattern(kind);
         let catalog = bridge::templates::Catalog::global();
-        let vars: &[&str] = &[
-            "bridge.protocol",
-            "session.info",
-            "role.private",
-            "role.group",
-            "role.general",
+        let mut vars: Vec<(String, String, String)> = vec![
+            (
+                "bridge.protocol".into(),
+                catalog
+                    .var("bridge.protocol")
+                    .map(|m| m.label.clone())
+                    .unwrap_or_else(|| "桥接协议".into()),
+                catalog
+                    .var("bridge.protocol")
+                    .map(|m| m.desc.clone())
+                    .unwrap_or_default(),
+            ),
+            (
+                "session.info".into(),
+                catalog
+                    .var("session.info")
+                    .map(|m| m.label.clone())
+                    .unwrap_or_else(|| "会话信息".into()),
+                catalog
+                    .var("session.info")
+                    .map(|m| m.desc.clone())
+                    .unwrap_or_default(),
+            ),
         ];
+        if let Some(cfg) = self.config.as_ref() {
+            for (role_label, role_key) in cfg.roles.all_entries() {
+                let desc = catalog
+                    .var(&role_key)
+                    .map(|m| m.desc.clone())
+                    .unwrap_or_else(|| format!("自定义预设角色 {role_label}"));
+                vars.push((role_key, role_label, desc));
+            }
+        }
         let mut chip_items: Vec<View> = vec![
             description("引用：")
                 .vertical_alignment(VerticalAlignment::Center)
                 .into(),
         ];
-        for &var in vars {
+        for (var, label_text, desc) in vars {
             let token = format!("<{var}>");
             let present = effective.contains(&token);
-            let (label_text, desc) = match catalog.var(var) {
-                Some(meta) => (meta.label.as_str(), meta.desc.as_str()),
-                None => (var, ""),
-            };
             let caption = if present {
                 format!("✓ {label_text}")
             } else {

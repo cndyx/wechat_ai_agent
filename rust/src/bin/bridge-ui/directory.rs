@@ -60,14 +60,25 @@ impl Panel {
     }
 
     pub(super) fn visible_channels(&self) -> Vec<String> {
-        let Some(cfg) = self.config.as_ref() else {
+        let Some(cfg) = self.settings.as_ref().map(|s| &s.config).or(self.config.as_ref()) else {
             return Vec::new();
         };
         let term = self.search.trim().to_lowercase();
         let mut ids = Vec::new();
-        for (contact, ch) in cfg.all_channels() {
-            if term.is_empty() || self.channel_matches(contact, ch, cfg, &term) {
-                ids.push(ch.id.clone());
+        for contact in &cfg.contacts {
+            if contact.channels.is_empty() {
+                if term.is_empty()
+                    || contact.name.to_lowercase().contains(&term)
+                    || contact.id.to_lowercase().contains(&term)
+                {
+                    ids.push(contact.id.clone());
+                }
+                continue;
+            }
+            for ch in &contact.channels {
+                if term.is_empty() || self.channel_matches(contact, ch, cfg, &term) {
+                    ids.push(ch.id.clone());
+                }
             }
         }
         ids
@@ -128,26 +139,38 @@ impl Panel {
         let mut ids = Vec::new();
         let mut selected = None;
         for contact in &cfg.contacts {
-            let Some(hit) = contact
-                .channels
-                .iter()
-                .find(|c| visible_ids.contains(c.id.as_str()))
-            else {
-                continue;
-            };
-            if contact.channel(current_id).is_some() {
-                selected = Some(items.len());
-                ids.push(current_id.to_owned());
-            } else {
-                ids.push(hit.id.clone());
-            }
-            let mut names = Vec::new();
-            for ch in &contact.channels {
-                let label = ch.platform.chat_name(contact.is_group());
-                if !names.contains(&label) {
-                    names.push(label);
+            let (selected_key, subtitle) = if contact.channels.is_empty() {
+                if !visible_ids.contains(contact.id.as_str()) {
+                    continue;
                 }
-            }
+                if current_id == contact.id {
+                    selected = Some(items.len());
+                }
+                (contact.id.clone(), "待接入".to_owned())
+            } else {
+                let Some(hit) = contact
+                    .channels
+                    .iter()
+                    .find(|c| visible_ids.contains(c.id.as_str()))
+                else {
+                    continue;
+                };
+                let target_id = if contact.channel(current_id).is_some() {
+                    selected = Some(items.len());
+                    current_id.to_owned()
+                } else {
+                    hit.id.clone()
+                };
+                let mut names = Vec::new();
+                for ch in &contact.channels {
+                    let label = ch.platform.chat_name(contact.is_group());
+                    if !names.contains(&label) {
+                        names.push(label);
+                    }
+                }
+                (target_id, names.join(" · "))
+            };
+            ids.push(selected_key);
             let image = contact
                 .channels
                 .iter()
@@ -162,12 +185,7 @@ impl Panel {
                 .first()
                 .map(|c| c.id.clone())
                 .unwrap_or_else(|| contact.id.clone());
-            items.push(directory_item(
-                key,
-                &contact.name,
-                &names.join(" · "),
-                avatar,
-            ));
+            items.push(directory_item(key, &contact.name, &subtitle, avatar));
         }
         let count = if self.search.trim().is_empty() {
             let groups = cfg.contacts.iter().filter(|c| c.is_group()).count();
@@ -185,16 +203,36 @@ impl Panel {
             .on_selection_changed(ctx.callback(move |v: Option<usize>| {
                 Action::Select(0, v.and_then(|i| ids.get(i)).cloned().unwrap_or_default())
             }));
+        let search = TextBox::new()
+            .automation_name("搜索联系人")
+            .placeholder_text("搜索联系人、角色或 ID")
+            .text(&self.search)
+            .is_enabled(!dirty)
+            .on_text_changed(ctx.callback(Action::Search));
+        let add = Button::new()
+            .content(SymbolIcon::new().symbol(Symbol::Add))
+            .width(32.)
+            .height(32.)
+            .padding(0.)
+            .automation_name("新增联系人或群聊")
+            .is_enabled(self.writable() && !dirty && !self.enrollment.active())
+            .menu(Menu::new(
+                [
+                    MenuItem::item("person", "新增个人联系人"),
+                    MenuItem::item("group", "新增群聊"),
+                ],
+                ctx.callback(|key: Key| match key.as_str() {
+                    Some("person") => Action::AddContact(bridge::model::ContactKind::Person),
+                    Some("group") => Action::AddContact(bridge::model::ContactKind::Group),
+                    _ => Action::Ignore,
+                }),
+            ))
+            .tooltip("新增联系人或群聊");
         Grid::new()
             .rows([AUTO, FILL, AUTO])
             .row_spacing(9.)
             .children((
-                TextBox::new()
-                    .automation_name("搜索联系人")
-                    .placeholder_text("搜索联系人、角色或 ID")
-                    .text(&self.search)
-                    .is_enabled(!dirty)
-                    .on_text_changed(ctx.callback(Action::Search)),
+                pages::search_add_row(search, add),
                 list,
                 description(count).grid_row(2),
             ))
@@ -264,39 +302,55 @@ impl Panel {
             .iter()
             .position(|c| c.id == current_id)
             .unwrap_or(0);
-        if !contact.is_group() {
-            for (index, pending) in self.pending_for_contact() {
-                if self.enrollment.pending == Some(index) {
-                    selected = names.len();
-                }
-                let kind = pending.platform;
-                let status = if matches!(
-                    &self.settings.as_ref().unwrap().channel_change,
-                    Some(settings::ChannelChange::Add { pending, .. }) if *pending == index
-                ) {
-                    "待保存"
-                } else if kind == Platform::ILink {
-                    "未接入"
-                } else {
-                    "未绑定"
-                };
-                names.push(format!("{} · {status}", kind.chat_name(false)));
-                actions.push(enroll::Event::Pending(index));
+        for (index, pending) in self.pending_for_contact() {
+            if self.enrollment.pending == Some(index) {
+                selected = names.len();
             }
+            let kind = pending.platform;
+            let status = if matches!(
+                &self.settings.as_ref().unwrap().channel_change,
+                Some(settings::ChannelChange::Add { pending, .. }) if *pending == index
+            ) {
+                "待保存"
+            } else if kind == Platform::ILink {
+                "未接入"
+            } else {
+                "未绑定"
+            };
+            names.push(format!(
+                "{} · {status}",
+                kind.chat_name(contact.is_group())
+            ));
+            actions.push(enroll::Event::Pending(index));
         }
         let dirty = self.config_dirty() && !self.pending_only();
         let picker = ComboBox::new()
             .min_width(186.)
             .items_source(names)
-            .selected_index(Some(selected))
+            .selected_index((!actions.is_empty()).then_some(selected))
             .automation_name("当前渠道")
             .is_enabled(!dirty && !editing)
             .on_selection_changed(ctx.callback(move |v: Option<usize>| match v {
                 Some(i) if i != selected && i < actions.len() => Action::Link(actions[i].clone()),
                 _ => Action::Ignore,
             }));
-        let tools: View = if contact.is_group() {
+        let tools: View = if contact.is_group() && !channels.is_empty() {
             picker.into()
+        } else if contact.is_group() {
+            let can = !editing && self.writable() && !self.enrollment.active();
+            row()
+                .children((
+                    icon_button(
+                        Symbol::Delete,
+                        "删除群聊草稿",
+                        ctx,
+                        Action::Link(enroll::Event::Delete),
+                    )
+                    .is_enabled(can)
+                    .tooltip("删除群聊草稿"),
+                    picker,
+                ))
+                .into()
         } else {
             let can = !editing && self.writable() && !self.enrollment.active() && !dirty;
             row()

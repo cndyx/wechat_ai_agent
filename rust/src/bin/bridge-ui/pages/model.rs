@@ -116,7 +116,7 @@ fn quota_items(
         }
     }
     let detail = if !can_probe {
-        "离线预览模式未连接本机 Codex CLI；以接管模式打开后可经 account/rateLimits/read 实时查询，后续按量 API 也将在此统计 Token 与费用。"
+        "离线预览模式未连接本机 Codex CLI；以服务模式打开后可经 account/rateLimits/read 实时查询，后续按量 API 也将在此统计 Token 与费用。"
     } else if probed {
         "本机 Codex CLI 当前未返回额度信息（API Key 按量计费或当前版本不支持 account/rateLimits/read）。"
     } else {
@@ -137,7 +137,8 @@ impl Panel {
     pub(crate) fn model_page(&self, ctx: &ViewContext<Self>) -> View {
         let sc = &self.settings.as_ref().unwrap().config;
         let can = self.writable();
-        let can_probe = self.runtime.is_some() && sc.backend == "codex";
+        let can_probe = self.runtime.is_some();
+        let can_probe_quota = self.runtime.is_some() && sc.backend == "codex";
 
         let mut model_options = vec![(String::new(), "跟随 CLI 默认".to_string())];
         for m in self.models.iter().chain(std::iter::once(&sc.model)) {
@@ -172,7 +173,7 @@ impl Panel {
                             .width(220.),
                         action("刷新模型", ctx, Action::LoadModels)
                             .is_enabled(can_probe)
-                            .tooltip("调用本机 Codex CLI 查询可用模型与额度"),
+                            .tooltip("调用本机模型后端 CLI 查询可用模型列表"),
                     )),
                 ))
                 .into(),
@@ -201,7 +202,7 @@ impl Panel {
                 &sc.backend,
                 self.rate_limits.as_ref(),
                 self.model_probed,
-                can_probe,
+                can_probe_quota,
                 ctx,
             ),
         );

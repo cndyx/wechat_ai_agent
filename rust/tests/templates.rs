@@ -490,7 +490,7 @@ fn message_split_breaks_outbound_templates_without_splitting_user_content() {
     let mut cfg = Config::load("tests/fixtures/demo.yaml").unwrap();
     cfg.templates.insert(
         "command_help".into(),
-        "菜单第一段\n[[FILE:C:/docs/guide.pdf]]\n<message.split>\n菜单第二段\n<message.split>".into(),
+        "菜单第一段\n<bridge:file path=\"C:/docs/guide.pdf\"/>\n<message.split>\n菜单第二段\n<message.split>".into(),
     );
     cfg.templates.insert(
         "group_reply".into(),
@@ -507,7 +507,7 @@ fn message_split_breaks_outbound_templates_without_splitting_user_content() {
     assert!(matches!(&help[2], Effect::Notice { content, .. } if content == "菜单第二段"));
 
     // Literal "<message.split>" inside model output must NEVER trigger a split,
-    // and literal "[[FILE:...]]" in user/model content does not bypass delivery::plan.
+    // and literal "<bridge:file .../>" in user/model content does not bypass delivery::plan.
     let start = svc
         .ingest(
             Message::text("2", "10001@chatroom", "wxid_fixture_peer", "/ai 说明"),

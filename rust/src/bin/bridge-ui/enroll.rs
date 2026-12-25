@@ -103,7 +103,7 @@ impl Enrollment {
     }
 }
 
-fn contact_list(python: &Path, cfg: &Config) -> Vec<(String, String)> {
+fn contact_list(python: &Path, cfg: &Config, is_group: bool) -> Vec<(String, String)> {
     if !cfg.wechat.is_configured() {
         return vec![];
     }
@@ -119,6 +119,7 @@ fn contact_list(python: &Path, cfg: &Config) -> Vec<(String, String)> {
         ])
         .arg(&cfg.state_dir)
         .arg(account)
+        .arg(if is_group { "group" } else { "person" })
         .output()
         .ok()
         .filter(|v| v.status.success())
@@ -132,12 +133,10 @@ fn contact_list(python: &Path, cfg: &Config) -> Vec<(String, String)> {
 impl Panel {
     pub(super) fn contact(&self) -> &Contact {
         let id = self.selected_id().unwrap_or_default();
-        self.settings
-            .as_ref()
-            .unwrap()
-            .config
-            .channel(id)
+        let cfg = &self.settings.as_ref().unwrap().config;
+        cfg.channel(id)
             .map(|(c, _)| c)
+            .or_else(|| cfg.contact(id))
             .unwrap()
     }
 
@@ -176,13 +175,22 @@ impl Panel {
 
     pub(super) fn channel_event(&mut self, event: Event) -> Result<()> {
         let current_id = self.selected_id().unwrap_or_default().to_owned();
-        let Some((contact, _)) = self.settings.as_ref().unwrap().config.channel(&current_id) else {
+        let cfg = &self.settings.as_ref().unwrap().config;
+        let Some(contact) = cfg
+            .channel(&current_id)
+            .map(|(c, _)| c)
+            .or_else(|| cfg.contact(&current_id))
+        else {
             return Ok(());
         };
-        if contact.is_group() && !matches!(event, Event::Select(_)) {
+        if contact.is_group()
+            && !contact.channels.is_empty()
+            && !matches!(event, Event::Select(_))
+        {
             return Ok(());
         }
         let contact_id = contact.id.clone();
+        let has_enrolled = !contact.channels.is_empty();
         self.status.clear();
         match event {
             Event::Select(channel_id) => {
@@ -245,11 +253,24 @@ impl Panel {
                 let settings = self.settings.as_mut().unwrap();
                 if let Some(index) = self.enrollment.pending {
                     settings.pending_channels.remove(index);
-                } else {
+                    if !has_enrolled
+                        && !settings
+                            .pending_channels
+                            .iter()
+                            .any(|p| p.owner == contact_id)
+                    {
+                        settings.config.contacts.retain(|c| c.id != contact_id);
+                        self.ensure_visible();
+                    }
+                } else if has_enrolled {
                     settings.channel_change = Some(ChannelChange::Delete {
                         contact_id,
                         channel_id: current_id,
                     });
+                } else {
+                    settings.pending_channels.retain(|p| p.owner != contact_id);
+                    settings.config.contacts.retain(|c| c.id != contact_id);
+                    self.ensure_visible();
                 }
                 self.enrollment = Default::default();
                 self.preview = false;
@@ -314,11 +335,15 @@ impl Panel {
                 }
             }
             Event::Wechat => {
-                anyhow::ensure!(
-                    !self.contact().material_targets().is_empty(),
-                    "请先接入本人的 iLink 聊天"
-                );
-                let contacts = contact_list(&self.runtime()?.python, self.config.as_ref().unwrap());
+                let is_group = self.contact().is_group();
+                if !is_group {
+                    anyhow::ensure!(
+                        !self.contact().material_targets().is_empty(),
+                        "请先接入本人的 iLink 聊天"
+                    );
+                }
+                let contacts =
+                    contact_list(&self.runtime()?.python, self.config.as_ref().unwrap(), is_group);
                 self.enrollment.wechat = Some(WechatForm {
                     contacts,
                     ..Default::default()
@@ -332,13 +357,32 @@ impl Panel {
                 }
             }
             Event::ConfirmWechat => {
-                let (id, _) = self
+                let is_group = self.contact().is_group();
+                let (id, picked_name) = self
                     .enrollment
                     .wechat
                     .as_ref()
                     .and_then(WechatForm::current)
-                    .context("请选择微信联系人")?;
-                self.stage_channel(id.clone())?;
+                    .cloned()
+                    .context(if is_group {
+                        "请选择微信群聊"
+                    } else {
+                        "请选择微信联系人"
+                    })?;
+                if is_group
+                    && !picked_name.trim().is_empty()
+                    && self.contact().name.starts_with("新群聊")
+                {
+                    let contact_id = self.contact().id.clone();
+                    if let Some(contact) = self
+                        .settings
+                        .as_mut()
+                        .and_then(|s| s.config.contact_mut(&contact_id))
+                    {
+                        contact.name = picked_name;
+                    }
+                }
+                self.stage_channel(id)?;
             }
         }
         Ok(())
@@ -400,6 +444,7 @@ impl Panel {
             );
         }
         let form = self.enrollment.wechat.as_ref()?;
+        let is_group = self.contact().is_group();
         let selected = form.selected;
         let name = form.current().map_or("", |(_, name)| name.as_str());
         let portrait = Border::new()
@@ -407,15 +452,21 @@ impl Panel {
             .height(72.)
             .vertical_alignment(VerticalAlignment::Center)
             .automation_name(if name.is_empty() {
-                "联系人头像".into()
+                if is_group { "群聊头像" } else { "联系人头像" }.into()
             } else {
                 format!("{name}的头像")
             })
             .content(directory::portrait(form.avatar.as_ref(), name, 72.));
         let picker = ComboBox::new()
-            .automation_name("微信联系人")
+            .automation_name(if is_group { "微信群聊" } else { "微信联系人" })
             .placeholder_text(if form.contacts.is_empty() {
-                "暂无可接入的微信联系人"
+                if is_group {
+                    "暂无可接入的微信群聊（也可返回手动输入群 ID）"
+                } else {
+                    "暂无可接入的微信联系人"
+                }
+            } else if is_group {
+                "选择微信群聊"
             } else {
                 "选择微信联系人"
             })
@@ -435,10 +486,14 @@ impl Panel {
                 Some(i) if Some(i) != selected => Action::Link(Event::Contact(i)),
                 _ => Action::Ignore,
             }));
-        let confirm = action("确认绑定", ctx, Action::Link(Event::ConfirmWechat))
-            .style(ButtonStyle::Accent)
-            .is_enabled(selected.is_some())
-            .horizontal_alignment(HorizontalAlignment::Stretch);
+        let confirm = action(
+            if is_group { "确认接入" } else { "确认绑定" },
+            ctx,
+            Action::Link(Event::ConfirmWechat),
+        )
+        .style(ButtonStyle::Accent)
+        .is_enabled(selected.is_some())
+        .horizontal_alignment(HorizontalAlignment::Stretch);
         let buttons = Grid::new()
             .columns([FILL, FILL])
             .column_spacing(8.)

@@ -1,6 +1,9 @@
 //! Edit one scalar in the standalone 2.0 template file. YAML deserialization
 //! checks meaning; byte ranges preserve the surrounding text and comments.
-use crate::templates::{OMIT_EMPTY_JSON, Templates};
+use crate::{
+    model::Roles,
+    templates::{OMIT_EMPTY_JSON, Templates},
+};
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use std::{
@@ -19,6 +22,7 @@ pub struct Editor {
 }
 
 struct Span {
+    line_start: usize,
     start: usize,
     comment: String,
     end: usize,
@@ -48,9 +52,7 @@ impl Editor {
             values.insert(key.to_owned(), body.to_owned());
         }
         let mut prompts = values.clone();
-        for role in ["role.private", "role.group", "role.general"] {
-            prompts.remove(role);
-        }
+        prompts.retain(|key, _| !Roles::is_valid_role_key(key));
         Templates::new(&prompts)?;
         let spans = locate(&source, &values)?;
         ensure!(
@@ -118,6 +120,26 @@ impl Editor {
 
     pub fn save(&mut self, key: &str, text: &str) -> Result<()> {
         let next = self.updated(key, text)?;
+        self.write_next(next)
+    }
+
+    pub fn remove(&mut self, key: &str) -> Result<()> {
+        let Some(span) = self.spans.get(key) else {
+            return self.check_unchanged();
+        };
+        let mut source = self.source.clone();
+        let mut end = span.end;
+        if source[end..].starts_with("\r\n") {
+            end += 2;
+        } else if source[end..].starts_with('\n') {
+            end += 1;
+        }
+        source.replace_range(span.line_start..end, "");
+        let next = Self::parse(self.path.clone(), source)?;
+        self.write_next(next)
+    }
+
+    fn write_next(&mut self, next: Self) -> Result<()> {
         if next.source == self.source {
             return self.check_unchanged();
         }
@@ -199,6 +221,7 @@ fn locate(source: &str, values: &BTreeMap<String, String>) -> Result<BTreeMap<St
         spans.insert(
             key.to_owned(),
             Span {
+                line_start: start,
                 start: start + caps.get(2).unwrap().start(),
                 comment: caps[3].to_owned(),
                 end,

@@ -92,18 +92,25 @@ impl Settings {
                         );
                     }
                     Platform::WeChat => {
-                        ensure!(
-                            channel_id.starts_with("wxid_") && !channel_id.contains(['@', ':']),
-                            "请选择微信联系人"
-                        );
                         ensure!(cfg.wechat.is_configured(), "请先配置个人微信 Bot");
                         let contact = cfg.contact(contact_id).context("找不到目标联系人")?;
-                        ensure!(
-                            contact
-                                .channel(&ch.merge_into)
-                                .is_some_and(|t| t.platform.accepts_materials()),
-                            "请选择本人的 iLink 聊天"
-                        );
+                        if contact.is_group() {
+                            ensure!(
+                                channel_id.ends_with("@chatroom") && !channel_id.contains(':'),
+                                "请输入有效的微信群 ID（以 @chatroom 结尾）"
+                            );
+                        } else {
+                            ensure!(
+                                channel_id.starts_with("wxid_") && !channel_id.contains(['@', ':']),
+                                "请选择微信联系人"
+                            );
+                            ensure!(
+                                contact
+                                    .channel(&ch.merge_into)
+                                    .is_some_and(|t| t.platform.accepts_materials()),
+                                "请选择本人的 iLink 聊天"
+                            );
+                        }
                     }
                     Platform::WeCom => anyhow::bail!("当前面板暂不支持直接新增企微渠道"),
                 }

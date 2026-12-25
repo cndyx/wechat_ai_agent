@@ -10,7 +10,7 @@ fn virtual_desc(id: &str) -> &'static str {
         VIRTUAL_SELF_OPS => {
             "定时巡检或异常事件触发的自检代理。无入站聊天对象，仅在发现异常时抄送管理员，正常时静默。"
         }
-        _ => "系统虚拟会话：无入站聊天对象，有意义的结果通过单人抄送或显式 [[CC:姓名]] 发出。",
+        _ => "系统虚拟会话：无入站聊天对象，有意义的结果通过单人抄送或显式 <bridge:cc to=\"姓名\"> 发出。",
     }
 }
 
@@ -104,6 +104,15 @@ impl Panel {
             .text(&self.search)
             .is_enabled(!dirty)
             .on_text_changed(ctx.callback(Action::Search));
+        let add = Button::new()
+            .content(SymbolIcon::new().symbol(Symbol::Add))
+            .width(32.)
+            .height(32.)
+            .padding(0.)
+            .automation_name("新增虚拟会话")
+            .is_enabled(self.writable() && !dirty)
+            .on_click(ctx.message(Action::AddVirtualChannel))
+            .tooltip("新增虚拟会话");
         let list = ListView::new()
             .items(items)
             .selected_index(selected)
@@ -118,7 +127,7 @@ impl Panel {
             .rows([AUTO, FILL, AUTO])
             .row_spacing(8.)
             .children((
-                search,
+                pages::search_add_row(search, add),
                 list,
                 label(format!("共 {} 项虚拟会话", visible.len())).grid_row(2),
             ));
@@ -126,14 +135,22 @@ impl Panel {
         let right: View = if let Some(vc) = cfg.virtual_channel(current_id) {
             let writable = self.writable();
             let id = vc.id.clone();
+            let is_builtin = matches!(vc.id.as_str(), VIRTUAL_BRIEFING | VIRTUAL_SELF_OPS);
 
-            let header = setting_row(
-                StackPanel::new().spacing(2.).children((
-                    title(&vc.name)
-                        .font_size(22.)
-                        .text_wrapping(TextWrapping::Wrap),
-                    description(virtual_desc(&vc.id)),
-                )),
+            let mut header_controls: Vec<View> = Vec::new();
+            if !is_builtin {
+                header_controls.push(
+                    icon_button(
+                        Symbol::Delete,
+                        "删除虚拟会话",
+                        ctx,
+                        Action::DeleteVirtualChannel(id.clone()),
+                    )
+                    .is_enabled(writable)
+                    .tooltip("删除此自定义虚拟会话"),
+                );
+            }
+            header_controls.push(
                 ToggleSwitch::new()
                     .on_content("已启用")
                     .off_content("已停用")
@@ -142,10 +159,23 @@ impl Panel {
                     .on_toggled(ctx.callback({
                         let id = id.clone();
                         move |on| Action::Change(Field::VirtualEnabled(id.clone(), on), String::new())
-                    })),
+                    }))
+                    .into(),
+            );
+            let header = setting_row(
+                StackPanel::new().spacing(2.).children((
+                    title(&vc.name)
+                        .font_size(22.)
+                        .text_wrapping(TextWrapping::Wrap),
+                    description(virtual_desc(&vc.id)),
+                )),
+                row().spacing(8.).children(header_controls),
             );
 
-            let mut cc_choices = vec![(String::new(), "不自动抄送（仅模型显式 [[CC:姓名]]）".into())];
+            let mut cc_choices = vec![(
+                String::new(),
+                "不自动抄送（仅模型显式 <bridge:cc to=\"姓名\">）".into(),
+            )];
             cc_choices.extend(self.outlets(&[vc.cc_to.as_str()]));
             let cc_selector = choice(
                 ctx,
@@ -157,8 +187,72 @@ impl Panel {
             )
             .min_width(240.);
 
+            let live_ready = self.running() && !dirty;
+            let run_state = self.snap.virtual_state.channels.get(&vc.id);
+            let run_summary = match run_state {
+                Some(st) if !st.last_run_at.is_empty() => format!(
+                    "上次执行 {} · {}（{}）",
+                    st.last_run_at,
+                    if st.last_summary.is_empty() {
+                        &st.last_status
+                    } else {
+                        &st.last_summary
+                    },
+                    st.last_status
+                ),
+                _ => "尚未执行过".into(),
+            };
+            let runtime_row = setting_row(
+                StackPanel::new().spacing(2.).children((
+                    label("运行与手动控制"),
+                    description(run_summary),
+                )),
+                row().spacing(6.).children((
+                    action("立即执行一次", ctx, Action::TriggerVirtual(id.clone()))
+                        .style(ButtonStyle::Accent)
+                        .is_enabled(live_ready && vc.session.enabled),
+                    action("重置会话", ctx, Action::ResetSession(id.clone()))
+                        .is_enabled(live_ready),
+                )),
+            );
+
+            let trigger_kind_key = match &vc.trigger {
+                TriggerConfig::Manual => "manual",
+                TriggerConfig::Daily { .. } => "daily",
+                TriggerConfig::Health { .. } => "health",
+            };
+            let trigger_kind_selector = choice(
+                ctx,
+                "触发方式",
+                vec![
+                    ("manual".into(), "仅手动触发".into()),
+                    ("daily".into(), "每日定时（北京时间）".into()),
+                    ("health".into(), "定时健康巡检与冷却".into()),
+                ],
+                trigger_kind_key,
+                Field::VirtualTriggerKind(id.clone()),
+                writable,
+            )
+            .min_width(200.);
+
             let mut trigger_rows: Vec<View> = vec![
                 id_row("虚拟通道 ID", &vc.id, ctx),
+                setting_row(
+                    StackPanel::new().spacing(2.).children((
+                        label("虚拟会话名称"),
+                        description("用于左侧列表与抄送消息来源标题（<contact.name>）。"),
+                    )),
+                    input(
+                        ctx,
+                        "虚拟会话名称",
+                        &vc.name,
+                        Field::VirtualName(id.clone()),
+                        writable,
+                    )
+                    .width(220.),
+                )
+                .into(),
+                runtime_row.into(),
                 setting_row(
                     StackPanel::new().spacing(2.).children((
                         label("会话图标"),
@@ -190,6 +284,14 @@ impl Panel {
                         description("仅抄送单人；虚拟会话无入站回复目标，收件人可直接在聊天中引用追问。"),
                     )),
                     cc_selector,
+                )
+                .into(),
+                setting_row(
+                    StackPanel::new().spacing(2.).children((
+                        label("触发方式"),
+                        description("选择手动、每日北京时间定时或周期健康巡检。"),
+                    )),
+                    trigger_kind_selector,
                 )
                 .into(),
             ];

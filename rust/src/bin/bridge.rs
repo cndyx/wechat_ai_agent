@@ -1,15 +1,16 @@
 use anyhow::{Context, Result, bail, ensure};
 use bridge::{
+    backend,
     channels::{self, Media},
-    codex_client,
     config::Config,
     message::Message,
     prompt,
+    runner::{self, RunOptions, Runner},
+    scheduler::{self, ControlRequest},
     service::{Effect, Service},
     session::SteerResult,
     state::{self, State},
     templates::Catalog,
-    trial::Trial,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,21 +22,25 @@ use std::{
     time::Duration,
 };
 
-const USAGE: &str = "Bridge 2.0 · 本机开发预览
+const USAGE: &str = "Bridge 2.0
   bridge --config FILE [--templates YAML] check
-  bridge --config FILE --templates YAML preflight
-  bridge --config FILE --templates YAML takeover --codex CODEX.exe --wechat PYTHON SCRIPT
-  bridge --config FILE [--templates YAML] preview SOURCE
+  bridge --config FILE [--templates YAML] preflight
+  bridge --config FILE [--templates YAML] run --backend-bin EXE [--wechat PYTHON SCRIPT] [--sandbox-workspace] [--once]
+  bridge --config FILE [--templates YAML] trigger VIRTUAL_ID [--backend-bin EXE] [--reason TEXT]
+  bridge --config FILE [--templates YAML] reset SESSION_ID
+  bridge --config FILE [--templates YAML] reload
+  bridge --config FILE [--templates YAML] preview CHANNEL_ID
   bridge --config FILE [--templates YAML] replay TRACE.jsonl
   bridge pair DIR [LABEL]
   bridge bind-wechat DIR WECHAT_ACCOUNT WXID_OR_CHATROOM ILINK_SOURCE_ID [LABEL]
-  bridge --config DIR/trial.yaml [--templates YAML] trial --codex CODEX.exe [--wechat PYTHON SCRIPT] [--once]
-  bridge probe CODEX.exe
+  bridge probe [--backend codex|opencode] EXE
   bridge defaults
-check、preview 和 replay 只读文件，不连接聊天平台与模型，不更新生产状态。
-pair 逐一接入专用 iLink 测试账号。bind-wechat 登记个人微信小号目录名和私聊或群聊来源。
-trial 支持多账号、文件和图片。--wechat 显式启用只读监听。--once 各账号处理首批有效来信后退出。
-probe 只启动一个独立的 Codex CLI 子进程读取模型列表。";
+说明：
+- check、preflight、preview、replay 只读文件，不连接聊天平台与模型，不修改运行状态。
+- run 为主线正式运行时，支持 Codex 与 OpenCode 双后端、iLink 多账号、个人微信只读监听及虚拟会话调度。
+  兼容 --codex EXE / --opencode EXE 作为 --backend-bin EXE 的别名。
+- trigger 在服务运行时写入控制队列由主循环立即执行；服务未运行时传入 --backend-bin 可离线单次执行。
+- pair 首次生成 bridge.yaml、state 与 workspace，后续追加 iLink 账号。";
 
 #[derive(Deserialize)]
 struct Entry {
@@ -178,6 +183,135 @@ fn replay(service: &mut Service, trace: &str) -> Result<()> {
     Ok(())
 }
 
+fn run_command(
+    config: PathBuf,
+    templates: Option<PathBuf>,
+    options: &[&str],
+) -> Result<()> {
+    let mut backend_bin: Option<PathBuf> = None;
+    let mut wechat: Option<(PathBuf, PathBuf)> = None;
+    let mut opts = RunOptions {
+        stop_dir: config.parent().map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            "--backend-bin" | "--codex" | "--opencode" => {
+                let exe = options.get(i + 1).context("缺少模型后端可执行文件路径")?;
+                backend_bin = Some(PathBuf::from(exe));
+                i += 2;
+            }
+            "--wechat" => {
+                let python = options.get(i + 1).context("缺少 Python 解释器路径")?;
+                let script = options.get(i + 2).context("缺少微信监听脚本路径")?;
+                wechat = Some((PathBuf::from(python), PathBuf::from(script)));
+                i += 3;
+            }
+            "--sandbox-workspace" => {
+                opts.sandbox_workspace = true;
+                i += 1;
+            }
+            "--once" => {
+                opts.once = true;
+                i += 1;
+            }
+            other => bail!("未知运行参数 · {other}\n{USAGE}"),
+        }
+    }
+    let executable = backend_bin.context("请提供 --backend-bin EXE（或 --codex / --opencode EXE）")?;
+    let mut runner = Runner::open(&config, templates.as_deref())?;
+    if let Some((python, script)) = wechat {
+        runner.enable_wechat(&python, &script)?;
+    }
+    runner.start(&executable, opts)
+}
+
+fn trigger_command(
+    config: PathBuf,
+    templates: Option<PathBuf>,
+    virtual_id: &str,
+    options: &[&str],
+) -> Result<()> {
+    let mut backend_bin: Option<PathBuf> = None;
+    let mut reason = String::from("命令行手动触发");
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            "--backend-bin" | "--codex" | "--opencode" => {
+                let exe = options.get(i + 1).context("缺少模型后端可执行文件路径")?;
+                backend_bin = Some(PathBuf::from(exe));
+                i += 2;
+            }
+            "--reason" => {
+                reason = (*options.get(i + 1).context("缺少 --reason 参数")?).to_owned();
+                i += 2;
+            }
+            other => bail!("未知 trigger 参数 · {other}\n{USAGE}"),
+        }
+    }
+    let cfg = Config::load_with_templates(&config, templates.as_deref())?;
+    let vc = cfg
+        .virtual_channel(virtual_id)
+        .with_context(|| format!("未找到虚拟会话 · {virtual_id}"))?;
+    ensure!(vc.session.enabled, "虚拟会话 {} 已停用，请先启用", vc.name);
+
+    if runner::is_state_locked(&cfg.state_dir) {
+        scheduler::enqueue_control(
+            &cfg.state_dir,
+            &ControlRequest::TriggerVirtual {
+                id: virtual_id.into(),
+                reason,
+            },
+        )?;
+        println!("已向运行中的 Bridge 2.0 提交虚拟会话触发请求 · {virtual_id}");
+        return Ok(());
+    }
+
+    let executable = backend_bin.context(
+        "当前没有运行中的 Bridge 2.0 服务；离线单次执行请传入 --backend-bin EXE",
+    )?;
+    let runner = Runner::open(&config, templates.as_deref())?;
+    runner.start(
+        &executable,
+        RunOptions {
+            once: true,
+            virtual_only: true,
+            initial_virtual: vec![(virtual_id.into(), reason)],
+            stop_dir: config.parent().map(Path::to_path_buf),
+            ..Default::default()
+        },
+    )
+}
+
+fn reset_command(config: PathBuf, templates: Option<PathBuf>, session_id: &str) -> Result<()> {
+    let cfg = Config::load_with_templates(&config, templates.as_deref())?;
+    ensure!(
+        cfg.channel(session_id).is_some() || cfg.virtual_channel(session_id).is_some(),
+        "未找到会话入口 · {session_id}"
+    );
+    scheduler::enqueue_control(
+        &cfg.state_dir,
+        &ControlRequest::ResetSession {
+            id: session_id.into(),
+        },
+    )?;
+    println!("已提交会话重置请求 · {session_id}");
+    Ok(())
+}
+
+fn reload_command(config: PathBuf, templates: Option<PathBuf>) -> Result<()> {
+    let report = Runner::preflight(&config, templates.as_deref())?;
+    let cfg = Config::load_with_templates(&config, templates.as_deref())?;
+    ensure!(
+        runner::is_state_locked(&cfg.state_dir),
+        "当前没有运行中的 Bridge 2.0 服务（{report}）"
+    );
+    scheduler::enqueue_control(&cfg.state_dir, &ControlRequest::ReloadConfig)?;
+    println!("已向运行中的 Bridge 2.0 发送配置热更新请求（{report}）");
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let (mut config, mut templates) = (None, None);
@@ -206,41 +340,36 @@ fn main() -> Result<()> {
                 target,
                 rest.get(5).copied(),
             )?;
-            println!("已登记个人微信来源，使用 --wechat 启用只读监听。");
+            println!("已登记个人微信来源，启动 run 时使用 --wechat 启用只读监听。");
         }
-        ["preflight"] => Trial::preflight(
-            &config.context("请提供 --config FILE")?,
-            &templates.context("请提供 --templates YAML")?,
-        )?,
-        [
-            "takeover",
-            "--codex",
-            executable,
-            "--wechat",
-            python,
-            script,
-        ] => {
-            let mut relay = Trial::takeover(
+        ["preflight"] => {
+            let report = Runner::preflight(
                 &config.context("请提供 --config FILE")?,
-                &templates.context("请提供 --templates YAML")?,
+                templates.as_deref(),
             )?;
-            relay.enable_wechat(Path::new(python), Path::new(script))?;
-            relay.start(Path::new(executable), false)?;
+            println!("{report}");
         }
-        ["trial", "--codex", executable, options @ ..] => {
-            let file = config.context("请提供 --config DIR/trial.yaml")?;
-            let mut trial = Trial::open(&file, templates.as_deref())?;
-            match options.strip_suffix(&["--once"]).unwrap_or(options) {
-                [] => {}
-                ["--wechat", python, script] => {
-                    trial.enable_wechat(Path::new(python), Path::new(script))?
-                }
-                _ => bail!("{USAGE}"),
-            }
-            trial.start(Path::new(executable), options.last() == Some(&"--once"))?;
+        ["run", options @ ..] => {
+            run_command(config.context("请提供 --config FILE")?, templates, options)?
         }
+        ["trigger", virtual_id, options @ ..] => trigger_command(
+            config.context("请提供 --config FILE")?,
+            templates,
+            virtual_id,
+            options,
+        )?,
+        ["reset", session_id] => reset_command(
+            config.context("请提供 --config FILE")?,
+            templates,
+            session_id,
+        )?,
+        ["reload"] => reload_command(config.context("请提供 --config FILE")?, templates)?,
         ["probe", executable] => {
-            let info = codex_client::probe_info(Path::new(executable), Duration::from_secs(15))?;
+            let info = backend::probe("codex", Path::new(executable), Duration::from_secs(15))?;
+            println!("{}", serde_json::to_string(&info)?);
+        }
+        ["probe", "--backend", kind, executable] => {
+            let info = backend::probe(kind, Path::new(executable), Duration::from_secs(15))?;
             println!("{}", serde_json::to_string(&info)?);
         }
         ["check"] | ["preview", _] | ["replay", _] => {

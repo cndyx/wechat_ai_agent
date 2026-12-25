@@ -1,5 +1,9 @@
-//! Controls only the takeover binary in the explicitly selected runtime folder.
+//! Controls the Bridge 2.0 `bridge.exe` service in the explicitly selected runtime folder.
 use anyhow::{Context, Result, ensure};
+use bridge::{
+    backend,
+    scheduler::{self, ControlRequest, VirtualStateFile},
+};
 use serde::Deserialize;
 use std::{
     collections::BTreeSet,
@@ -24,6 +28,8 @@ pub struct Runtime {
     #[serde(skip)]
     dir: PathBuf,
     cli: PathBuf,
+    #[serde(default)]
+    opencode_cli: Option<PathBuf>,
     pub(super) python: PathBuf,
     listener: PathBuf,
 }
@@ -36,6 +42,7 @@ pub struct Snapshot {
     pub log_path: Option<PathBuf>,
     pub ready: usize,
     pub wechat: bool,
+    pub virtual_state: VirtualStateFile,
 }
 
 fn running(pid: u32, exe: &Path) -> bool {
@@ -101,6 +108,10 @@ impl Snapshot {
     }
 }
 
+fn is_service_log(name: &str) -> bool {
+    (name.starts_with("bridge-") || name.starts_with("takeover-")) && name.ends_with(".log")
+}
+
 impl Runtime {
     pub fn load(dir: &Path) -> Result<Self> {
         let text = fs::read_to_string(dir.join("runtime.json")).context("无法读取 runtime.json")?;
@@ -112,8 +123,19 @@ impl Runtime {
                 path.display()
             );
         }
+        if let Some(oc) = &runtime.opencode_cli {
+            ensure!(oc.is_absolute(), "OpenCode 运行参数需要绝对路径 · {}", oc.display());
+        }
         runtime.dir = std::path::absolute(dir)?;
         Ok(runtime)
+    }
+
+    fn backend_exe(&self, backend_kind: &str) -> &Path {
+        if backend_kind == "opencode" {
+            self.opencode_cli.as_deref().unwrap_or(&self.cli)
+        } else {
+            &self.cli
+        }
     }
 
     fn verified_pid(&self, text: &str) -> Option<u32> {
@@ -128,10 +150,14 @@ impl Runtime {
         self.verified_pid(&fs::read_to_string(self.dir.join("bridge.pid")).ok()?)
     }
 
-    pub fn snapshot(&self) -> Snapshot {
+    pub fn snapshot(&self, state_dir: Option<&Path>) -> Snapshot {
+        let virtual_state = state_dir
+            .and_then(|dir| VirtualStateFile::load(dir).ok())
+            .unwrap_or_default();
         let mut state = Snapshot {
             pid: self.pid(),
             update_pending: self.dir.join("bridge.next.exe").is_file(),
+            virtual_state,
             ..Default::default()
         };
         let Ok(entries) = fs::read_dir(&self.dir) else {
@@ -142,7 +168,7 @@ impl Runtime {
             .filter_map(|entry| {
                 let name = entry.file_name();
                 let name = name.to_str()?;
-                if !name.starts_with("takeover-") || !name.ends_with(".log") {
+                if !is_service_log(name) {
                     return None;
                 }
                 Some((entry.metadata().ok()?.modified().ok()?, entry.path()))
@@ -150,7 +176,7 @@ impl Runtime {
             .max();
         if let Some((_, path)) = latest {
             if let Err(e) = state.read_log(&path) {
-                state.log = format!("读取接管日志失败 · {e}");
+                state.log = format!("读取运行日志失败 · {e}");
             }
             state.log_path = Some(path);
         }
@@ -184,17 +210,17 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn start(&self) -> Result<()> {
+    pub fn start(&self, backend_kind: &str) -> Result<()> {
         let mut record = File::options()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
             .open(self.dir.join("bridge.pid"))?;
-        record.try_lock().context("正在启动接管")?;
+        record.try_lock().context("正在启动服务")?;
         let mut previous = String::new();
         record.read_to_string(&mut previous)?;
-        ensure!(self.verified_pid(&previous).is_none(), "接管服务已在运行");
+        ensure!(self.verified_pid(&previous).is_none(), "Bridge 2.0 服务已在运行");
         self.install_pending()?;
         let stop = self.dir.join("stop.request");
         if stop.exists() {
@@ -203,19 +229,19 @@ impl Runtime {
         let now: chrono::DateTime<chrono::Utc> = SystemTime::now().into();
         let log = File::create_new(
             self.dir
-                .join(format!("takeover-{}.log", now.format("%Y%m%d-%H%M%S-%3f"))),
+                .join(format!("bridge-{}.log", now.format("%Y%m%d-%H%M%S-%3f"))),
         )?;
         let pid = self
-            .command("takeover")
-            .arg("--codex")
-            .arg(&self.cli)
+            .command("run")
+            .arg("--backend-bin")
+            .arg(self.backend_exe(backend_kind))
             .arg("--wechat")
             .arg(&self.python)
             .arg(&self.listener)
             .stdout(log.try_clone()?)
             .stderr(log)
             .spawn()
-            .context("启动接管失败")?
+            .context("启动 Bridge 2.0 失败")?
             .id();
         record.rewind()?;
         record.set_len(0)?;
@@ -224,7 +250,7 @@ impl Runtime {
     }
 
     pub fn stop(&self) -> Result<()> {
-        ensure!(self.pid().is_some(), "当前目录没有运行中的接管服务");
+        ensure!(self.pid().is_some(), "当前目录没有运行中的 Bridge 2.0 服务");
         fs::write(self.dir.join("stop.request"), b"")?;
         Ok(())
     }
@@ -238,8 +264,48 @@ impl Runtime {
         Ok(report)
     }
 
-    pub fn probe(&self) -> Result<bridge::codex_client::ProbeInfo> {
-        bridge::codex_client::probe_info(&self.cli, Duration::from_secs(15))
+    pub fn trigger_virtual(&self, state_dir: &Path, virtual_id: &str) -> Result<()> {
+        ensure!(
+            self.pid().is_some(),
+            "请先在运行概览页启动 Bridge 2.0 服务，再手动触发虚拟会话"
+        );
+        scheduler::enqueue_control(
+            state_dir,
+            &ControlRequest::TriggerVirtual {
+                id: virtual_id.into(),
+                reason: "管理面板手动触发".into(),
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_session(&self, state_dir: &Path, session_id: &str) -> Result<()> {
+        ensure!(
+            self.pid().is_some(),
+            "请先启动 Bridge 2.0 服务，再重置会话"
+        );
+        scheduler::enqueue_control(
+            state_dir,
+            &ControlRequest::ResetSession {
+                id: session_id.into(),
+            },
+        )?;
+        Ok(())
+    }
+
+    pub fn reload_config(&self, state_dir: &Path) -> Result<()> {
+        if self.pid().is_some() {
+            scheduler::enqueue_control(state_dir, &ControlRequest::ReloadConfig)?;
+        }
+        Ok(())
+    }
+
+    pub fn probe(&self, backend_kind: &str) -> Result<bridge::codex_client::ProbeInfo> {
+        backend::probe(
+            backend_kind,
+            self.backend_exe(backend_kind),
+            Duration::from_secs(15),
+        )
     }
 }
 
@@ -250,7 +316,7 @@ mod tests {
     #[test]
     fn readiness_is_deduplicated_and_survives_a_long_log() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("takeover-test.log");
+        let path = dir.path().join("bridge-test.log");
         let mut log = File::create(&path)?;
         writeln!(
             log,
@@ -275,6 +341,7 @@ mod tests {
         let runtime = Runtime {
             dir: dir.path().to_owned(),
             cli: PathBuf::new(),
+            opencode_cli: None,
             python: PathBuf::new(),
             listener: PathBuf::new(),
         };
@@ -282,14 +349,14 @@ mod tests {
         let staged = dir.path().join("bridge.next.exe");
         fs::write(&installed, "old")?;
         fs::write(&staged, "new")?;
-        assert!(runtime.snapshot().update_pending);
+        assert!(runtime.snapshot(None).update_pending);
         assert_eq!(runtime.command("preflight").get_program(), staged);
         assert_eq!(fs::read_to_string(&installed)?, "old");
         runtime.install_pending()?;
         assert_eq!(fs::read_to_string(&installed)?, "new");
-        assert!(!runtime.snapshot().update_pending);
+        assert!(!runtime.snapshot(None).update_pending);
         assert_eq!(runtime.command("preflight").get_program(), installed);
-        assert_eq!(runtime.command("takeover").get_program(), installed);
+        assert_eq!(runtime.command("run").get_program(), installed);
         Ok(())
     }
 
@@ -308,7 +375,7 @@ mod tests {
             serde_json::to_vec(&serde_json::json!({"cli":exe, "python":exe, "listener":exe}))?,
         )?;
         let runtime = Runtime::load(dir.path())?;
-        assert!(runtime.snapshot().pid.is_none());
+        assert!(runtime.snapshot(None).pid.is_none());
         assert!(runtime.stop().is_err());
         assert!(!dir.path().join("stop.request").exists());
         Ok(())

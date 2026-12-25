@@ -122,7 +122,7 @@ fn relay_through_a_mock_turn_preserves_native_images_and_copied_thread() -> anyh
         $more = Receive-Method turn/steer
         if ($more.params.expectedTurnId -ne 'turn1' -or $more.params.input[0].text -ne '抄送乙') { throw 'Bad steer' }
         [Console]::WriteLine('{"id":4,"result":{"turnId":"turn1"}}')
-        [Console]::WriteLine('{"method":"item/completed","params":{"threadId":"native-A","turnId":"turn1","item":{"type":"agentMessage","phase":"final_answer","text":"完成。[[CC:乙]]照片已核对。[[/CC]]"}}}')
+        [Console]::WriteLine('{"method":"item/completed","params":{"threadId":"native-A","turnId":"turn1","item":{"type":"agentMessage","phase":"final_answer","text":"完成。<bridge:cc to=\"乙\">照片已核对。</bridge:cc>"}}}')
         [Console]::WriteLine('{"method":"turn/completed","params":{"threadId":"native-A","turn":{"id":"turn1","status":"completed"}}}')
     "#,
     );

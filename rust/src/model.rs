@@ -4,6 +4,7 @@
 //! - Contacts (`Contact`) owning exclusive `Channel`s + built-in `VirtualChannel`s.
 use crate::config::Config;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const VIRTUAL_BRIEFING: &str = "virtual:briefing";
 pub const VIRTUAL_SELF_OPS: &str = "virtual:self-ops";
@@ -158,10 +159,11 @@ impl WeComConfig {
     }
 }
 
-/// Built-in preset role instructions referenced directly via `<role.private>`,
-/// `<role.group>`, or `<role.general>` inside a session's `base_instructions`.
+/// Built-in and user-defined preset role instructions referenced directly via
+/// `<role.private>`, `<role.group>`, `<role.general>`, or `<role.<custom>>`
+/// inside a session's `base_instructions`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Roles {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub private: String,
@@ -169,17 +171,54 @@ pub struct Roles {
     pub group: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub general: String,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom: BTreeMap<String, String>,
 }
 
 impl Roles {
     pub const ENTRIES: [(&'static str, &'static str); 3] = [
-        ("公司私聊", "role.private"),
-        ("公司群聊", "role.group"),
+        ("工作私聊", "role.private"),
+        ("工作群聊", "role.group"),
         ("通用助手", "role.general"),
     ];
 
+    pub fn is_valid_slug(slug: &str) -> bool {
+        let mut bytes = slug.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        first.is_ascii_lowercase()
+            && slug.len() <= 48
+            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }
+
+    pub fn is_valid_role_key(key: &str) -> bool {
+        key.strip_prefix("role.").is_some_and(Self::is_valid_slug)
+    }
+
+    pub fn is_builtin(key: &str) -> bool {
+        matches!(
+            key,
+            "role.private" | "private" | "role.group" | "group" | "role.general" | "general"
+        )
+    }
+
+    pub fn all_entries(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Self::ENTRIES
+            .iter()
+            .map(|(title, key)| ((*title).to_owned(), (*key).to_owned()))
+            .collect();
+        for slug in self.custom.keys() {
+            out.push((slug.clone(), format!("role.{slug}")));
+        }
+        out
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.private.is_empty() && self.group.is_empty() && self.general.is_empty()
+        self.private.is_empty()
+            && self.group.is_empty()
+            && self.general.is_empty()
+            && self.custom.is_empty()
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -187,7 +226,10 @@ impl Roles {
             "role.private" | "private" => Some(&self.private),
             "role.group" | "group" => Some(&self.group),
             "role.general" | "general" => Some(&self.general),
-            _ => None,
+            _ => {
+                let slug = key.strip_prefix("role.").unwrap_or(key);
+                self.custom.get(slug).map(String::as_str)
+            }
         }
     }
 
@@ -196,8 +238,33 @@ impl Roles {
             "role.private" | "private" => Some(&mut self.private),
             "role.group" | "group" => Some(&mut self.group),
             "role.general" | "general" => Some(&mut self.general),
-            _ => None,
+            _ => {
+                let slug = key.strip_prefix("role.").unwrap_or(key);
+                self.custom.get_mut(slug)
+            }
         }
+    }
+
+    pub fn set(&mut self, key: &str, value: String) {
+        match key {
+            "role.private" | "private" => self.private = value,
+            "role.group" | "group" => self.group = value,
+            "role.general" | "general" => self.general = value,
+            _ => {
+                let slug = key.strip_prefix("role.").unwrap_or(key);
+                if Self::is_valid_slug(slug) {
+                    self.custom.insert(slug.to_owned(), value);
+                }
+            }
+        }
+    }
+
+    pub fn remove_custom(&mut self, key: &str) -> bool {
+        if Self::is_builtin(key) {
+            return false;
+        }
+        let slug = key.strip_prefix("role.").unwrap_or(key);
+        self.custom.remove(slug).is_some()
     }
 }
 
@@ -264,8 +331,8 @@ impl SessionConfig {
         let pattern = self.effective_pattern(kind);
         let mut names = Vec::new();
         for (token, label) in [
-            ("<role.private>", "公司私聊"),
-            ("<role.group>", "公司群聊"),
+            ("<role.private>", "工作私聊"),
+            ("<role.group>", "工作群聊"),
             ("<role.general>", "通用助手"),
         ] {
             if pattern.contains(token) {

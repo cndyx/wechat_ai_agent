@@ -45,6 +45,35 @@ impl State {
         self.inactive.iter().chain(&self.bindings).collect()
     }
 
+    /// Re-partition existing bindings when channels or virtual channels are toggled via hot-reload.
+    pub fn reconcile_config(&mut self, config: &Config) {
+        let mut all = BTreeMap::new();
+        all.extend(std::mem::take(&mut self.inactive));
+        all.extend(std::mem::take(&mut self.bindings));
+        for (contact, ch) in config.all_channels() {
+            if config.owns_session(contact, ch)
+                && let Some(id) = &ch.session.native_id
+            {
+                all.insert(ch.id.clone(), id.clone());
+            }
+        }
+        for vc in &config.virtual_channels {
+            if vc.session.enabled
+                && let Some(id) = &vc.session.native_id
+            {
+                all.insert(vc.id.clone(), id.clone());
+            }
+        }
+        (self.bindings, self.inactive) = all.into_iter().partition(|(id, _)| {
+            config
+                .channel(id)
+                .is_some_and(|(contact, ch)| config.owns_session(contact, ch))
+                || config
+                    .virtual_channel(id)
+                    .is_some_and(|vc| vc.session.enabled)
+        });
+    }
+
     pub fn load(config: &Config) -> Result<Self> {
         let mut state = Self::default();
         let dir = &config.state_dir;

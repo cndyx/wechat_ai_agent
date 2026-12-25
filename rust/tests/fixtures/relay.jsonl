@@ -7,7 +7,7 @@
 {"now":16,"event":"ilink","account":"demo","raw":{"from_user_id":"peer","message_id":5,"item_list":[{"type":2}]},"media":{"0":{"type":"image","path":"C:/demo/C.jpg"}}}
 {"now":17,"event":"ilink","account":"demo","raw":{"from_user_id":"peer","message_id":6,"item_list":[{"type":1,"text_item":{"text":"再核对这张，结果抄送乙。"}}]}}
 {"now":18,"event":"steered","source_id":"ilink:demo:peer","run_id":1,"status":"accepted"}
-{"now":19,"event":"completed","source_id":"ilink:demo:peer","run_id":1,"native_id":"thread-A","text":"核对完成。\n[[CC:乙]]三张照片与发货单一致。[[/CC]]"}
+{"now":19,"event":"completed","source_id":"ilink:demo:peer","run_id":1,"native_id":"thread-A","text":"核对完成。\n<bridge:cc to=\"乙\">三张照片与发货单一致。</bridge:cc>"}
 {"now":20,"event":"wechat","raw":{"username":"10001@chatroom","sender_username":"wxid_a","local_id":7,"sort_seq":7,"type":"文本","content":"已发货。","create_time":1797724800}}
 {"now":21,"event":"wechat","raw":{"username":"10001@chatroom","sender_username":"wxid_fixture_peer","local_id":8,"sort_seq":8,"type":"文本","content":"/ai 整理群内消息。"}}
 {"now":22,"event":"completed","source_id":"10001@chatroom","run_id":2,"native_id":"thread-group","text":"发货已登记。"}

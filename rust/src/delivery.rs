@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-pub const ACTIONS: &str = "[[FILE:文件的完整绝对路径]]\n[[CC:收件人姓名]]抄送内容[[/CC]]";
+pub const ACTIONS: &str =
+    "<bridge:file path=\"文件的完整绝对路径\"/>\n<bridge:cc to=\"收件人姓名\">抄送内容</bridge:cc>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,7 +45,7 @@ pub struct Plan {
 }
 
 // Keep offsets into the original UTF-8 string. Code examples must never
-// trigger a send, even when they span lines or contain literal [[/CC]].
+// trigger a send, even when they span lines or contain literal </bridge:cc>.
 fn outside_code(text: &str) -> String {
     let mut masked = String::with_capacity(text.len());
     let mut fence: Option<(&str, usize)> = None;
@@ -139,10 +140,12 @@ fn markdown_image(url: &str) -> Option<String> {
 fn parse(output: &str) -> Reply {
     static ACTIONS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&[
-            r"\[\[CC:(?:([^\]\r\n]*)\]\])?|\[\[/CC\]\]|\[\[FILE:([^\r\n]*?)\]\]",
+            r#"<bridge:cc(?:\s+to="([^"\r\n]*)")?\s*>|</bridge:cc\s*>|<bridge:file\s+path="([^"\r\n]*)"\s*/>"#,
             r#"!\[(?:\\.|[^\]\r\n])*\]\(\s*(<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))*?)\s*(?:\s+"[^"\r\n]*")?\)"#,
         ].join("|")).unwrap()
     });
+    static NO_REPLY: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^<bridge:no_reply\s*/>$").unwrap());
     let visible = outside_code(output);
     let mut reply = Reply::default();
     let mut pos = 0;
@@ -151,10 +154,11 @@ fn parse(output: &str) -> Reply {
     let mut start = 0;
     for captures in ACTIONS.captures_iter(&visible) {
         let marker = captures.get(0).unwrap();
+        let raw = marker.as_str();
         if depth == 0 {
             reply.body.push_str(&output[pos..marker.start()]);
         }
-        if !marker.as_str().starts_with("[[CC:") && marker.as_str() != "[[/CC]]" {
+        if !raw.starts_with("<bridge:cc") && !raw.starts_with("</bridge:cc") {
             if depth == 0 {
                 let path = captures
                     .get(2)
@@ -168,7 +172,7 @@ fn parse(output: &str) -> Reply {
                     reply.body.push_str(&output[marker.range()]);
                 }
             }
-        } else if marker.as_str() == "[[/CC]]" {
+        } else if raw.starts_with("</bridge:cc") {
             if depth == 0 {
                 reply.errors.push("抄送结束标记缺少开始标记".into());
             } else {
@@ -203,7 +207,7 @@ fn parse(output: &str) -> Reply {
         reply.errors.push(format!("{name} 的抄送标记未闭合"));
     }
     reply.body = reply.body.trim().into();
-    if reply.body == "[[NO_REPLY]]" {
+    if NO_REPLY.is_match(&reply.body) {
         reply.body.clear();
     }
     reply
@@ -296,8 +300,8 @@ pub fn plan(config: &Config, reply_to: &str, source_session_id: &str, output: &s
 
 /// Virtual channels have no inbound chat peer (`reply_to = ""`).
 /// Meaningful output is delivered only via CC:
-/// - Explicit `[[CC:姓名]]...[[/CC]]` blocks in model output always route to their recipients;
-/// - Otherwise, if the model produced non-empty text (not `[[NO_REPLY]]`) and this virtual
+/// - Explicit `<bridge:cc to="姓名">...</bridge:cc>` blocks in model output always route to their recipients;
+/// - Otherwise, if the model produced non-empty text (not `<bridge:no_reply/>`) and this virtual
 ///   channel has a single configured `cc_to` target, send it as a single CC to that target.
 pub fn plan_virtual(
     config: &Config,

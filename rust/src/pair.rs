@@ -92,24 +92,16 @@ fn check_response(reply: Value) -> Result<Option<Login>> {
     }
 }
 
-pub(crate) fn lock_trial(root: &Path) -> Result<File> {
+fn lock_workspace(root: &Path) -> Result<File> {
     let state = root.join("state");
-    let path = state.join("trial.lock");
     ensure!(
-        state.canonicalize()? == root.canonicalize()?.join("state") && !path.is_symlink(),
-        "试验锁必须位于独立试验目录的 state 中"
+        state.canonicalize()? == root.canonicalize()?.join("state"),
+        "运行锁必须位于当前目录的 state 中"
     );
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
-    lock.try_lock()
-        .context("试验正在运行或修改中，请先停止试验")?;
-    Ok(lock)
+    crate::runner::lock_state(&state)
 }
 
-// For an existing trial take the same lock as the listener before displaying a QR.
+// For an existing directory take the same relay.lock as Runner before displaying a QR.
 // A first scan creates no files until it is confirmed.
 struct Draft<'a> {
     root: &'a Path,
@@ -120,11 +112,11 @@ struct Draft<'a> {
 
 impl<'a> Draft<'a> {
     fn open(root: &'a Path) -> Result<Self> {
-        let path = root.join("trial.yaml");
+        let path = root.join("bridge.yaml");
         let original = if root.try_exists()? {
             ensure!(
                 path.is_file() && !path.is_symlink(),
-                "已有目录须包含独立试验的 trial.yaml"
+                "已有目录须包含 bridge.yaml"
             );
             Some(fs::read_to_string(&path)?)
         } else {
@@ -132,36 +124,26 @@ impl<'a> Draft<'a> {
         };
         let raw = match &original {
             Some(text) => Config::parse_raw(text)?,
-            None => {
-                let mut cfg = Config {
-                    state_dir: "state".into(),
-                    working_directory: "workspace".into(),
-                    backend: "codex".into(),
-                    ..Config::default()
-                };
-                cfg.roles.private =
-                    "你是 DX助理，正在进行独立的对话测试。简短回答用户的问题。".into();
-                cfg.templates.insert(
-                    "welcome".into(),
-                    "请自称 DX助理，用一句话向用户问好。".into(),
-                );
-                cfg
-            }
+            None => Config {
+                state_dir: "state".into(),
+                working_directory: "workspace".into(),
+                backend: "codex".into(),
+                ..Config::default()
+            },
         };
         let mut resolved = raw.clone();
         resolved.resolve_paths(root);
         ensure!(
-            resolved.backend == "codex"
-                && resolved.state_dir == root.join("state")
+            resolved.state_dir == root.join("state")
                 && resolved.working_directory == root.join("workspace"),
-            "只能修改独立试验目录中的 trial.yaml"
+            "只能修改当前目录中的标准 bridge.yaml（state / workspace）"
         );
         let lock = if original.is_some() {
             ensure!(
                 resolved.working_directory.canonicalize()? == root.canonicalize()?.join("workspace"),
-                "workspace 必须位于独立试验目录"
+                "workspace 必须位于当前目录"
             );
-            Some(lock_trial(root)?)
+            Some(lock_workspace(root)?)
         } else {
             None
         };
@@ -183,9 +165,9 @@ impl<'a> Draft<'a> {
         let id = format!("ilink:{account}:{}", login.ilink_user_id);
         let count = self.raw.ilink_accounts().count();
         let default = if count == 0 {
-            "测试".to_owned()
+            "联系人".to_owned()
         } else {
-            format!("测试{}", count + 1)
+            format!("联系人{}", count + 1)
         };
         let name = label.unwrap_or(&default).to_owned();
         self.raw.contacts.push(Contact {
@@ -208,17 +190,17 @@ impl<'a> Draft<'a> {
         Config::parse(&text, self.root)?;
 
         let root = self.root;
-        let path = root.join("trial.yaml");
+        let path = root.join("bridge.yaml");
         let accounts = root.join("state/ilink/accounts");
         if self.original.is_none() {
-            fs::create_dir(root).context("试验目录已存在，请重新运行 pair")?;
+            fs::create_dir(root).context("目标目录已存在，请重新运行 pair")?;
             fs::create_dir(root.join("workspace"))?;
             fs::create_dir_all(&accounts)?;
-            self._lock = Some(lock_trial(root)?);
+            self._lock = Some(lock_workspace(root)?);
         }
 
-        let temp = root.join("trial.yaml.tmp");
-        let mut file = File::create_new(&temp).context("无法新建临时试验配置")?;
+        let temp = root.join("bridge.yaml.tmp");
+        let mut file = File::create_new(&temp).context("无法新建临时配置文件")?;
         let mut created = None;
         let result = (|| -> Result<()> {
             file.write_all(text.as_bytes())?;
@@ -227,7 +209,7 @@ impl<'a> Draft<'a> {
             if let Some(login) = login {
                 ensure!(
                     accounts.canonicalize()? == root.canonicalize()?.join("state/ilink/accounts"),
-                    "iLink 登录目录必须位于试验目录"
+                    "iLink 登录目录必须位于目标目录的 state 中"
                 );
                 let dir = accounts.join(ilink::account_id(&login.ilink_bot_id));
                 fs::create_dir(&dir).context("无法新建 iLink 账号目录，不会覆盖原登录")?;
@@ -237,10 +219,10 @@ impl<'a> Draft<'a> {
             if let Some(old) = &self.original {
                 ensure!(
                     fs::read_to_string(&path)? == *old,
-                    "试验配置已被外部修改，请重新运行命令"
+                    "配置已被外部修改，请重新运行命令"
                 );
             }
-            fs::rename(&temp, &path).context("无法写入试验配置")
+            fs::rename(&temp, &path).context("无法写入配置文件")
         })();
         if result.is_err() {
             let _ = fs::remove_file(temp);
@@ -337,14 +319,14 @@ pub fn pair(root: &Path, label: Option<&str>) -> Result<()> {
     );
     let login = scan(&AtomicBool::new(false), |qr| {
         println!(
-            "请用未接入生产的独立测试微信扫码并确认。请勿使用生产微信账号。\n{}",
+            "请使用微信扫码确认 iLink 接入。\n{}",
             qr_text(qr)
         );
     })?;
     let id = draft.provision(login, label)?;
     println!(
-        "已接入试验账号 · {}\niLink 入口 ID · {id}\n尚未开始监听。",
-        root.join("trial.yaml").display()
+        "已接入 iLink 账号 · {}\niLink 入口 ID · {id}\n尚未开始监听。",
+        root.join("bridge.yaml").display()
     );
     Ok(())
 }
@@ -626,7 +608,7 @@ mod tests {
             state.join("sessions.json"),
             r#"{"backend":"codex","sessions":{}}"#,
         )?;
-        crate::trial::Trial::preflight(&config, &templates)?;
+        crate::runner::Runner::preflight(&config, Some(&templates))?;
 
         saved["cursor"] = json!("advanced");
         let bytes = serde_json::to_vec(&saved)?;
@@ -648,7 +630,8 @@ mod tests {
         assert!(refresh(login).is_err());
         assert_eq!(fs::read(dir.join("login.dpapi"))?, encrypted);
         assert_eq!(fs::read(progress)?, bytes);
-        crate::trial::Trial::preflight(&config, &templates)
+        crate::runner::Runner::preflight(&config, Some(&templates))?;
+        Ok(())
     }
 
     #[test]
@@ -668,12 +651,12 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn scan_creates_an_isolated_trial_without_starting_it() -> Result<()> {
+    fn scan_creates_an_isolated_workspace_without_starting_it() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().join("独立试验");
+        let root = dir.path().join("独立目录");
         let login = check_response(confirmed())?.unwrap();
         Draft::open(&root)?.provision(login.clone(), None)?;
-        let path = root.join("trial.yaml");
+        let path = root.join("bridge.yaml");
         let file = fs::read_to_string(&path)?;
         assert!(!file.contains(&login.bot_token));
         let cfg = Config::load(&path)?;
@@ -682,16 +665,16 @@ mod tests {
         assert!(!cfg.state_dir.join("sessions.json").exists());
         assert!(Draft::open(&root)?.provision(login, None).is_err());
         assert_eq!(file, fs::read_to_string(&path)?);
-        let _preview = crate::trial::Trial::open(&path, None)?;
+        let _preview = crate::runner::Runner::open(&path, None)?;
         Ok(())
     }
 
     #[test]
     #[cfg(windows)]
-    fn next_scan_keeps_the_first_login_cursor_and_trial_settings() -> Result<()> {
+    fn next_scan_keeps_the_first_login_cursor_and_settings() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let root = dir.path().join("trial");
-        let path = root.join("trial.yaml");
+        let root = dir.path().join("bridge-work");
+        let path = root.join("bridge.yaml");
         let mut login = check_response(confirmed())?.unwrap();
         let first = Draft::open(&root)?.provision(login.clone(), Some("甲"))?;
         let accounts = root.join("state/ilink/accounts");
@@ -709,7 +692,7 @@ mod tests {
         let cfg = Config::load(&path)?;
         assert_eq!(cfg.all_channels().count(), 2);
         assert_eq!(cfg.channel(&first).unwrap().0.name, "甲");
-        assert_eq!(cfg.channel(&second).unwrap().0.name, "测试2");
+        assert_eq!(cfg.channel(&second).unwrap().0.name, "联系人2");
         assert_eq!(cfg.wechat.group_prefix, "/custom");
         assert_eq!(fs::read(original.join("login.dpapi"))?, encrypted);
         assert_eq!(fs::read_to_string(original.join("cursor.json"))?, "{}");
@@ -730,12 +713,12 @@ mod tests {
         Ok(())
     }
 
-    fn local_trial() -> Result<tempfile::TempDir> {
+    fn local_workspace() -> Result<tempfile::TempDir> {
         let root = tempfile::tempdir()?;
         fs::create_dir(root.path().join("workspace"))?;
         fs::create_dir_all(root.path().join("state/ilink/accounts"))?;
         fs::write(
-            root.path().join("trial.yaml"),
+            root.path().join("bridge.yaml"),
             r#"state_dir: state
 working_directory: workspace
 contacts:
@@ -756,9 +739,9 @@ contacts:
 
     #[test]
     fn personal_materials_and_group_replies_use_the_selected_ilink() -> Result<()> {
-        let dir = local_trial()?;
+        let dir = local_workspace()?;
         let root = dir.path();
-        let path = root.join("trial.yaml");
+        let path = root.join("bridge.yaml");
         bind_wechat(root, "wxid_bot_mock", "wxid_a", "ilink:a:peer", Some("甲"))?;
         bind_wechat(root, "wxid_bot_mock", "123@chatroom", "ilink:b:peer", None)?;
         let cfg = Config::load(&path)?;
@@ -786,12 +769,12 @@ contacts:
     }
 
     #[test]
-    fn running_trial_and_unrelated_configuration_cannot_be_modified() -> Result<()> {
-        let dir = local_trial()?;
+    fn running_service_and_unrelated_configuration_cannot_be_modified() -> Result<()> {
+        let dir = local_workspace()?;
         let root = dir.path();
-        let path = root.join("trial.yaml");
+        let path = root.join("bridge.yaml");
         let saved = fs::read_to_string(&path)?;
-        let lock = lock_trial(root)?;
+        let lock = lock_workspace(root)?;
         assert!(Draft::open(root).is_err());
         assert!(bind_wechat(root, "wxid_bot", "wxid_a", "ilink:a:peer", None).is_err());
         assert_eq!(fs::read_to_string(&path)?, saved);
@@ -807,9 +790,9 @@ contacts:
     #[test]
     #[cfg(windows)]
     fn external_edit_while_waiting_for_confirmation_keeps_no_partial_account() -> Result<()> {
-        let dir = local_trial()?;
+        let dir = local_workspace()?;
         let root = dir.path();
-        let path = root.join("trial.yaml");
+        let path = root.join("bridge.yaml");
         let draft = Draft::open(root)?;
         let changed = format!("{}# Updated\n", fs::read_to_string(&path)?);
         fs::write(&path, &changed)?;
@@ -817,7 +800,7 @@ contacts:
         assert!(draft.provision(login, None).is_err());
         assert_eq!(fs::read_to_string(&path)?, changed);
         assert_eq!(fs::read_dir(root.join("state/ilink/accounts"))?.count(), 0);
-        assert!(!root.join("trial.yaml.tmp").exists());
+        assert!(!root.join("bridge.yaml.tmp").exists());
         Ok(())
     }
 }

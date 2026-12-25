@@ -128,6 +128,19 @@ pub(super) fn settings_card(items: Vec<View>) -> Border {
     card(StackPanel::new().children(rows)).padding(0.)
 }
 
+pub(super) fn search_add_row(search: TextBox, add: impl Into<View>) -> Grid {
+    Grid::new()
+        .columns([FILL, AUTO])
+        .column_spacing(6.)
+        .children((
+            search,
+            Border::new()
+                .grid_column(1)
+                .vertical_alignment(VerticalAlignment::Stretch)
+                .content(add.into()),
+        ))
+}
+
 pub(super) fn setting_row(info: impl Into<View>, control: impl Into<View>) -> Grid {
     Grid::new()
         .columns([FILL, AUTO])

@@ -90,11 +90,15 @@ impl Config {
         if let Some(file) = templates {
             let text = fs::read_to_string(file).context("无法读取模板文件")?;
             cfg.templates = serde_yaml_ng::from_str(&text).context("模板 YAML 格式错误")?;
-            for &(_, key) in &Roles::ENTRIES {
-                if let Some(text) = cfg.templates.remove(key)
-                    && let Some(slot) = cfg.roles.get_mut(key)
-                {
-                    *slot = text;
+            let role_keys: Vec<String> = cfg
+                .templates
+                .keys()
+                .filter(|k| Roles::is_valid_role_key(k))
+                .cloned()
+                .collect();
+            for key in role_keys {
+                if let Some(text) = cfg.templates.remove(&key) {
+                    cfg.roles.set(&key, text);
                 }
             }
         }
@@ -142,6 +146,12 @@ impl Config {
                 && !self.wechat.group_prefix.contains(char::is_whitespace),
             "群聊触发前缀不能为空或包含空白"
         );
+        for slug in self.roles.custom.keys() {
+            ensure!(
+                Roles::is_valid_slug(slug) && !Roles::is_builtin(slug),
+                "自定义角色标识须为小写字母、数字或下划线 · {slug}"
+            );
+        }
 
         let mut contact_ids = BTreeSet::new();
         let mut channel_ids = BTreeSet::new();

@@ -301,10 +301,6 @@ impl Service {
         self.config.material_sources_for(id)
     }
 
-    pub(crate) fn wechat_qr_path(&self) -> Option<String> {
-        wechat_qr_path(&self.config)
-    }
-
     fn scope(&self) -> Scope<'_> {
         Scope::new(&self.config, &self.state)
     }
@@ -466,6 +462,9 @@ impl Service {
                 self.sessions.stage_material(message, now, false);
             }
             return Ok(vec![]);
+        }
+        if !is_group && platform == Platform::ILink && command.split_whitespace().next() == Some("/bind") {
+            return self.binding_guide(&id, command != "/bind");
         }
         if route.session_id.is_empty() {
             return Ok(vec![]);

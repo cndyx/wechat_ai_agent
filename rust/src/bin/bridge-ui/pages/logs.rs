@@ -6,7 +6,7 @@ use std::{
 };
 
 const LOG_FILES: [&str; 4] = [
-    "2.0 接管日志",
+    "Bridge 2.0 运行日志",
     "relay.log",
     "relay.stderr.log",
     "relay.stdout.log",

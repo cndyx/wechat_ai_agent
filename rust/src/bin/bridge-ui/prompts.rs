@@ -124,6 +124,29 @@ impl Panel {
             .unwrap_or_default()
     }
 
+    pub(super) fn role_entries(&self) -> Vec<(String, String)> {
+        let mut entries = self
+            .config
+            .as_ref()
+            .map(|cfg| cfg.roles.all_entries())
+            .unwrap_or_else(|| {
+                Roles::ENTRIES
+                    .iter()
+                    .map(|(t, k)| ((*t).to_owned(), (*k).to_owned()))
+                    .collect()
+            });
+        if let Some(pending) = &self.pending_role
+            && !entries.iter().any(|(_, k)| k == pending)
+        {
+            let title = pending
+                .strip_prefix("role.")
+                .unwrap_or(pending)
+                .to_owned();
+            entries.push((title, pending.clone()));
+        }
+        entries
+    }
+
     pub(super) fn current_prompt(&self) -> Option<(String, String, String)> {
         let key = self.selected_id()?;
         if (1..=3).contains(&self.page) {
@@ -134,14 +157,17 @@ impl Panel {
             return Some((spec.title.clone(), spec.key.clone(), self.template_body(key)));
         }
         if self.page == 4 {
-            let &(title, role_key) = Roles::ENTRIES.iter().find(|(_, k)| *k == key)?;
+            let (title, role_key) = self
+                .role_entries()
+                .into_iter()
+                .find(|(_, k)| k == key)?;
             let body = self
                 .config
                 .as_ref()
-                .and_then(|cfg| cfg.roles.get(role_key))
+                .and_then(|cfg| cfg.roles.get(&role_key))
                 .unwrap_or_default()
                 .to_owned();
-            return Some((title.into(), role_key.into(), body));
+            return Some((title, role_key, body));
         }
         None
     }
@@ -152,7 +178,7 @@ impl Panel {
             return Catalog::global().get(&key).map(|spec| spec.body.clone());
         }
         let cfg = Config::load(&files.config).ok()?;
-        cfg.roles.get(&key).map(str::to_owned)
+        Some(cfg.roles.get(&key).unwrap_or_default().to_owned())
     }
 
     pub(super) fn prompt_live_preview(&self, key: &str, body: &str) -> String {
@@ -179,18 +205,18 @@ impl Panel {
         let term = self.search.trim().to_lowercase();
         let mut found = Vec::new();
         if self.page == 4 {
-            for &(title, key) in &Roles::ENTRIES {
+            for (title, key) in self.role_entries() {
                 let body = self
                     .config
                     .as_ref()
-                    .and_then(|cfg| cfg.roles.get(key))
+                    .and_then(|cfg| cfg.roles.get(&key))
                     .unwrap_or_default();
                 if term.is_empty()
                     || title.to_lowercase().contains(&term)
                     || key.to_lowercase().contains(&term)
                     || body.to_lowercase().contains(&term)
                 {
-                    found.push((4, key.into()));
+                    found.push((4, key));
                 }
             }
             return found;
@@ -229,12 +255,13 @@ impl Panel {
         let catalog = Catalog::global();
         let mut ids = Vec::new();
         let mut items = Vec::new();
+        let role_entries = if role { self.role_entries() } else { Vec::new() };
         for (page, key) in &visible {
             let title_text = if *page == 4 {
-                Roles::ENTRIES
+                role_entries
                     .iter()
                     .find(|(_, k)| k == key)
-                    .map(|(t, _)| (*t).to_owned())
+                    .map(|(t, _)| t.clone())
                     .unwrap_or_else(|| key.clone())
             } else {
                 catalog
@@ -260,6 +287,20 @@ impl Panel {
             .text(&self.search)
             .is_enabled(!dirty)
             .on_text_changed(ctx.callback(Action::Search));
+        let top_bar: View = if role {
+            let add = Button::new()
+                .content(SymbolIcon::new().symbol(Symbol::Add))
+                .width(32.)
+                .height(32.)
+                .padding(0.)
+                .automation_name("新增预设角色")
+                .is_enabled(self.editor.is_some() && !dirty)
+                .on_click(ctx.message(Action::AddRole))
+                .tooltip("新增自定义预设角色");
+            pages::search_add_row(search, add).into()
+        } else {
+            search.into()
+        };
         let list = ListView::new()
             .items(items)
             .selected_index(selected)
@@ -275,7 +316,7 @@ impl Panel {
             .rows([AUTO, FILL, AUTO])
             .row_spacing(8.)
             .children((
-                search,
+                top_bar,
                 list,
                 label(format!("{count} {} 项", visible.len())).grid_row(2),
             ));
@@ -309,6 +350,17 @@ impl Panel {
                     .style(ButtonStyle::Subtle)
                     .into(),
                 );
+            } else if !Roles::is_builtin(&key) {
+                actions_right.push(
+                    icon_button(
+                        Symbol::Delete,
+                        "删除预设角色",
+                        ctx,
+                        Action::DeleteRole(key.clone()),
+                    )
+                    .is_enabled(writable && !dirty)
+                    .tooltip("删除此自定义预设角色"),
+                );
             }
             let heading = Grid::new().columns([FILL, AUTO]).column_spacing(8.).children((
                 title(&entry_title).text_wrapping(TextWrapping::Wrap),
@@ -323,7 +375,7 @@ impl Panel {
             let usage = if let Some(spec) = spec {
                 spec.usage.as_str()
             } else {
-                "在「联系人与会话」的新对话基础指令词中通过 <role.private> / <role.group> / <role.general> 引用。恢复默认将取回原配置中的角色正文。"
+                "在「联系人与会话」的新对话基础指令词中通过 <role.名称> 直接引用（例如 <role.private> 或自定义角色标签）。"
             };
             let mut details: Vec<View> = vec![
                 description(format!("{usage}　·　{key}"))

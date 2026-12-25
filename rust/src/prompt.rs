@@ -29,19 +29,19 @@ fn compose_base(
     let expanded = expand_known_tokens(pattern, |key| match key {
         "bridge.protocol" => Some(protocol.as_str()),
         "session.info" => Some(info),
-        "role.private" => Some(cfg.roles.private.trim()),
-        "role.group" => Some(cfg.roles.group.trim()),
-        "role.general" => Some(cfg.roles.general.trim()),
+        k if k.starts_with("role.") => cfg.roles.get(k).map(str::trim),
         _ => None,
     });
     // Trim outer blank lines if an edge token expanded to empty, but keep explicit trailing newline
     // when the user wrote a pure custom replacement without any tokens.
-    if pattern.contains("<bridge.protocol>")
+    let uses_known = pattern.contains("<bridge.protocol>")
         || pattern.contains("<session.info>")
-        || pattern.contains("<role.private>")
-        || pattern.contains("<role.group>")
-        || pattern.contains("<role.general>")
-    {
+        || cfg
+            .roles
+            .all_entries()
+            .iter()
+            .any(|(_, k)| pattern.contains(&format!("<{k}>")));
+    if uses_known {
         Ok(expanded.trim_matches('\n').to_owned())
     } else {
         Ok(expanded)
@@ -53,9 +53,7 @@ pub fn expand_visible_prompt(cfg: &Config, session: &SessionConfig, kind: Sessio
     let pattern = session.effective_pattern(kind);
     expand_known_tokens(pattern, |key| match key {
         "bridge.protocol" | "session.info" => Some(""),
-        "role.private" => Some(cfg.roles.private.trim()),
-        "role.group" => Some(cfg.roles.group.trim()),
-        "role.general" => Some(cfg.roles.general.trim()),
+        k if k.starts_with("role.") => cfg.roles.get(k).map(str::trim),
         _ => None,
     })
     .trim_matches('\n')
@@ -253,7 +251,7 @@ fn sample_var_value(var: &str, templates: &Templates) -> Value {
         "contact.icon" => json!("👤"),
         "channel.id" => json!("ilink:demo:peer"),
         "channel.type" => json!("iLink"),
-        "channel.role" => json!("公司私聊"),
+        "channel.role" => json!("工作私聊"),
         "channel.bindings" => json!("张三"),
         "bot.name" => json!("DX助理小号"),
         "wechat_bot.name" => json!("DX助理小号"),

@@ -1,4 +1,4 @@
-"""List personal chat candidates from the active listener's contact cache."""
+"""List personal chat or group candidates from the active listener's contact cache."""
 import json
 import re
 import sqlite3
@@ -7,7 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 
-def contacts(root, account):
+def contacts(root, account, kind="person"):
     sessions = root / "sessions.json"
     cache = root / "database-cache" / "contact__contact.db"
     if not account or not sessions.is_file() or not cache.is_file():
@@ -21,6 +21,13 @@ def contacts(root, account):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         if not db.execute("SELECT 1 FROM contact WHERE username = ?", (owner,)).fetchone():
             return []
+        if kind == "group":
+            return db.execute(
+                "SELECT username, COALESCE(NULLIF(trim(remark), ''), "
+                "NULLIF(trim(nick_name), ''), username) AS name FROM contact "
+                "WHERE username LIKE '%@chatroom' "
+                "ORDER BY name COLLATE NOCASE, username"
+            ).fetchall()
         return db.execute(
             "SELECT username, COALESCE(NULLIF(trim(remark), ''), "
             "NULLIF(trim(nick_name), ''), username) AS name FROM contact "
@@ -30,4 +37,5 @@ def contacts(root, account):
 
 
 if __name__ == "__main__":
-    print(json.dumps(contacts(Path(sys.argv[1]), sys.argv[2])))
+    kind = sys.argv[3] if len(sys.argv) > 3 else "person"
+    print(json.dumps(contacts(Path(sys.argv[1]), sys.argv[2], kind)))
