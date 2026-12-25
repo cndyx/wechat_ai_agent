@@ -1,75 +1,217 @@
+//! Prompt template and role editor with clickable variable chips and live sample preview.
 use super::*;
-use bridge::{config::Config, templates};
-use std::{collections::BTreeMap, sync::LazyLock};
+use bridge::{
+    model::Roles,
+    prompt,
+    templates::{Catalog, MESSAGE_SPLIT, OMIT_EMPTY_JSON, TemplateSpec, Templates},
+};
 
-// Keep placeholders discoverable even after the editor has removed one.
-struct DefaultPrompt {
-    body: String,
-    variables: String,
+fn spec_matches(spec: &TemplateSpec, term: &str) -> bool {
+    let catalog = Catalog::global();
+    spec.title.to_lowercase().contains(term)
+        || spec.key.to_lowercase().contains(term)
+        || spec.usage.to_lowercase().contains(term)
+        || spec
+            .all_vars()
+            .chain(spec.supports_split().then_some(MESSAGE_SPLIT))
+            .any(|var| {
+                var.to_lowercase().contains(term)
+                    || catalog.var(var).is_some_and(|meta| {
+                        meta.label.to_lowercase().contains(term)
+                            || meta.desc.to_lowercase().contains(term)
+                    })
+            })
 }
 
-static DEFAULTS: LazyLock<BTreeMap<String, DefaultPrompt>> = LazyLock::new(|| {
-    let defaults: BTreeMap<String, String> =
-        serde_yaml_ng::from_str(templates::DEFAULTS).expect("内置模板格式错误");
-    let token = regex::Regex::new(r"<([a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)>").unwrap();
-    defaults
-        .into_iter()
-        .map(|(key, body)| {
-            let required = templates::required(&key);
-            let mut optional = Vec::new();
-            for field in token
-                .captures_iter(&body)
-                .map(|m| m.get(1).unwrap().as_str())
-                .chain(templates::fields(&key).iter().copied())
-            {
-                if !required.contains(&field) && !optional.contains(&field) {
-                    optional.push(field);
-                }
-            }
-            let variables = [("必填", required), ("可选", optional.as_slice())]
-                .into_iter()
-                .filter(|(_, names)| !names.is_empty())
-                .map(|(name, fields)| format!("{name}　<{}>", fields.join(">  <")))
-                .collect::<Vec<_>>()
-                .join("\n");
-            (key, DefaultPrompt { body, variables })
+fn var_chip(
+    template_key: &str,
+    var: &str,
+    required: bool,
+    present: bool,
+    writable: bool,
+    ctx: &ViewContext<Panel>,
+) -> View {
+    let catalog = Catalog::global();
+    let (label_text, desc) = match catalog.var(var) {
+        Some(meta) => (meta.label.as_str(), meta.desc.as_str()),
+        None => (var, ""),
+    };
+    let status = if required && !present {
+        "（当前正文缺少此必填变量）"
+    } else if present {
+        "（已在正文中）"
+    } else {
+        "（点击插入到正文末尾）"
+    };
+    let caption = if required && !present {
+        format!("⚠ {label_text}")
+    } else if present {
+        format!("✓ {label_text}")
+    } else {
+        format!("+ {label_text}")
+    };
+    let tip = if desc.is_empty() {
+        format!("<{var}>{status}")
+    } else {
+        format!("<{var}> · {desc}{status}")
+    };
+    let token = format!("<{var}>");
+    let key = template_key.to_owned();
+    let mut btn = Button::new()
+        .content(caption)
+        .padding(Thickness::new(8., 3., 8., 3.))
+        .style(if required && !present {
+            ButtonStyle::Accent
+        } else {
+            ButtonStyle::Subtle
         })
-        .collect()
-});
+        .is_enabled(writable)
+        .automation_name(format!("插入变量 {label_text} {token}"));
+    if writable {
+        btn = btn.on_click(ctx.message(Action::InsertVar(key, token)));
+    }
+    btn.tooltip(tip)
+}
+
+fn var_row(
+    heading: &str,
+    template_key: &str,
+    vars: &[String],
+    required: bool,
+    body: &str,
+    writable: bool,
+    ctx: &ViewContext<Panel>,
+) -> View {
+    let mut items: Vec<View> = Vec::with_capacity(vars.len() + 1);
+    items.push(
+        description(format!("{heading}："))
+            .vertical_alignment(VerticalAlignment::Center)
+            .into(),
+    );
+    for var in vars {
+        let present = body.contains(&format!("<{var}>"));
+        items.push(var_chip(
+            template_key,
+            var,
+            required,
+            present,
+            writable,
+            ctx,
+        ));
+    }
+    ScrollViewer::new()
+        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Hidden)
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.)
+                .children(items),
+        )
+        .into()
+}
 
 impl Panel {
+    pub(super) fn template_body(&self, key: &str) -> String {
+        if let Some(templates) = &self.templates
+            && let Some(body) = templates.body(key)
+        {
+            return body.to_owned();
+        }
+        Catalog::global()
+            .get(key)
+            .map(|spec| spec.body.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn current_prompt(&self) -> Option<(String, String, String)> {
+        let key = self.selected_id()?;
+        if (1..=3).contains(&self.page) {
+            let spec = Catalog::global().get(key)?;
+            if spec.group.index() + 1 != self.page {
+                return None;
+            }
+            return Some((spec.title.clone(), spec.key.clone(), self.template_body(key)));
+        }
+        if self.page == 4 {
+            let &(title, role_key) = Roles::ENTRIES.iter().find(|(_, k)| *k == key)?;
+            let body = self
+                .config
+                .as_ref()
+                .and_then(|cfg| cfg.roles.get(role_key))
+                .unwrap_or_default()
+                .to_owned();
+            return Some((title.into(), role_key.into(), body));
+        }
+        None
+    }
+
     pub(super) fn prompt_default(&self, files: &Files) -> Option<String> {
-        let key = &self.current()?.cells[1];
+        let (_, key, _) = self.current_prompt()?;
         if self.page != 4 {
-            return DEFAULTS.get(key).map(|p| p.body.clone());
+            return Catalog::global().get(&key).map(|spec| spec.body.clone());
         }
         let cfg = Config::load(&files.config).ok()?;
-        match key.as_str() {
-            "role.private" => Some(cfg.private_instructions),
-            "role.group" => Some(cfg.instructions),
-            "role.general" => Some(cfg.general_instructions),
-            _ => None,
+        cfg.roles.get(&key).map(str::to_owned)
+    }
+
+    pub(super) fn prompt_live_preview(&self, key: &str, body: &str) -> String {
+        let mut overrides = self
+            .config
+            .as_ref()
+            .map(|cfg| cfg.templates.clone())
+            .unwrap_or_default();
+        if let Some(editor) = &self.editor {
+            overrides.insert(
+                OMIT_EMPTY_JSON.into(),
+                editor.omit_empty_json().to_string(),
+            );
+        }
+        overrides.insert(key.to_owned(), body.to_owned());
+        match Templates::new(&overrides).and_then(|t| prompt::preview_sample(key, &t)) {
+            Ok(rendered) if rendered.is_empty() => "（当前样例渲染结果为空）".into(),
+            Ok(rendered) => rendered,
+            Err(err) => format!("⚠️ {err:#}"),
         }
     }
 
-    pub(super) fn prompt_matches(&self) -> Vec<(usize, usize)> {
+    pub(super) fn prompt_matches(&self) -> Vec<(usize, String)> {
         let term = self.search.trim().to_lowercase();
-        let pages = if (1..=3).contains(&self.page) && !term.is_empty() {
+        let mut found = Vec::new();
+        if self.page == 4 {
+            for &(title, key) in &Roles::ENTRIES {
+                let body = self
+                    .config
+                    .as_ref()
+                    .and_then(|cfg| cfg.roles.get(key))
+                    .unwrap_or_default();
+                if term.is_empty()
+                    || title.to_lowercase().contains(&term)
+                    || key.to_lowercase().contains(&term)
+                    || body.to_lowercase().contains(&term)
+                {
+                    found.push((4, key.into()));
+                }
+            }
+            return found;
+        }
+        if !(1..=3).contains(&self.page) {
+            return found;
+        }
+        let pages = if !term.is_empty() {
             1..=3
         } else {
             self.page..=self.page
         };
-        let mut found = vec![];
+        let catalog = Catalog::global();
         for page in pages {
-            for (index, entry) in self.data.page(page).iter().enumerate() {
+            for spec in catalog.templates.iter().filter(|s| s.group.index() + 1 == page) {
+                let body = self.template_body(&spec.key);
                 if term.is_empty()
-                    || entry.cells.iter().any(|v| v.to_lowercase().contains(&term))
-                    || entry.detail.to_lowercase().contains(&term)
-                    || DEFAULTS
-                        .get(&entry.cells[1])
-                        .is_some_and(|p| p.variables.contains(&term))
+                    || body.to_lowercase().contains(&term)
+                    || spec_matches(spec, &term)
                 {
-                    found.push((page, index));
+                    found.push((page, spec.key.clone()));
                 }
             }
         }
@@ -83,18 +225,30 @@ impl Panel {
         let visible = self.prompt_matches();
         let selected = visible
             .iter()
-            .position(|&v| v == (self.page, self.selected));
+            .position(|(p, k)| *p == self.page && k == &self.selected);
+        let catalog = Catalog::global();
         let mut ids = Vec::new();
         let mut items = Vec::new();
-        for &(page, i) in &visible {
-            let cells = &self.data.page(page)[i].cells;
-            let title = if searching && !role {
-                format!("{} · {}", PAGES[page], cells[0])
+        for (page, key) in &visible {
+            let title_text = if *page == 4 {
+                Roles::ENTRIES
+                    .iter()
+                    .find(|(_, k)| k == key)
+                    .map(|(t, _)| (*t).to_owned())
+                    .unwrap_or_else(|| key.clone())
             } else {
-                cells[0].clone()
+                catalog
+                    .get(key)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| key.clone())
             };
-            ids.push((page, cells[1].clone()));
-            items.push(DataItem::new(cells[1].clone(), &title));
+            let title = if searching && !role {
+                format!("{} · {title_text}", PAGES[*page])
+            } else {
+                title_text
+            };
+            ids.push((*page, key.clone()));
+            items.push(DataItem::new(key.clone(), &title));
         }
         let search = TextBox::new()
             .placeholder_text(if role {
@@ -125,18 +279,17 @@ impl Panel {
                 list,
                 label(format!("{count} {} 项", visible.len())).grid_row(2),
             ));
-        let focus: View = if let Some(entry) = self.current() {
-            let key = entry.cells[1].clone();
-            let body = self.draft.as_deref().unwrap_or(&entry.detail);
-            let mut heading = vec![View::from(
-                title(&entry.cells[0]).text_wrapping(TextWrapping::Wrap),
-            )];
+        let focus: View = if let Some((entry_title, key, saved_body)) = self.current_prompt() {
+            let body = self.draft.as_deref().unwrap_or(&saved_body);
+            let spec = Catalog::global().get(&key);
+            let writable = self.editor.is_some();
+
+            let mut actions_right: Vec<View> = Vec::new();
             if self.page == 2
                 && let Some(editor) = &self.editor
             {
-                heading.push(
+                actions_right.push(
                     CheckBox::new()
-                        .grid_column(1)
                         .content("全局省略空 JSON 字段".to_owned())
                         .is_checked(editor.omit_empty_json())
                         .is_enabled(!dirty)
@@ -146,57 +299,119 @@ impl Panel {
                         ),
                 );
             }
-            let usage = match key.as_str() {
-                "private_request" => "收到指令时，提交本条请求和用户预先发送的资料。",
-                "group_request" => "提交群聊中的明确请求及此前积累的群聊记录。",
-                "idle_request" => "群聊静默后，提交尚未处理的群聊记录。",
-                "base_instructions" => "来源与会话通过 <session.base_instructions> 引用此模板。",
-                "file" => "显示名来自消息卡片，路径指向本地文件。",
-                _ if role => "应用于选用此角色的会话。恢复默认将取回原配置中的角色正文。",
-                _ if self.page == 2 => "发给模型",
-                _ => "发给用户",
-            };
-            let mut details = vec![description(format!("{usage}　·　{key}"))
-                .is_text_selection_enabled(true)
-                .tooltip(if key == "private_request" {
-                    "<request.content> 只含本条请求的内容项。引用和待交资料单独传入。数组括号、逗号和 JSON 转义由程序处理。"
-                } else {
-                    "正文使用实际换行。保存前可撤销本次修改。"
-                })];
-            if let Some(default) = DEFAULTS.get(&key)
-                && !default.variables.is_empty()
-            {
-                details.push(
-                    label(&default.variables)
-                        .text_wrapping(TextWrapping::Wrap)
-                        .is_text_selection_enabled(true)
-                        .tooltip("每个必填变量须出现一次。JSON 行中的变量无需加引号。"),
+            if !role {
+                actions_right.push(
+                    action(
+                        if self.preview { "收起预览" } else { "预览样例" },
+                        ctx,
+                        Action::Preview,
+                    )
+                    .style(ButtonStyle::Subtle)
+                    .into(),
                 );
             }
+            let heading = Grid::new().columns([FILL, AUTO]).column_spacing(8.).children((
+                title(&entry_title).text_wrapping(TextWrapping::Wrap),
+                StackPanel::new()
+                    .grid_column(1)
+                    .orientation(Orientation::Horizontal)
+                    .spacing(8.)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .children(actions_right),
+            ));
+
+            let usage = if let Some(spec) = spec {
+                spec.usage.as_str()
+            } else {
+                "在「联系人与会话」的新对话基础指令词中通过 <role.private> / <role.group> / <role.general> 引用。恢复默认将取回原配置中的角色正文。"
+            };
+            let mut details: Vec<View> = vec![
+                description(format!("{usage}　·　{key}"))
+                    .is_text_selection_enabled(true)
+                    .tooltip("正文使用实际换行；JSON 行中的变量无需加引号。保存前可撤销本次修改。"),
+            ];
+            if let Some(spec) = spec {
+                if !spec.required.is_empty() {
+                    details.push(var_row(
+                        "必填",
+                        &key,
+                        &spec.required,
+                        true,
+                        body,
+                        writable,
+                        ctx,
+                    ));
+                }
+                let mut optional = spec.optional.clone();
+                if spec.supports_split() {
+                    optional.push(MESSAGE_SPLIT.into());
+                }
+                if !optional.is_empty() {
+                    details.push(var_row(
+                        "可选",
+                        &key,
+                        &optional,
+                        false,
+                        body,
+                        writable,
+                        ctx,
+                    ));
+                }
+            }
+
             let mut field = TextBox::new()
                 .accepts_return(true)
                 .text_wrapping(TextWrapping::Wrap)
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .vertical_alignment(VerticalAlignment::Stretch)
-                .automation_name(&entry.cells[0])
+                .automation_name(&entry_title)
                 .grid_row(2)
-                .is_read_only(self.editor.is_none())
+                .is_read_only(!writable)
                 .text(body);
-            if self.editor.is_some() {
-                field = field.on_text_changed(ctx.callback(move |s| Action::Edit(key.clone(), s)));
+            if writable {
+                let edit_key = key.clone();
+                field = field.on_text_changed(ctx.callback(move |s| Action::Edit(edit_key.clone(), s)));
             }
-            Grid::new()
-                .rows([AUTO, AUTO, FILL])
-                .row_spacing(8.)
-                .children((
-                    Grid::new()
-                        .columns([FILL, AUTO])
-                        .column_spacing(8.)
-                        .children(heading),
-                    StackPanel::new().grid_row(1).spacing(4.).children(details),
-                    field,
-                ))
-                .into()
+
+            if self.preview && !role {
+                let rendered = self.prompt_live_preview(&key, body);
+                let preview_box = Grid::new()
+                    .grid_row(3)
+                    .rows([AUTO, FILL])
+                    .row_spacing(4.)
+                    .children((
+                        description("实时样例预览（使用内置样例消息渲染）"),
+                        TextBox::new()
+                            .grid_row(1)
+                            .accepts_return(true)
+                            .text_wrapping(TextWrapping::Wrap)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .vertical_alignment(VerticalAlignment::Stretch)
+                            .is_read_only(true)
+                            .automation_name("样例预览")
+                            .text(rendered),
+                    ));
+                Grid::new()
+                    .rows([AUTO, AUTO, FILL, GridLength::Pixel(160.)])
+                    .row_spacing(8.)
+                    .children((
+                        heading,
+                        StackPanel::new().grid_row(1).spacing(4.).children(details),
+                        field,
+                        preview_box,
+                    ))
+                    .into()
+            } else {
+                Grid::new()
+                    .rows([AUTO, AUTO, FILL])
+                    .row_spacing(8.)
+                    .children((
+                        heading,
+                        StackPanel::new().grid_row(1).spacing(4.).children(details),
+                        field,
+                    ))
+                    .into()
+            }
         } else {
             label("没有匹配项").into()
         };
@@ -214,28 +429,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_covers_other_groups_and_omitted_optional_fields() {
+    fn search_covers_other_groups_english_vars_and_chinese_labels() {
         let mut panel = Panel {
             page: 1,
             ..Default::default()
         };
-        panel.data.groups[1].push(Row {
-            cells: vec!["私聊请求".into(), "private_request".into(), String::new()],
-            detail: "<request.content>\n<session.pending_materials>".into(),
-        });
-        assert!(panel.prompt_matches().is_empty());
-        panel.search = "REQUEST.TIME".into();
-        assert_eq!(panel.prompt_matches(), vec![(2, 0)]);
+        panel.search = "MESSAGE.TIME".into();
+        let hits = panel.prompt_matches();
+        assert!(hits.contains(&(2, "private_request".into())), "{hits:?}");
+        panel.search = "发送时间".into();
+        let hits = panel.prompt_matches();
+        assert!(hits.contains(&(2, "private_request".into())), "{hits:?}");
         panel.page = 4;
         assert!(panel.prompt_matches().is_empty());
     }
 
     #[test]
-    fn variable_guide_uses_required_fields_once() {
-        let vars = &DEFAULTS["file"].variables;
-        assert!(vars.contains("必填　<file.path>"));
-        assert_eq!(vars.matches("<file.path>").count(), 1);
-        assert!(vars.contains("可选　<file.display_name>"));
-        assert!(vars.contains("<file.name>"));
+    fn catalog_variable_metadata_has_required_and_optional_entries() {
+        let catalog = Catalog::global();
+        let file = catalog.get("file").unwrap();
+        assert_eq!(file.required, ["file.path"]);
+        assert!(file.optional.iter().any(|v| v == "file.display_name"));
+        assert!(file.optional.iter().any(|v| v == "file.name"));
+        assert_eq!(catalog.var("file.path").unwrap().label, "本地路径");
+    }
+
+    #[test]
+    fn live_preview_reflects_edits_and_reports_validation_errors() {
+        let panel = Panel::default();
+        let ok = panel.prompt_live_preview("private_reply", "【回复】<content>");
+        assert!(ok.starts_with("【回复】"), "{ok}");
+        let err = panel.prompt_live_preview("private_reply", "缺少正文");
+        assert!(err.starts_with("⚠️ "), "{err}");
     }
 }

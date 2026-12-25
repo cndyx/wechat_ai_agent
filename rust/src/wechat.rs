@@ -2,8 +2,9 @@
 //! Read on the channel worker, never on the model or UI thread.
 use crate::{
     channels::{self, Media},
-    config::{Config, SourceKind},
+    config::Config,
     message::{Message, MessageItem},
+    model::Platform,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -66,16 +67,16 @@ fn next_message(
 impl Listener {
     /// An iLink-only configuration does not need a Python interpreter.
     pub fn start(python: &Path, script: &Path, cfg: &Config) -> Result<Option<Self>> {
-        let mut selected = cfg
-            .sources
-            .iter()
-            .filter(|s| matches!(s.kind(), SourceKind::Personal | SourceKind::WeChatGroup))
-            .peekable();
-        let Some(source) = selected.peek() else {
+        let sources: Vec<_> = cfg
+            .all_channels()
+            .filter(|(_, ch)| ch.platform == Platform::WeChat)
+            .map(|(_, ch)| ch.id.clone())
+            .collect();
+        if sources.is_empty() {
             return Ok(None);
-        };
-        let account = cfg.channel(source).id.to_owned();
-        let sources: Vec<_> = selected.map(|s| s.id.clone()).collect();
+        }
+        ensure!(cfg.wechat.is_configured(), "个人微信 Bot 缺少账号目录");
+        let account = cfg.wechat.account.clone();
         let settings = json!({
             "account":account, "state_dir":std::path::absolute(&cfg.state_dir)?, "sources":sources
         });

@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use bridge::{
-    config::{Config, SourceKind},
+    config::Config,
     message::{Message, MessageItem},
+    model::Platform,
     service::{Effect, Service},
     state::State,
     wechat::Listener,
@@ -27,7 +28,9 @@ fn next(listener: &Listener) -> Result<Message> {
 fn only_ilink_does_not_start_python() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut cfg = Config::parse(include_str!("fixtures/demo.yaml"), dir.path())?;
-    cfg.sources.retain(|s| s.kind() == SourceKind::ILink);
+    for contact in &mut cfg.contacts {
+        contact.channels.retain(|ch| ch.platform == Platform::ILink);
+    }
     let missing = dir.path().join("missing");
     assert!(Listener::start(&missing, &missing, &cfg)?.is_none());
     Ok(())
@@ -38,8 +41,7 @@ fn only_ilink_does_not_start_python() -> Result<()> {
 fn python_callbacks_keep_personal_materials_separate_from_group_requests() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut cfg = Config::parse(include_str!("fixtures/demo.yaml"), dir.path())?;
-    cfg.account = "trial".into();
-    cfg.wechat_account = "wxid_fixture_host_1234".into();
+    cfg.wechat.account = "wxid_fixture_host_1234".into();
     let python = std::env::var_os("BRIDGE_TEST_PYTHON").context("BRIDGE_TEST_PYTHON")?;
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_wechat.py");
     let listener = Listener::start(Path::new(&python), &script, &cfg)?.unwrap();
@@ -129,7 +131,15 @@ fn background_worker_distinguishes_idle_and_disconnected() -> Result<()> {
 fn refresh_only_upgrades_this_batch_and_does_not_consume_new_events() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let cfg = Config::parse(
-        "account: wxid_fixture_host\npersonal_wechat_send: false\nsources:\n  - {id: wxid_refresh, label: Sample}\n",
+        r#"
+wechat:
+  account: wxid_fixture_host
+contacts:
+  - id: sample
+    name: Sample
+    channels:
+      - {id: wxid_refresh, platform: wechat}
+"#,
         dir.path(),
     )?;
     let python = std::env::var_os("BRIDGE_TEST_PYTHON").context("BRIDGE_TEST_PYTHON")?;

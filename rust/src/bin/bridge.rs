@@ -4,9 +4,11 @@ use bridge::{
     codex_client,
     config::Config,
     message::Message,
+    prompt,
     service::{Effect, Service},
     session::SteerResult,
     state::{self, State},
+    templates::Catalog,
     trial::Trial,
 };
 use serde::Deserialize;
@@ -86,7 +88,8 @@ enum Event {
         run_id: u64,
         status: String,
     },
-    Briefing {
+    Virtual {
+        id: String,
         native_id: String,
         text: String,
     },
@@ -104,7 +107,10 @@ fn replay_step(service: &mut Service, entry: Entry) -> Result<Vec<Effect>> {
             let refs = state::references(&service.config, &account)?;
             Some(channels::ilink(&account, bot, &raw, &refs, &entry.media)?)
         }
-        Event::Wechat { raw } => channels::wechat(&raw, &service.config.account, &entry.media)?,
+        Event::Wechat { raw } => {
+            let account = service.config.state_account();
+            channels::wechat(&raw, account, &entry.media)?
+        }
         Event::Wecom { raw } => channels::wecom(&raw, &entry.media)?,
         Event::Message { message } => Some(message),
         Event::Welcome { source_id } => return service.welcome(&source_id),
@@ -138,9 +144,9 @@ fn replay_step(service: &mut Service, entry: Entry) -> Result<Vec<Effect>> {
             };
             return service.steered(&source_id, run_id, result);
         }
-        Event::Briefing { native_id, text } => {
+        Event::Virtual { id, native_id, text } => {
             return Ok(vec![Effect::Deliver {
-                plan: service.briefing_plan(&native_id, &text)?,
+                plan: service.virtual_plan(&id, &native_id, &text)?,
             }]);
         }
     };
@@ -187,7 +193,7 @@ fn main() -> Result<()> {
     match rest.as_slice() {
         [] | ["--help"] | ["help"] => println!("{USAGE}"),
         ["--version"] => println!("Bridge {}", env!("CARGO_PKG_VERSION")),
-        ["defaults"] => print!("{}", bridge::templates::DEFAULTS),
+        ["defaults"] => print!("{}", Catalog::global().export_flat_yaml()),
         ["pair", dir] | ["pair", dir, _] => {
             bridge::pair::pair(Path::new(dir), rest.get(2).copied())?
         }
@@ -234,8 +240,8 @@ fn main() -> Result<()> {
             trial.start(Path::new(executable), options.last() == Some(&"--once"))?;
         }
         ["probe", executable] => {
-            let models = codex_client::probe(Path::new(executable), Duration::from_secs(15))?;
-            println!("{}", json!({"models":models}));
+            let info = codex_client::probe_info(Path::new(executable), Duration::from_secs(15))?;
+            println!("{}", serde_json::to_string(&info)?);
         }
         ["check"] | ["preview", _] | ["replay", _] => {
             let config = Config::load_with_templates(
@@ -246,21 +252,52 @@ fn main() -> Result<()> {
             let mut service = Service::new(config, state)?;
             match rest.as_slice() {
                 ["check"] => {
-                    for source in &service.config.sources {
-                        service.templates.base(&service.config, source)?;
+                    for (_, ch) in service.config.all_channels() {
+                        prompt::build_base_instructions(
+                            &service.config,
+                            &ch.id,
+                            &service.templates,
+                        )?;
                     }
+                    for vc in &service.config.virtual_channels {
+                        if vc.session.enabled {
+                            prompt::build_base_instructions(
+                                &service.config,
+                                &vc.id,
+                                &service.templates,
+                            )?;
+                        }
+                    }
+                    let count = service.config.all_channels().count()
+                        + service
+                            .config
+                            .virtual_channels
+                            .iter()
+                            .filter(|vc| vc.session.enabled)
+                            .count();
                     println!(
                         "{}",
                         json!({
-                            "backend":service.config.backend,"sources":service.config.sources.len(),
+                            "backend":service.config.backend,"sources":count,
                             "bindings":service.state.bindings.len(),"cursors":service.state.cursors.len(),
                             "templates":service.templates.len()
                         })
                     );
                 }
-                ["preview", source_id] => {
-                    let source = service.config.source(source_id).context("没有该消息入口")?;
-                    println!("{}", service.templates.base(&service.config, source)?);
+                ["preview", channel_id] => {
+                    ensure!(
+                        service.config.virtual_channel(channel_id).is_some()
+                            || service.config.channel(channel_id).is_some(),
+                        "没有该消息入口"
+                    );
+                    println!(
+                        "{}",
+                        prompt::build_base_instructions(
+                            &service.config,
+                            channel_id,
+                            &service.templates
+                        )?
+                    );
                 }
                 ["replay", trace] => replay(&mut service, trace)?,
                 _ => unreachable!(),

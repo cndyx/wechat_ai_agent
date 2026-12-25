@@ -2,6 +2,7 @@
 use crate::agents::{AgentRequest, codex};
 use crate::session::SteerResult;
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
@@ -9,6 +10,32 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RateLimitWindow {
+    #[serde(default, alias = "usedPercent")]
+    pub used_percent: f64,
+    #[serde(default, alias = "windowDurationMins")]
+    pub window_duration_mins: u64,
+    #[serde(default, alias = "resetsAt")]
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RateLimits {
+    #[serde(default)]
+    pub primary: Option<RateLimitWindow>,
+    #[serde(default)]
+    pub secondary: Option<RateLimitWindow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProbeInfo {
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limits: Option<RateLimits>,
+}
 
 pub struct CodexClient {
     child: Child,
@@ -186,10 +213,11 @@ impl CodexClient {
         &mut self,
         thread: &str,
         model: &str,
+        effort: &str,
         input: &AgentRequest,
     ) -> Result<codex::Turn> {
         let id = self.next_id();
-        let reply = self.request(&codex::turn_start(id, thread, model, input))?;
+        let reply = self.request(&codex::turn_start(id, thread, model, effort, input))?;
         let turn = codex::rpc_result(id, &reply)?["turn"]["id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -248,6 +276,17 @@ impl CodexClient {
         Ok(names)
     }
 
+    pub fn rate_limits(&mut self) -> Option<RateLimits> {
+        let id = self.next_id();
+        let response = self
+            .request(&json!({"id":id,"method":"account/rateLimits/read","params":{}}))
+            .ok()?;
+        let result = codex::rpc_result(id, &response).ok()?;
+        let limits = result.get("rateLimits").unwrap_or(result);
+        let parsed: RateLimits = serde_json::from_value(limits.clone()).ok()?;
+        (parsed.primary.is_some() || parsed.secondary.is_some()).then_some(parsed)
+    }
+
     fn stop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -262,6 +301,16 @@ impl Drop for CodexClient {
 
 pub fn probe(executable: &Path, timeout: Duration) -> Result<Vec<String>> {
     CodexClient::connect(executable, timeout)?.models()
+}
+
+pub fn probe_info(executable: &Path, timeout: Duration) -> Result<ProbeInfo> {
+    let mut client = CodexClient::connect(executable, timeout)?;
+    let models = client.models()?;
+    let rate_limits = client.rate_limits();
+    Ok(ProbeInfo {
+        models,
+        rate_limits,
+    })
 }
 
 #[test]

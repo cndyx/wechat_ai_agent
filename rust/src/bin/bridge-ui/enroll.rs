@@ -14,10 +14,10 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Clone)]
 pub(super) enum Event {
-    Add(ChannelType),
+    Add(Platform),
     Pending(usize),
     Delete,
-    Select(usize),
+    Select(String),
     Cancel,
     ILink,
     Poll,
@@ -104,6 +104,10 @@ impl Enrollment {
 }
 
 fn contact_list(python: &Path, cfg: &Config) -> Vec<(String, String)> {
+    if !cfg.wechat.is_configured() {
+        return vec![];
+    }
+    let account = cfg.wechat.account.as_str();
     Command::new(python)
         .creation_flags(CREATE_NO_WINDOW)
         .args([
@@ -114,25 +118,26 @@ fn contact_list(python: &Path, cfg: &Config) -> Vec<(String, String)> {
             include_str!("../../../python/panel_contacts.py"),
         ])
         .arg(&cfg.state_dir)
-        .arg(&cfg.account)
+        .arg(account)
         .output()
         .ok()
         .filter(|v| v.status.success())
         .and_then(|v| serde_json::from_slice::<Vec<(String, String)>>(&v.stdout).ok())
         .unwrap_or_default()
         .into_iter()
-        .filter(|(id, _)| cfg.source(id).is_none())
+        .filter(|(id, _)| cfg.channel(id).is_none())
         .collect()
 }
 
 impl Panel {
     pub(super) fn contact(&self) -> &Contact {
+        let id = self.selected_id().unwrap_or_default();
         self.settings
             .as_ref()
             .unwrap()
-            .contacts
-            .iter()
-            .find(|c| c.contains(self.selected))
+            .config
+            .channel(id)
+            .map(|(c, _)| c)
             .unwrap()
     }
 
@@ -146,22 +151,22 @@ impl Panel {
     pub(super) fn pending_for_contact(
         &self,
     ) -> impl Iterator<Item = (usize, &settings::PendingChannel)> {
-        let contact = self.contact();
+        let owner_id = self.contact().id.as_str();
         self.settings
             .as_ref()
             .unwrap()
             .pending_channels
             .iter()
             .enumerate()
-            .filter(move |(_, p)| contact.channels.iter().any(|c| c.channel_id == p.owner))
+            .filter(move |(_, p)| p.owner == owner_id)
     }
 
-    pub(super) fn stage_channel(&mut self, id: String) -> Result<()> {
+    pub(super) fn stage_channel(&mut self, channel_id: String) -> Result<()> {
         let pending = self.enrollment.pending.context("请用「＋」新增渠道")?;
-        let members = self.contact().channels.iter().map(|c| c.index).collect();
+        let contact_id = self.contact().id.clone();
         self.settings.as_mut().unwrap().channel_change = Some(ChannelChange::Add {
-            members,
-            id,
+            contact_id,
+            channel_id,
             pending,
         });
         self.enrollment.scan = None;
@@ -170,39 +175,40 @@ impl Panel {
     }
 
     pub(super) fn channel_event(&mut self, event: Event) -> Result<()> {
-        let Some(contact) = self
-            .settings
-            .as_ref()
-            .unwrap()
-            .contacts
-            .iter()
-            .find(|c| c.contains(self.selected))
-        else {
+        let current_id = self.selected_id().unwrap_or_default().to_owned();
+        let Some((contact, _)) = self.settings.as_ref().unwrap().config.channel(&current_id) else {
             return Ok(());
         };
-        if contact.is_group && !matches!(event, Event::Select(_)) {
+        if contact.is_group() && !matches!(event, Event::Select(_)) {
             return Ok(());
         }
+        let contact_id = contact.id.clone();
         self.status.clear();
         match event {
-            Event::Select(index) => {
-                if contact.contains(index) {
+            Event::Select(channel_id) => {
+                if self
+                    .settings
+                    .as_ref()
+                    .unwrap()
+                    .config
+                    .channel(&channel_id)
+                    .is_some_and(|(c, _)| c.id == contact_id)
+                {
                     self.enrollment = Default::default();
-                    self.selected = index;
+                    self.selected = channel_id;
                     self.editing_name = false;
                     self.preview = false;
                 }
             }
-            Event::Add(kind) => {
+            Event::Add(platform) => {
                 let existing = self
                     .pending_for_contact()
-                    .find(|(_, p)| p.edit.channel_type == kind)
+                    .find(|(_, p)| p.platform == platform)
                     .map(|(i, _)| i);
                 let index = if let Some(i) = existing {
                     i
                 } else {
-                    let owner = self.contact().channels[0].channel_id.clone();
-                    let target = if kind.can_merge(false) {
+                    let target = if platform.can_merge(false) {
                         self.contact()
                             .material_targets()
                             .into_iter()
@@ -214,8 +220,9 @@ impl Panel {
                     };
                     let slots = &mut self.settings.as_mut().unwrap().pending_channels;
                     slots.push(settings::PendingChannel {
-                        owner,
-                        edit: Channel::pending(kind, target, self.config.as_ref().unwrap()),
+                        owner: contact_id,
+                        platform,
+                        edit: Channel::pending(platform, target),
                     });
                     slots.len() - 1
                 };
@@ -239,7 +246,10 @@ impl Panel {
                 if let Some(index) = self.enrollment.pending {
                     settings.pending_channels.remove(index);
                 } else {
-                    settings.channel_change = Some(ChannelChange::Delete(self.selected));
+                    settings.channel_change = Some(ChannelChange::Delete {
+                        contact_id,
+                        channel_id: current_id,
+                    });
                 }
                 self.enrollment = Default::default();
                 self.preview = false;
@@ -253,10 +263,9 @@ impl Panel {
                 let cfg = self.config.as_ref().unwrap();
                 let state = cfg.state_dir.clone();
                 let registered: Vec<_> = cfg
-                    .sources
-                    .iter()
-                    .filter(|s| s.kind() == SourceKind::ILink)
-                    .map(|s| s.id.clone())
+                    .all_channels()
+                    .filter(|(_, ch)| ch.platform == Platform::ILink)
+                    .map(|(_, ch)| ch.id.clone())
                     .collect();
                 let (send, events) = mpsc::channel();
                 let cancel = Arc::new(AtomicBool::new(false));
@@ -336,16 +345,20 @@ impl Panel {
     }
 
     pub(super) fn deletion_view(&self) -> Option<View> {
-        let change = &self.settings.as_ref()?.channel_change;
-        let ChannelChange::Delete(i) = change.as_ref()? else {
+        let settings = self.settings.as_ref()?;
+        let ChannelChange::Delete { channel_id, .. } = settings.channel_change.as_ref()? else {
             return None;
         };
+        let contact = self.contact();
         Some(
             StackPanel::new()
                 .spacing(8.)
                 .children((
-                    title(format!("将删除「{}」", self.contact().channel_title(*i))),
-                    description(if self.contact().channels.len() == 1 {
+                    title(format!(
+                        "将删除「{}」",
+                        contact.channel_title(channel_id)
+                    )),
+                    description(if contact.channels.len() == 1 {
                         "这是最后一个渠道。保存后此人将从列表移除，历史会话和本地登录文件保留。"
                     } else {
                         "保存后移除此渠道，历史会话和本地登录文件保留。"

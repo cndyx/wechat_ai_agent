@@ -1,6 +1,6 @@
 use bridge::channels::{Media, ilink, ilink_reference_key, wechat, wecom};
 use bridge::message::{Message, MessageItem as Item};
-use bridge::{session::Batch, templates::Templates};
+use bridge::{prompt, session::Batch, templates::Templates};
 use serde_json::{Value, json};
 
 fn photo() -> Item {
@@ -230,13 +230,13 @@ fn materials(messages: Vec<Message>, overrides: &[(&str, &str)]) -> Value {
         materials: messages,
         ..Default::default()
     };
-    let input = t.render_batch(&batch, false).unwrap();
+    let input = prompt::build_agent_request(&batch, false, &t).unwrap();
     let row: Value = serde_json::from_str(input.prompt.lines().last().unwrap()).unwrap();
     row["用户预先发送的资料"].clone()
 }
 
 #[test]
-fn sdk_metadata_uses_custom_field_templates_and_keeps_user_data_literal() {
+fn sdk_metadata_formats_inline_and_keeps_user_data_literal() {
     let media = Media::new();
     let messages = vec![
         sdk_xml(
@@ -252,21 +252,14 @@ fn sdk_metadata_uses_custom_field_templates_and_keeps_user_data_literal() {
         sdk_xml("位置", "<msg/>", &media),
         sdk_xml("文件", "<msg>", &media),
     ];
-    let rows = materials(
-        messages,
-        &[
-            ("wechat_field", "<field.label>=<field.value>"),
-            ("wechat_location", "定位 <location.fields>"),
-            ("wechat_card", "<card.title>/<card.type> <card.fields>"),
-        ],
-    );
+    let rows = materials(messages, &[]);
     assert_eq!(
         rows,
         json!([
-            "定位 名称=园区\n地址=西门\n纬度=30.22\n经度=120.32",
-            "文档/5 说明=核对\n内容=<field.value>\n链接=https://example.invalid/?a=1&b=2",
-            "[位置读取失败：缺少位置元数据]",
-            "[文件读取失败：读取失败]",
+            {"类型": "位置", "名称": "园区", "地址": "西门", "纬度": "30.22", "经度": "120.32"},
+            {"类型": "卡片", "标题": "文档", "子类型": "5", "说明": "核对", "内容": "<field.value>", "链接": "https://example.invalid/?a=1&b=2"},
+            {"类型": "位置", "状态": "读取失败", "原因": "缺少位置元数据"},
+            {"类型": "文件", "状态": "读取失败", "原因": "读取失败"},
         ])
     );
 }
@@ -286,14 +279,12 @@ fn sdk_file_state_yields_to_a_real_path_with_the_original_card_name() {
     assert_eq!(pending.attachment_count() + missing.attachment_count(), 0);
     assert_eq!(ready.attachment_count(), 1);
     assert_eq!(
-        materials(
-            vec![pending, missing, ready],
-            &[
-                ("wechat_file_pending", "等 <file.display_name>"),
-                ("wechat_file_missing", "缺 <file.display_name>"),
-            ]
-        ),
-        json!(["等 原名.pdf", "缺 原名.pdf", "[原名.pdf|test/0.pdf]"])
+        materials(vec![pending, missing, ready], &[]),
+        json!([
+            {"类型": "文件", "名称": "原名.pdf", "状态": "等待微信下载"},
+            {"类型": "文件", "名称": "原名.pdf", "状态": "本地未下载或校验未通过"},
+            {"类型": "文件", "名称": "原名.pdf", "路径": "test/0.pdf"}
+        ])
     );
 }
 
@@ -309,22 +300,11 @@ fn sdk_record_uses_actual_nested_text_and_never_the_card_preview() {
         </datalist></recordinfo>]]></recorditem></appmsg></msg>"#,
         &Media::new(),
     );
-    let rows = materials(
-        vec![record],
-        &[
-            ("forward_header", "【<record.title>】"),
-            (
-                "forward_line",
-                "<forward.sender><forward.time> / <forward.content>",
-            ),
-            ("forward_item", "<file.type>|<file.display_name>"),
-            ("forward_summary", "记录 <record.excerpt>"),
-        ],
-    );
+    let rows = materials(vec![record], &[]);
     assert_eq!(
         rows,
         json!([
-            "记录 【工作群】\n甲 08:00 / 实际正文\n未知发送者 / [嵌套聊天记录]\n乙 / 文件|清单.pdf"
+            "合并转发：工作群\n甲 08:00：实际正文\n未知发送者：[嵌套聊天记录]\n乙：[文件：清单.pdf；正文未读取]"
         ])
     );
 }

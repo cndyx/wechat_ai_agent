@@ -13,4 +13,4 @@
 {"now":22,"event":"completed","source_id":"10001@chatroom","run_id":2,"native_id":"thread-group","text":"发货已登记。"}
 {"now":23,"event":"wecom","raw":{"body":{"from":{"userid":"operator"},"msgid":"9","chattype":"group","chatid":"ops","msgtype":"text","text":{"content":"@助理 哪天发的？"},"quote":{"text":{"content":"已发货。"}}}}}
 {"now":24,"event":"completed","source_id":"wecom:group:ops","run_id":3,"native_id":"thread-ops","text":"请查看发货单。"}
-{"now":25,"event":"briefing","native_id":"thread-brief","text":"已完成发货核对。"}
+{"now":25,"event":"virtual","id":"virtual:briefing","native_id":"thread-brief","text":"已完成发货核对。"}

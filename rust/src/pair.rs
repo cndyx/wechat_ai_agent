@@ -1,7 +1,8 @@
 //! iLink onboarding. QR and login data stay out of the config and logs.
 use crate::{
-    config::{Config, Source, SourceKind},
+    config::Config,
     ilink::{self, BASE_URL, Client, Login},
+    model::{Channel, Contact, ContactKind, Platform, SessionConfig},
 };
 use anyhow::{Context, Result, bail, ensure};
 use qrcode::{Color, QrCode, render::unicode::Dense1x2};
@@ -112,8 +113,7 @@ pub(crate) fn lock_trial(root: &Path) -> Result<File> {
 // A first scan creates no files until it is confirmed.
 struct Draft<'a> {
     root: &'a Path,
-    config: Config,
-    data: serde_yaml_ng::Value,
+    raw: Config,
     original: Option<String>,
     _lock: Option<File>,
 }
@@ -130,30 +130,35 @@ impl<'a> Draft<'a> {
         } else {
             None
         };
-        let data: serde_yaml_ng::Value = match &original {
-            Some(text) => serde_yaml_ng::from_str(text)?,
-            None => serde_yaml_ng::to_value(json!({
-                "account":"trial",
-                "personal_wechat_send":false,
-                "backend":"codex",
-                "state_dir":"state",
-                "working_directory":"workspace",
-                "private_instructions":"你是 DX助理，正在进行独立的对话测试。简短回答用户的问题。",
-                "added_prompts":{"welcome":"请自称 DX助理，用一句话向用户问好。"},
-                "sources":[]
-            }))?,
+        let raw = match &original {
+            Some(text) => Config::parse_raw(text)?,
+            None => {
+                let mut cfg = Config {
+                    state_dir: "state".into(),
+                    working_directory: "workspace".into(),
+                    backend: "codex".into(),
+                    ..Config::default()
+                };
+                cfg.roles.private =
+                    "你是 DX助理，正在进行独立的对话测试。简短回答用户的问题。".into();
+                cfg.templates.insert(
+                    "welcome".into(),
+                    "请自称 DX助理，用一句话向用户问好。".into(),
+                );
+                cfg
+            }
         };
-        let config = Config::parse(&serde_yaml_ng::to_string(&data)?, root)?;
+        let mut resolved = raw.clone();
+        resolved.resolve_paths(root);
         ensure!(
-            config.account == "trial"
-                && config.backend == "codex"
-                && config.state_dir == root.join("state")
-                && config.working_directory == root.join("workspace"),
+            resolved.backend == "codex"
+                && resolved.state_dir == root.join("state")
+                && resolved.working_directory == root.join("workspace"),
             "只能修改独立试验目录中的 trial.yaml"
         );
         let lock = if original.is_some() {
             ensure!(
-                config.working_directory.canonicalize()? == root.canonicalize()?.join("workspace"),
+                resolved.working_directory.canonicalize()? == root.canonicalize()?.join("workspace"),
                 "workspace 必须位于独立试验目录"
             );
             Some(lock_trial(root)?)
@@ -162,47 +167,44 @@ impl<'a> Draft<'a> {
         };
         Ok(Self {
             root,
-            config,
-            data,
+            raw,
             original,
             _lock: lock,
         })
     }
 
-    fn provision(self, login: Login, label: Option<&str>) -> Result<String> {
+    fn provision(mut self, login: Login, label: Option<&str>) -> Result<String> {
         login.validate_remote()?;
         let account = ilink::account_id(&login.ilink_bot_id);
         ensure!(
-            !self
-                .config
-                .sources
-                .iter()
-                .any(|s| s.ilink_account == account),
+            !self.raw.has_ilink_account(&account),
             "该 iLink 账号已接入，不会覆盖原登录"
         );
         let id = format!("ilink:{account}:{}", login.ilink_user_id);
-        let count = self
-            .config
-            .sources
-            .iter()
-            .filter(|s| s.kind() == SourceKind::ILink)
-            .count();
+        let count = self.raw.ilink_accounts().count();
         let default = if count == 0 {
-            "测试 iLink".to_owned()
+            "测试".to_owned()
         } else {
-            format!("测试{} iLink", count + 1)
+            format!("测试{}", count + 1)
         };
-        let source = json!({"id":id, "ilink_account":account, "label":label.unwrap_or(&default)});
-        self.append(source, Some(&login))?;
+        let name = label.unwrap_or(&default).to_owned();
+        self.raw.contacts.push(Contact {
+            id: format!("person-{account}"),
+            name,
+            kind: ContactKind::Person,
+            channels: vec![Channel {
+                id: id.clone(),
+                platform: Platform::ILink,
+                ..Channel::default()
+            }],
+        });
+        self.commit(Some(&login))?;
         Ok(id)
     }
 
-    fn append(mut self, source: Value, login: Option<&Login>) -> Result<()> {
-        self.data["sources"]
-            .as_sequence_mut()
-            .context("试验配置缺少来源列表")?
-            .push(serde_yaml_ng::to_value(&source)?);
-        let text = serde_yaml_ng::to_string(&self.data)?;
+    fn commit(mut self, login: Option<&Login>) -> Result<()> {
+        self.raw.prepare_and_validate()?;
+        let text = serde_yaml_ng::to_string(&self.raw)?;
         Config::parse(&text, self.root)?;
 
         let root = self.root;
@@ -261,36 +263,64 @@ pub fn bind_wechat(
     label: Option<&str>,
 ) -> Result<()> {
     let mut draft = Draft::open(root)?;
-    ensure!(
-        draft
-            .config
-            .source(ilink_id)
-            .is_some_and(|s| s.kind() == SourceKind::ILink),
-        "请指定已接入的完整 iLink 入口 ID"
-    );
+    let owner_contact_id = draft
+        .raw
+        .channel(ilink_id)
+        .filter(|(_, ch)| ch.platform == Platform::ILink)
+        .map(|(c, _)| c.id.clone())
+        .context("请指定已接入的完整 iLink 入口 ID")?;
     ensure!(
         !wechat_account.trim().is_empty()
             && Path::new(wechat_account).file_name() == Some(wechat_account.as_ref()),
         "请提供微信小号的账号目录名"
     );
+    if draft.raw.wechat.is_configured() {
+        ensure!(
+            draft.raw.wechat.account == wechat_account,
+            "当前试验已使用另一个微信小号"
+        );
+    } else {
+        draft.raw.wechat.account = wechat_account.into();
+    }
     ensure!(
-        draft.config.wechat_account.is_empty() || draft.config.wechat_account == wechat_account,
-        "当前试验已使用另一个微信小号"
+        !source_id.is_empty() && !source_id.contains(':'),
+        "请指定个人微信私聊 ID 或群聊 ID"
     );
-    let source = Source {
-        id: source_id.into(),
-        ..Default::default()
-    };
-    let target = match source.kind() {
-        SourceKind::Personal => "materials_to",
-        SourceKind::WeChatGroup => "reply_to",
-        _ => bail!("请指定个人微信私聊 ID 或群聊 ID"),
-    };
-    draft.data["wechat_account"] = wechat_account.into();
-    draft.append(
-        json!({"id":source_id, "label":label.unwrap_or(source_id), (target):ilink_id}),
-        None,
-    )
+    if source_id.ends_with("@chatroom") {
+        draft.raw.contacts.push(Contact {
+            id: format!("group-{}", ilink::account_id(source_id)),
+            name: label.unwrap_or(source_id).into(),
+            kind: ContactKind::Group,
+            channels: vec![Channel {
+                id: source_id.into(),
+                platform: Platform::WeChat,
+                reply_to: ilink_id.into(),
+                notifications: false,
+                ..Channel::default()
+            }],
+        });
+    } else {
+        let contact = draft
+            .raw
+            .contact_mut(&owner_contact_id)
+            .context("找不到目标联系人")?;
+        if let Some(name) = label {
+            contact.name = name.into();
+        }
+        contact.channels.push(Channel {
+            id: source_id.into(),
+            platform: Platform::WeChat,
+            session: SessionConfig {
+                enabled: false,
+                ..SessionConfig::default()
+            },
+            merge_enabled: true,
+            merge_into: ilink_id.into(),
+            notifications: false,
+            ..Channel::default()
+        });
+    }
+    draft.commit(None)
 }
 
 pub fn pair(root: &Path, label: Option<&str>) -> Result<()> {
@@ -578,20 +608,23 @@ mod tests {
         let progress = dir.join("cursor.json");
         let mut saved: Value = serde_json::from_slice(&fs::read(&progress)?)?;
         assert_eq!(saved["cursor"], "first");
-        let config = root.path().join("bridge2.yaml");
+        let config = root.path().join("bridge.yaml");
         let templates = root.path().join("templates.yaml");
         fs::write(
             &config,
             serde_yaml_ng::to_string(&json!({
-                "account":"wxid_mock", "state_dir":"state", "working_directory":".",
-                "personal_wechat_send":false, "backend":"codex",
-                "sources":[{"id":id, "ilink_account":account, "label":"测试 iLink"}]
+                "state_dir":"state", "working_directory":".",
+                "backend":"codex",
+                "contacts": [{
+                    "id": "person-test", "name": "测试", "kind": "person",
+                    "channels": [{ "id": id, "platform": "ilink" }]
+                }]
             }))?,
         )?;
-        fs::write(&templates, crate::templates::DEFAULTS)?;
+        fs::write(&templates, crate::templates::Catalog::global().export_flat_yaml())?;
         fs::write(
             state.join("sessions.json"),
-            r#"{"account":"wxid_mock","backend":"codex","sessions":{}}"#,
+            r#"{"backend":"codex","sessions":{}}"#,
         )?;
         crate::trial::Trial::preflight(&config, &templates)?;
 
@@ -644,7 +677,7 @@ mod tests {
         let file = fs::read_to_string(&path)?;
         assert!(!file.contains(&login.bot_token));
         let cfg = Config::load(&path)?;
-        assert_eq!(cfg.sources.len(), 1);
+        assert_eq!(cfg.all_channels().count(), 1);
         assert!(cfg.working_directory.is_dir());
         assert!(!cfg.state_dir.join("sessions.json").exists());
         assert!(Draft::open(&root)?.provision(login, None).is_err());
@@ -660,24 +693,24 @@ mod tests {
         let root = dir.path().join("trial");
         let path = root.join("trial.yaml");
         let mut login = check_response(confirmed())?.unwrap();
-        let first = Draft::open(&root)?.provision(login.clone(), Some("甲 iLink"))?;
+        let first = Draft::open(&root)?.provision(login.clone(), Some("甲"))?;
         let accounts = root.join("state/ilink/accounts");
         let original = accounts.join(ilink::account_id(&login.ilink_bot_id));
         let encrypted = fs::read(original.join("login.dpapi"))?;
         fs::write(original.join("cursor.json"), "{}")?;
-        let mut yaml = fs::read_to_string(&path)?;
-        yaml.push_str("group_prefix: /custom\n");
-        fs::write(&path, yaml)?;
+        let mut cfg = Config::parse_raw(&fs::read_to_string(&path)?)?;
+        cfg.wechat.group_prefix = "/custom".into();
+        fs::write(&path, serde_yaml_ng::to_string(&cfg)?)?;
 
         login.ilink_bot_id = "second-test-bot".into();
         login.ilink_user_id = "second-test-peer".into();
         let second = Draft::open(&root)?.provision(login.clone(), None)?;
         assert_ne!(first, second);
         let cfg = Config::load(&path)?;
-        assert_eq!(cfg.sources.len(), 2);
-        assert_eq!(cfg.source(&first).unwrap().label, "甲 iLink");
-        assert_eq!(cfg.source(&second).unwrap().label, "测试2 iLink");
-        assert_eq!(cfg.group_prefix, "/custom");
+        assert_eq!(cfg.all_channels().count(), 2);
+        assert_eq!(cfg.channel(&first).unwrap().0.name, "甲");
+        assert_eq!(cfg.channel(&second).unwrap().0.name, "测试2");
+        assert_eq!(cfg.wechat.group_prefix, "/custom");
         assert_eq!(fs::read(original.join("login.dpapi"))?, encrypted);
         assert_eq!(fs::read_to_string(original.join("cursor.json"))?, "{}");
         let second_dir = accounts.join(ilink::account_id(&login.ilink_bot_id));
@@ -703,13 +736,19 @@ mod tests {
         fs::create_dir_all(root.path().join("state/ilink/accounts"))?;
         fs::write(
             root.path().join("trial.yaml"),
-            r#"account: trial
-state_dir: state
+            r#"state_dir: state
 working_directory: workspace
-personal_wechat_send: false
-sources:
-  - {id: "ilink:a:peer", ilink_account: a, label: 甲}
-  - {id: "ilink:b:peer", ilink_account: b, label: 乙}
+contacts:
+  - id: person-a
+    name: 甲
+    kind: person
+    channels:
+      - { id: "ilink:a:peer", platform: ilink }
+  - id: person-b
+    name: 乙
+    kind: person
+    channels:
+      - { id: "ilink:b:peer", platform: ilink }
 "#,
         )?;
         Ok(root)
@@ -717,25 +756,20 @@ sources:
 
     #[test]
     fn personal_materials_and_group_replies_use_the_selected_ilink() -> Result<()> {
-        use crate::routing::resolve;
         let dir = local_trial()?;
         let root = dir.path();
         let path = root.join("trial.yaml");
         bind_wechat(root, "wxid_bot_mock", "wxid_a", "ilink:a:peer", Some("甲"))?;
         bind_wechat(root, "wxid_bot_mock", "123@chatroom", "ilink:b:peer", None)?;
         let cfg = Config::load(&path)?;
-        assert_eq!(cfg.account, "trial");
-        assert_eq!(cfg.wechat_account, "wxid_bot_mock");
-        assert_eq!(cfg.sources.len(), 4);
-        assert_eq!(
-            cfg.channel(cfg.source("wxid_a").unwrap()).id,
-            "wxid_bot_mock"
-        );
-        let personal = resolve(&cfg, "wxid_a", "wxid_a", false)?;
-        assert_eq!(personal.source_id, "ilink:a:peer");
+        assert_eq!(cfg.wechat.account, "wxid_bot_mock");
+        assert_eq!(cfg.all_channels().count(), 4);
+        assert_eq!(cfg.channel("wxid_a").unwrap().1.platform, Platform::WeChat);
+        let personal = cfg.route("wxid_a", "wxid_a", false)?;
+        assert_eq!(personal.session_id, "ilink:a:peer");
         assert_eq!(personal.reply_to, "");
-        let group = resolve(&cfg, "123@chatroom", "wxid_a", true)?;
-        assert_eq!(group.source_id, "123@chatroom");
+        let group = cfg.route("123@chatroom", "wxid_a", true)?;
+        assert_eq!(group.session_id, "123@chatroom");
         assert_eq!(group.reply_to, "ilink:b:peer");
         let saved = fs::read_to_string(&path)?;
         for (account, id, target) in [
@@ -763,7 +797,7 @@ sources:
         assert_eq!(fs::read_to_string(&path)?, saved);
         drop(lock);
         assert!(Draft::open(root).is_ok());
-        let other = saved.replace("account: trial", "account: unrelated");
+        let other = saved.replace("state_dir: state", "state_dir: ../other");
         fs::write(&path, &other)?;
         assert!(Draft::open(root).is_err());
         assert_eq!(fs::read_to_string(&path)?, other);

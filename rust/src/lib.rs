@@ -1,5 +1,4 @@
 pub mod agents;
-pub mod briefing;
 pub mod channels;
 pub mod codex_client;
 pub mod config;
@@ -7,9 +6,9 @@ pub mod delivery;
 pub mod editor;
 pub mod ilink;
 pub mod message;
+pub mod model;
 pub mod pair;
-pub mod panel_data;
-pub mod routing;
+pub mod prompt;
 pub mod service;
 pub mod session;
 pub mod state;

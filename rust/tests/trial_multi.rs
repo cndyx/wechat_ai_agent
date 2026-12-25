@@ -102,26 +102,31 @@ impl Peer {
 
 fn provision(root: &Path, peers: [&Peer; 2]) -> Result<PathBuf> {
     fs::create_dir(root.join("workspace"))?;
-    let mut sources = vec![];
+    let mut contacts = vec![];
     for peer in peers {
         save_login(
             &root.join("state/ilink/accounts").join(&peer.account),
             &peer.login,
         )?;
-        sources.push(json!({"id":peer.id(),"label":peer.tag,"ilink_account":peer.account}));
+        contacts.push(json!({
+            "id": format!("person-{}", peer.tag),
+            "name": peer.tag,
+            "kind": "person",
+            "channels": [{"id": peer.id(), "platform": "ilink"}]
+        }));
     }
     let path = root.join("trial.yaml");
     fs::write(
         &path,
         serde_yaml_ng::to_string(&json!({
-            "account":"trial", "state_dir":"state", "working_directory":"workspace",
-            "personal_wechat_send":false, "sources":sources
+            "state_dir":"state", "working_directory":"workspace",
+            "contacts":contacts
         }))?,
     )?;
     Ok(path)
 }
 
-// No listener, Codex process or HTTP requests. Use the same on-disk layout as 1.x.
+// No listener, Codex process or HTTP requests.
 fn provision_live(root: &Path) -> Result<(PathBuf, PathBuf)> {
     let [a, b] = ["a", "b"].map(|tag| {
         Peer::with_server(
@@ -133,13 +138,16 @@ fn provision_live(root: &Path) -> Result<(PathBuf, PathBuf)> {
         )
     });
     let trial = provision(root, [&a, &b])?;
-    let mut config: Value = serde_yaml_ng::from_str(&fs::read_to_string(trial)?)?;
-    config["account"] = json!("wxid_mock");
-    config["daily_briefing"] = json!({"recipients":[a.id()]});
+    let mut config: Config = Config::parse_raw(&fs::read_to_string(trial)?)?;
+    config.wechat.account = "wxid_mock".into();
+    config
+        .virtual_channel_mut(bridge::model::VIRTUAL_BRIEFING)
+        .unwrap()
+        .cc_to = a.id();
     let path = root.join("config.wecom.yaml");
     fs::write(&path, serde_yaml_ng::to_string(&config)?)?;
     let templates = root.join("templates.yaml");
-    fs::write(&templates, bridge::templates::DEFAULTS)?;
+    fs::write(&templates, bridge::templates::Catalog::global().export_flat_yaml())?;
     let mut sessions = json!({"account":"wxid_mock","backend":"codex","sessions":{}});
     for peer in [&a, &b] {
         sessions["sessions"][peer.id()] = json!(format!("thread-{}", peer.tag));
@@ -224,17 +232,63 @@ fn takeover_allows_removed_and_inactive_bindings_and_skips_unbound_wechat() -> R
     saved["sessions"]["wecom:group:ops"] = json!("thread-ops");
     let bytes = serde_json::to_vec(&saved)?;
     fs::write(&sessions, &bytes)?;
-    let mut cfg: Value = serde_yaml_ng::from_str(&fs::read_to_string(&path)?)?;
-    cfg["sources"][0]["codex_enabled"] = json!(false);
-    cfg["sources"].as_array_mut().unwrap().push(json!({
-        "id":"wxid_unbound","label":"待绑定","codex_enabled":true
-    }));
-    cfg["group_reply_to"] = json!("wecom:group:ops");
-    for id in ["123@chatroom", "wecom:operator", "wecom:group:ops"] {
-        cfg["sources"].as_array_mut().unwrap().push(json!({
-            "id":id,"label":id,"codex_enabled":false
-        }));
-    }
+    let mut cfg = Config::parse_raw(&fs::read_to_string(&path)?)?;
+    cfg.contacts[0].channels[0].session.enabled = false;
+    cfg.contacts.push(bridge::model::Contact {
+        id: "person-unbound".into(),
+        name: "待绑定".into(),
+        kind: bridge::model::ContactKind::Person,
+        channels: vec![bridge::model::Channel {
+            id: "wxid_unbound".into(),
+            platform: bridge::model::Platform::WeChat,
+            notifications: false,
+            ..Default::default()
+        }],
+    });
+    cfg.wechat.group_reply_to = "wecom:group:ops".into();
+    cfg.contacts.push(bridge::model::Contact {
+        id: "group-wx".into(),
+        name: "123@chatroom".into(),
+        kind: bridge::model::ContactKind::Group,
+        channels: vec![bridge::model::Channel {
+            id: "123@chatroom".into(),
+            platform: bridge::model::Platform::WeChat,
+            session: bridge::model::SessionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            notifications: false,
+            ..Default::default()
+        }],
+    });
+    cfg.contacts.push(bridge::model::Contact {
+        id: "person-wecom".into(),
+        name: "wecom:operator".into(),
+        kind: bridge::model::ContactKind::Person,
+        channels: vec![bridge::model::Channel {
+            id: "wecom:operator".into(),
+            platform: bridge::model::Platform::WeCom,
+            session: bridge::model::SessionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+    });
+    cfg.contacts.push(bridge::model::Contact {
+        id: "group-wecom".into(),
+        name: "wecom:group:ops".into(),
+        kind: bridge::model::ContactKind::Group,
+        channels: vec![bridge::model::Channel {
+            id: "wecom:group:ops".into(),
+            platform: bridge::model::Platform::WeCom,
+            session: bridge::model::SessionConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+    });
     fs::write(&path, serde_yaml_ng::to_string(&cfg)?)?;
     Trial::preflight(&path, &templates)?;
     fs::File::create(dir.path().join("state/relay.lock"))?;
@@ -246,8 +300,10 @@ fn takeover_allows_removed_and_inactive_bindings_and_skips_unbound_wechat() -> R
     assert_eq!(state.bindings.len(), 1);
     assert_eq!(state.bindings.values().next().unwrap(), "thread-b");
     let mut restored = Config::load(&path)?;
-    for source in &mut restored.sources {
-        source.codex_enabled = None;
+    for contact in &mut restored.contacts {
+        for ch in &mut contact.channels {
+            ch.session.enabled = true;
+        }
     }
     let state = State::load(&restored)?;
     assert_eq!(state.bindings["123@chatroom"], "thread-group");
@@ -264,7 +320,7 @@ fn takeover_requires_the_saved_cursor_of_each_login() -> Result<()> {
     let cursor = cfg
         .state_dir
         .join("ilink/accounts")
-        .join(&cfg.sources[1].ilink_account)
+        .join(cfg.contacts[1].channels[0].ilink_account().unwrap())
         .join("cursor.json");
     let mut data: Value = serde_json::from_slice(&fs::read(&cursor)?)?;
     data["bot_id"] = json!("mock-bot-a");
@@ -367,7 +423,7 @@ fn same_name_and_message_id_keep_each_accounts_attachment_and_reply_context() ->
             $lines = $turn.input[0].text.Split([char]10)
             $items = ($lines[-1] | ConvertFrom-Json).用户预先发送的资料
             if ($items.Count -ne 1) { throw 'unexpected batch' }
-            $jobs += @{thread=$thread; tag=$lines[0]; path=$items[0].Split('|')[1].TrimEnd(']')}
+            $jobs += @{thread=$thread; tag=$lines[0]; path=$items[0].路径}
         }
         foreach ($job in $jobs[1],$jobs[0]) {
             if ([IO.File]::ReadAllText($job.path) -ne $job.tag) { throw 'wrong file' }

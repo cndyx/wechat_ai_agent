@@ -1,0 +1,549 @@
+# Bridge 2.0 内置模板元数据与默认正文（单一真相源）
+# 外部用户覆盖文件 templates.yaml 使用扁平 key: body 格式，可通过 `bridge defaults` 生成。
+
+vars:
+  content:
+    label: 正文内容
+    desc: 回复、进度、抄送、简报或提示词的主体文本
+  reason:
+    label: 失败原因
+    desc: 抄送或处理失败的脱敏说明
+  recipient:
+    label: 收件人
+    desc: 抄送或简报目标联系人名称
+
+  contact.name:
+    label: 联系人/群名
+    desc: 私聊联系人、群聊或虚拟会话的显示名称
+  contact.icon:
+    label: 会话图标
+    desc: 按会话类型自动匹配的图标（私聊 👤 / 群聊 👥 / 每日简报 📊 / 自我运维 🛠️ / 虚拟会话 🤖）
+
+  channel.id:
+    label: 聊天入口 ID
+    desc: 唯一标识具体聊天入口（如 ilink:bot:对端、群 ID）
+  channel.type:
+    label: 渠道类型
+    desc: 接入平台名称（iLink / 个人微信 / 企业微信）
+  channel.role:
+    label: 当前角色
+    desc: 该聊天入口当前生效的角色摘要
+  channel.bindings:
+    label: 已绑定微信
+    desc: 当前 iLink 入口已绑定的个人微信资料入口名称列表
+
+  bot.name:
+    label: 共享机器人名称
+    desc: 当前渠道所属共享 Bot 的名称（个微Bot / 企微Bot 有值，一对一 iLink 为空）
+
+  wechat_bot.name:
+    label: 个微 Bot 名称
+    desc: 用于接收转发资料的个人微信小号昵称
+  wechat_bot.qr:
+    label: 个微 Bot 二维码
+    desc: 个人微信小号名片二维码图片（在所在位置自动作为图片发送，未配置时忽略）
+
+  session.id:
+    label: 会话 ID
+    desc: 模型后端的实际会话标识（如 Codex thread ID）
+  session.backend:
+    label: 模型后端
+    desc: 当前使用的模型后端名称（Codex / OpenCode）
+  session.info:
+    label: 会话信息
+    desc: 由 private_info 或 group_info 渲染的会话元数据
+  session.materials:
+    label: 待交资料
+    desc: 本轮随指令一起提交的暂存附件与个微转入资料列表
+  session.messages:
+    label: 群聊队列
+    desc: 本轮尚未处理的群聊背景消息列表
+  session.attachments:
+    label: 附件数量
+    desc: 当前暂存待提交的图片和文件总数
+
+  message.content:
+    label: 消息正文
+    desc: 本条消息的文字、语音转写及附件项
+  message.sender:
+    label: 发言人
+    desc: 消息发送者显示名（未匹配时显示原始 ID）
+  message.time:
+    label: 发送时间
+    desc: 消息发送时间（东八区 YYYY-MM-DD HH:MM:SS）
+  message.quote:
+    label: 引用内容
+    desc: 本条消息引用的原文（无引用时为 null）
+  message.channel_id:
+    label: 消息入口 ID
+    desc: 该条消息实际进入的聊天入口 ID
+  message.split:
+    label: 消息分节符
+    desc: 放在两段内容之间，将前后内容拆分为两条独立消息依次发送（可多次使用）
+
+  quote.session_id:
+    label: 引用源会话 ID
+    desc: 已验证抄送记录对应的原始模型会话 ID
+  quote.source:
+    label: 抄送溯源提示
+    desc: 当引用命中抄送记录时由 cc_source 展开的溯源行
+
+  group.explicit:
+    label: 群明确请求提示
+    desc: 群聊显式触发时由 group_explicit 展开的回答提示
+
+  item.text:
+    label: 文本内容
+    desc: 语音转写文本
+  item.type:
+    label: 内容类型
+    desc: 不可用媒体类型
+  item.reason:
+    label: 未读取原因
+    desc: 媒体或附件未能读取的具体原因
+
+  file.display_name:
+    label: 原始文件名
+    desc: 消息卡片中的显示文件名
+  file.name:
+    label: 本地文件名
+    desc: 保存在本地磁盘上的文件名
+  file.path:
+    label: 本地路径
+    desc: 文件在本地磁盘上的完整绝对路径
+
+  image.index:
+    label: 图片序号
+    desc: 与本轮原生图片输入顺序一致的 1 起编号
+  image.path:
+    label: 图片路径
+    desc: 本地图片的完整绝对路径
+  image.quality:
+    label: 图片清晰度
+    desc: 图片画质标识（如原图、普通图、缩略图）
+
+  run.id:
+    label: 任务编号
+    desc: 当前会话的递增执行轮次号
+  role.private:
+    label: 公司私聊角色
+    desc: 引用「消息与提示词 › 预设角色」中的公司私聊角色正文
+  role.group:
+    label: 公司群聊角色
+    desc: 引用「消息与提示词 › 预设角色」中的公司群聊角色正文
+  role.general:
+    label: 通用助手角色
+    desc: 引用「消息与提示词 › 预设角色」中的通用助手角色正文
+  bridge.protocol:
+    label: 公共协议
+    desc: 由 protocol 模板渲染的 Bridge 交互协议
+  bridge.actions:
+    label: 可用输出标记
+    desc: Bridge 支持的模型回传文件与抄送标记语法
+
+templates:
+  # ── 用户消息 (11) ─────────────────────────────────────────
+  - key: usage_ilink
+    group: conversation
+    title: iLink · 使用提示 · 微信未绑定
+    usage: 首次问候或重置后，发给尚未绑定个微私聊的 iLink 用户
+    optional: [wechat_bot.name]
+    body: |-
+      【📌使用提示】
+      ━━━━━━━━━━
+      💬 直接打字或发语音提问、下指令
+      📎 批量发图/文件：先连续发送，再发文字或语音一起处理
+
+      【📥转发微信资料】
+      发送 /bind 绑定个人微信小号，之后把资料转发给 👤<wechat_bot.name>，再回这里提问。
+
+      【⚡常用指令】
+      /new 新建对话
+      /bind 绑定个人微信
+      /status 会话状态
+      /help 全部指令
+
+  - key: usage_ilink_bound
+    group: conversation
+    title: iLink · 使用提示 · 微信已绑定
+    usage: 首次问候或重置后，发给已绑定个微私聊的 iLink 用户
+    optional: [wechat_bot.name]
+    body: |-
+      【📌使用提示】
+      ━━━━━━━━━━
+      💬 直接打字或发语音提问、下指令
+      📎 批量发图/文件：先连续发送，再发文字或语音一起处理
+
+      【📥转发微信资料】
+      把资料转发给 👤<wechat_bot.name>，回这里提问即可。
+      注：合并转发中的文件暂不支持读取。
+
+      【⚡常用指令】
+      /new 新建对话
+      /clear 清空暂存资料
+      /status 会话状态
+      /help 全部指令
+
+  - key: usage_wecom
+    group: conversation
+    title: 企微 · 使用提示 · 私聊
+    usage: 首次问候或重置后，发给企业微信私聊用户
+    body: |-
+      **📌 使用提示**
+      💬 直接打字或发语音提问、下指令
+      📎 批量发图/文件：先连续发送，再发文字或语音一起处理
+
+      **⚡ 常用指令**
+      /new 新建对话
+      /clear 清空暂存资料
+      /status 会话状态
+      /help 全部指令
+
+  - key: attachment_reminder
+    group: conversation
+    title: 附件等待指令提醒
+    usage: 私聊仅发附件无指令，最后一件到达 10 秒后提醒一次
+    optional: [session.attachments]
+    body: |-
+      📎 已收到 <session.attachments> 个图片/文件，请发送指令开始处理，或继续补充附件。
+
+  - key: private_progress
+    group: conversation
+    title: 私聊 · 处理进度
+    usage: 私聊模型执行期间的阶段进度提示
+    optional: [content, contact.name, contact.icon, run.id]
+    body: |-
+      ✍️ 正在处理：<content>
+
+  - key: private_reply
+    group: conversation
+    title: 私聊 · 最终回复
+    usage: 私聊模型完成后的最终回复格式
+    required: [content]
+    optional: [contact.name, contact.icon, run.id, recipient, session.id]
+    body: |-
+      <content>
+
+  - key: group_progress
+    group: conversation
+    title: 群聊 · 处理进度
+    usage: 群聊显式请求执行期间的进度提示（跨渠道发到 iLink 仍保留原群名）
+    optional: [content, contact.name, contact.icon, run.id]
+    body: |-
+      【💬群聊】<contact.name> · #<run.id>
+      ━━━━━━━━━━
+      ✍️ 正在处理：<content>
+
+  - key: group_reply
+    group: conversation
+    title: 群聊 · 最终回复
+    usage: 群聊请求完成后的最终回复格式（跨渠道发到 iLink 仍保留原群名）
+    required: [content]
+    optional: [contact.name, contact.icon, run.id, recipient, session.id]
+    body: |-
+      【💬群聊】<contact.name> · #<run.id>
+      ━━━━━━━━━━
+
+      <content>
+
+  - key: cc_message
+    group: conversation
+    title: 抄送 · 正文格式
+    usage: 模型使用抄送标记后发给目标联系人的消息格式
+    required: [content, session.id]
+    optional: [recipient, contact.name, contact.icon, run.id]
+    body: |-
+      【📩抄送】
+      这是一条来自<contact.icon><contact.name>的抄送消息。
+      源对话 ID：<session.id>
+      ━━━━━━━━━━
+
+      <content>
+
+      ━━━━━━━━━━
+      【抄送消息结束】如需向AI追问此消息，请 ❝引用 本条消息。
+
+  - key: cc_failed
+    group: conversation
+    title: 抄送 · 失败提示
+    usage: 抄送目标无效、已关闭通知或发送失败时的提示
+    optional: [recipient, reason]
+    body: |-
+      ❌ 抄送未完成（👤<recipient>）：<reason>。
+
+  - key: no_model_text
+    group: conversation
+    title: 模型无文本回复提示
+    usage: 模型正常结束但未输出文本结果时的提示
+    body: |-
+      ⚠️ 处理已结束，但模型未返回文字结果。
+
+  # ── 模型提示词 (16) ───────────────────────────────────────
+  - key: protocol
+    group: prompt
+    title: 公共交互协议
+    usage: 由 <bridge.protocol> 引用，嵌入新对话基础指令的 Bridge 公共交互协议
+    optional: [bridge.actions]
+    body: |-
+      你通过 Bridge 与用户沟通。调用工具前及关键进展时简短同步进度；如需发送本地文件或抄送他人，在最终回复中使用以下标记：
+      <bridge.actions>
+
+  - key: private_info
+    group: prompt
+    title: 会话信息 · 私聊
+    usage: 由 <session.info> 引用，嵌入私聊会话基础指令的上下文元数据
+    structured: true
+    optional: [contact.name, channel.type, channel.id, bot.name]
+    body: |-
+      {"会话所属人":<contact.name>,"渠道":<channel.type>,"消息入口":<channel.id>}
+
+  - key: group_info
+    group: prompt
+    title: 会话信息 · 群聊
+    usage: 由 <session.info> 引用，嵌入群聊会话基础指令的上下文元数据
+    structured: true
+    optional: [contact.name, channel.type, channel.id, bot.name]
+    body: |-
+      {"群聊":<contact.name>,"渠道":<channel.type>,"消息入口":<channel.id>}
+
+  - key: virtual_info
+    group: prompt
+    title: 会话信息 · 虚拟会话
+    usage: 由 <session.info> 引用，嵌入虚拟会话（如每日简报、自我运维）基础指令的上下文元数据
+    structured: true
+    optional: [contact.name, channel.id, recipient]
+    body: |-
+      {"虚拟会话":<contact.name>,"通道ID":<channel.id>,"默认抄送人":<recipient>}
+
+  - key: welcome
+    group: prompt
+    title: 首次问候指令
+    usage: 私聊新会话触发首次问候时发给模型的指令
+    body: |-
+      请用一句话简短问候用户，并询问需要什么帮助。
+
+  - key: private_request
+    group: prompt
+    title: 私聊请求封装
+    usage: 收到私聊指令时，提交本条消息、引用、待交资料与抄送溯源
+    structured: true
+    required: [message.content, session.materials]
+    optional: [message.quote, message.sender, message.time, message.channel_id, quote.source]
+    body: |-
+      <message.content>
+
+      {"用户引用内容":<message.quote>}
+      {"用户预先发送的资料":<session.materials>}
+      <quote.source>
+
+  - key: group_request
+    group: prompt
+    title: 群聊请求封装
+    usage: 提交群聊明确请求、此前积累的群聊记录、引用及明确回答提示
+    structured: true
+    required: [message.content, session.messages]
+    optional: [message.sender, message.quote, message.time, message.channel_id, quote.source, group.explicit]
+    body: |-
+      {"群聊消息队列":<session.messages>}
+      {"用户引用内容":<message.quote>}
+      {"请求人":<message.sender>,"本次请求内容":<message.content>}
+      <quote.source>
+      <group.explicit>
+
+  - key: group_message
+    group: prompt
+    title: 群聊记录 · 单条格式
+    usage: 群聊背景消息队列中的单条消息格式
+    structured: true
+    required: [message.content]
+    optional: [message.sender, message.time, message.channel_id, message.quote]
+    body: |-
+      {"发言人":<message.sender>,"时间":<message.time>,"消息":<message.content>}
+
+  - key: group_explicit
+    group: prompt
+    title: 群聊明确回答提示
+    usage: 由 <group.explicit> 引用，群聊显式触发时填入群聊请求的回答提示
+    body: |-
+      本次为明确请求，请直接回答，不要使用静默标记。
+
+  - key: idle_request
+    group: prompt
+    title: 群聊静默巡检请求
+    usage: 群聊静默 3 分钟后提交给模型的巡检请求
+    structured: true
+    required: [session.messages]
+    body: |-
+      {"群聊消息队列":<session.messages>}
+      本次为群聊静默巡检，请按既定规则处理以上新增消息；无需回复时返回 [[NO_REPLY]]。
+
+  - key: quote_missing
+    group: prompt
+    title: 引用内容缺失占位
+    usage: 消息存在引用但无法获取原文时的占位文本
+    body: |-
+      [引用原文未取得]
+
+  - key: cc_source
+    group: prompt
+    title: 抄送溯源提示
+    usage: 由 <quote.source> 引用，引用命中本地已验证抄送记录时展开的源会话提示
+    optional: [quote.session_id]
+    body: |-
+      [抄送源对话：<quote.session_id>]
+
+  - key: voice
+    group: prompt
+    title: 媒体输入 · 语音转写
+    usage: 语音转写文本内容项的格式
+    structured: true
+    required: [item.text]
+    body: |-
+      {"类型":"语音转写","内容":<item.text>}
+
+  - key: file
+    group: prompt
+    title: 媒体输入 · 文件附件
+    usage: 本地已就绪文件附件的格式（显示名来自消息，路径指向本地文件）
+    structured: true
+    required: [file.path]
+    optional: [file.display_name, file.name]
+    body: |-
+      {"类型":"文件","名称":<file.display_name>,"路径":<file.path>}
+
+  - key: image
+    group: prompt
+    title: 媒体输入 · 图片占位
+    usage: 本地已就绪图片附件的编号占位（序号与原生图片输入顺序一致）
+    structured: true
+    required: [image.index]
+    optional: [image.quality, image.path]
+    body: |-
+      {"类型":"图片","序号":<image.index>}
+
+  - key: media_unavailable
+    group: prompt
+    title: 媒体输入 · 读取失败
+    usage: 附件下载失败或无法读取时的占位提示
+    structured: true
+    optional: [item.type, item.reason]
+    body: |-
+      {"类型":<item.type>,"状态":"读取失败","原因":<item.reason>}
+
+  # ── 自助菜单 (12) ─────────────────────────────────────────
+  - key: command_help
+    group: menu
+    title: /help · 指令菜单
+    usage: 用户发送 /help 时返回的全部可用指令
+    body: |-
+      【📋指令菜单】
+      ━━━━━━━━━━
+      /help 查看帮助
+      /status 会话状态
+      /whoami 当前入口与绑定
+      /bind 绑定个人微信
+      /clear 清空暂存资料
+      /new 新建对话
+      /prompt 查看当前提示词
+
+  - key: status_source
+    group: menu
+    title: /status · 会话状态
+    usage: 发送 /status 查看当前聊天入口模型会话与角色的状态卡片
+    optional: [contact.name, contact.icon, channel.id, session.backend, session.id, channel.role]
+    body: |-
+      【📋会话状态】
+      ━━━━━━━━━━
+      💬 会话：<contact.name>
+      🔑 入口 ID：<channel.id>
+      🤖 <session.backend>：<session.id>
+      🎭 角色：<channel.role>
+
+  - key: status_unbound
+    group: menu
+    title: /status · 未绑定提醒
+    usage: iLink 私聊尚未绑定个微资料入口时附加在 /status 末尾的提醒
+    body: |-
+      💡 尚未绑定个人微信，发送 /bind 开始绑定。
+
+  - key: command_identity
+    group: menu
+    title: /whoami · 当前入口与绑定
+    usage: 发送 /whoami 查看当前聊天入口 ID 及已绑定的个人微信
+    optional: [channel.id, channel.bindings]
+    body: |-
+      【👤当前账号】
+      ━━━━━━━━━━
+      🔑 入口 ID：<channel.id>
+      🔗 已绑定微信：<channel.bindings>
+
+  - key: prompt_current
+    group: menu
+    title: /prompt · 查看当前提示词
+    usage: 发送 /prompt 查看当前聊天入口生效提示词的返回格式
+    optional: [contact.name, contact.icon, channel.id, content]
+    body: |-
+      【📝当前提示词】
+      会话：<contact.name>
+      入口 ID：<channel.id>
+      ━━━━━━━━━━
+
+      <content>
+
+  - key: bind_guide
+    group: menu
+    title: /bind · 绑定说明
+    usage: 在 iLink 私聊发送 /bind 时返回的绑定步骤、二维码名片与可复制指令
+    optional: [wechat_bot.name, wechat_bot.qr, channel.id]
+    body: |-
+      【🔗绑定个人微信】
+      ━━━━━━━━━━
+      1️⃣ 扫码添加 👤<wechat_bot.name> 为好友
+      2️⃣ 复制下一条指令发给它
+      3️⃣ 回到这里发送 /whoami 确认结果
+      <wechat_bot.qr>
+      <message.split>
+      /bind <channel.id>
+
+  - key: bind_redirect
+    group: menu
+    title: /bind · 发错位置提醒
+    usage: 在 iLink 私聊里误发送 /bind 参数时的纠偏提示
+    optional: [wechat_bot.name]
+    body: |-
+      ⚠️ 发错位置啦：请把这条绑定指令发送给 👤<wechat_bot.name>。
+
+  - key: bind_channel
+    group: menu
+    title: /bind · 非 iLink 提示
+    usage: 在非 iLink 私聊发送 /bind 时的渠道说明
+    body: |-
+      💡 请先在 iLink 私聊中发送 /bind，再把返回的绑定指令发给个人微信小号。
+
+  - key: clear_ilink
+    group: menu
+    title: /clear · iLink 清空确认
+    usage: 在 iLink 私聊发送 /clear 后的确认消息
+    body: |-
+      🧹 已清空待提交消息及个微暂存资料（当前对话保留）。
+
+  - key: clear_wecom
+    group: menu
+    title: /clear · 企微清空确认
+    usage: 在企业微信私聊发送 /clear 后的确认消息
+    body: |-
+      🧹 已清空待提交消息（当前对话保留）。
+
+  - key: clear_private
+    group: menu
+    title: /clear · 仅限私聊提示
+    usage: 在非私聊场景触发 /clear 说明时的提示
+    body: |-
+      💡 /clear 仅支持在私聊中使用。
+
+  - key: command_unknown
+    group: menu
+    title: 未知指令提示
+    usage: 未识别指令或参数格式错误时的默认提示
+    body: |-
+      ❓ 未知指令或参数有误，发送 /help 查看可用指令。

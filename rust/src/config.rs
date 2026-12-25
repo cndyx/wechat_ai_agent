@@ -1,310 +1,18 @@
-//! Read a Bridge configuration without touching credentials or creating state.
+//! Bridge 2.0 configuration:
+//! - Shared bots (`wechat`, `wecom`) for 1-to-many platforms
+//! - `contacts` owning exclusive `channels` (including 1-to-1 paired iLink channels)
+//! - System `virtual_channels` (e.g. daily briefing, self-ops), `roles`, and `templates`.
+use crate::model::{
+    Channel, Contact, InputTarget, PendingChannel, Platform, Roles, Route, TriggerConfig,
+    VirtualChannel, WeChatConfig, WeComConfig,
+};
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
-
-pub const BRIEFING: &str = "daily-briefing";
-pub const BASE_REF: &str = "<session.base_instructions>";
-
-// A blank value resets the source. Only a missing key inherits old instructions.
-fn read_base<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    let value = String::deserialize(d)?;
-    Ok(if value.trim().is_empty() {
-        BASE_REF.into()
-    } else {
-        value
-    })
-}
-
-pub struct Channel<'a> {
-    pub r#type: &'static str,
-    pub id: &'a str,
-    pub name: Option<&'a str>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SourceKind {
-    ILink,
-    Personal,
-    WeChatGroup,
-    WeComPrivate,
-    WeComGroup,
-    Briefing,
-}
-
-impl SourceKind {
-    pub fn can_send_notifications(self) -> bool {
-        matches!(self, Self::ILink | Self::WeComPrivate | Self::WeComGroup)
-    }
-
-    pub fn is_group(self) -> bool {
-        matches!(self, Self::WeChatGroup | Self::WeComGroup)
-    }
-
-    pub fn channel_name(self) -> &'static str {
-        match self {
-            Self::ILink => "iLink",
-            Self::Personal | Self::WeChatGroup => "个人微信",
-            Self::WeComPrivate | Self::WeComGroup => "企业微信",
-            Self::Briefing => "每日简报",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct Source {
-    #[serde(alias = "conversation")]
-    pub id: String,
-    pub label: String,
-    pub prefix: String,
-    pub ilink_account: String,
-    pub person_id: String,
-    pub codex_enabled: Option<bool>,
-    pub merge_enabled: Option<bool>,
-    pub notifications_enabled: Option<bool>,
-    pub materials_to: String,
-    pub reply_to: String,
-    pub role: String,
-    #[serde(deserialize_with = "read_base")]
-    pub base_instructions: String,
-    #[serde(rename = "instructions")]
-    pub(crate) legacy_instructions: String,
-    #[serde(alias = "session_id")]
-    pub native_id: Option<String>,
-}
-
-impl Source {
-    pub fn uses_codex(&self) -> bool {
-        match self.kind() {
-            SourceKind::Briefing => true,
-            kind => self.codex_enabled.unwrap_or(kind != SourceKind::Personal),
-        }
-    }
-
-    pub fn merges_materials(&self) -> bool {
-        self.kind() == SourceKind::Personal
-            && !self.uses_codex()
-            && self.merge_enabled.unwrap_or(true)
-            && !self.materials_to.is_empty()
-    }
-
-    pub fn allows_notifications(&self) -> bool {
-        self.kind().can_send_notifications() && self.notifications_enabled.unwrap_or(true)
-    }
-
-    pub(crate) fn can_link(&self, target: &Source) -> bool {
-        target.kind() == SourceKind::ILink
-            && (self.person_id.is_empty()
-                || target.person_id.is_empty()
-                || self.person_id == target.person_id)
-    }
-
-    pub(crate) fn base_pattern(&self) -> Result<&str> {
-        let body = &self.base_instructions;
-        ensure!(
-            body.matches(BASE_REF).count() <= 1,
-            "会话基础指令最多引用一次 {BASE_REF}"
-        );
-        Ok(if body.trim().is_empty() {
-            BASE_REF
-        } else {
-            body
-        })
-    }
-
-    fn uses_group_role(&self) -> bool {
-        self.kind().is_group() || self.kind() == SourceKind::Briefing
-    }
-
-    fn active_role(&self) -> &str {
-        if self.base_instructions.trim().is_empty() || self.base_instructions.contains(BASE_REF) {
-            &self.role
-        } else {
-            "custom"
-        }
-    }
-
-    pub fn role_name(&self) -> String {
-        match self.active_role() {
-            "private" => "公司私聊",
-            "group" => "群聊",
-            "general" => "通用助手",
-            "custom" => "无预设角色",
-            _ if self.uses_group_role() => "默认 · 群聊",
-            _ => "默认 · 私聊",
-        }
-        .into()
-    }
-
-    pub fn effective_role<'a>(&self, cfg: &'a Config) -> Result<&'a str> {
-        let base = match self.active_role() {
-            "default" if self.uses_group_role() => &cfg.instructions,
-            "default" | "private" => &cfg.private_instructions,
-            "group" => &cfg.instructions,
-            "general" => &cfg.general_instructions,
-            "custom" => "",
-            role => anyhow::bail!("未知角色 {role}"),
-        };
-        Ok(base.trim())
-    }
-
-    pub fn kind(&self) -> SourceKind {
-        match self.id.as_str() {
-            BRIEFING => SourceKind::Briefing,
-            s if s.starts_with("ilink:") => SourceKind::ILink,
-            s if s.starts_with("wecom:group:") => SourceKind::WeComGroup,
-            s if s.starts_with("wecom:") => SourceKind::WeComPrivate,
-            s if s.ends_with("@chatroom") => SourceKind::WeChatGroup,
-            _ => SourceKind::Personal,
-        }
-    }
-
-    fn prepare(&mut self, prefix: &str) -> Result<()> {
-        let kind = self.kind();
-        ensure!(
-            !self.id.is_empty() && !self.id.contains(char::is_whitespace),
-            "消息入口 ID 不能为空或包含空白"
-        );
-        ensure!(
-            !self.label.trim().is_empty() && !self.label.contains(['\r', '\n']),
-            "来源名称须为单行非空文本"
-        );
-        if kind == SourceKind::ILink {
-            let (account, peer) = self.id["ilink:".len()..]
-                .split_once(':')
-                .context("iLink 入口缺少联系人 ID")?;
-            ensure!(
-                !account.is_empty()
-                    && account.len() <= 64
-                    && account
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                    && !peer.is_empty()
-                    && account == self.ilink_account,
-                "iLink 入口和接入账号不匹配"
-            );
-        } else {
-            ensure!(
-                self.ilink_account.is_empty(),
-                "只有 iLink 入口可以指定 iLink 账号"
-            );
-        }
-        if matches!(kind, SourceKind::WeComPrivate | SourceKind::WeComGroup) {
-            let peer = self
-                .id
-                .strip_prefix("wecom:group:")
-                .unwrap_or(&self.id["wecom:".len()..]);
-            ensure!(!peer.is_empty() && !peer.contains(':'), "企微入口格式错误");
-        }
-        if kind == SourceKind::WeChatGroup {
-            self.prefix = prefix.to_owned();
-        }
-        if kind == SourceKind::Personal {
-            // Python's only link was named reply_to but identified the material inbox.
-            if self.person_id.is_empty() && self.materials_to.is_empty() {
-                self.materials_to = std::mem::take(&mut self.reply_to);
-            }
-        } else {
-            ensure!(
-                self.materials_to.is_empty(),
-                "只有个人微信私聊可指定资料转入目标"
-            );
-        }
-        let old = std::mem::take(&mut self.legacy_instructions);
-        if self.base_instructions.is_empty() {
-            if self.role.is_empty() && !old.trim().is_empty() {
-                self.role = ["default", "private", "group", "general"]
-                    .into_iter()
-                    .find(|name| old.starts_with(&format!("<role.{name}>")))
-                    .unwrap_or("custom")
-                    .into();
-            }
-            let text = old
-                .strip_prefix(&format!("<role.{}>", self.role))
-                .unwrap_or(&old)
-                .trim();
-            self.base_instructions = BASE_REF.into();
-            if !text.is_empty() {
-                self.base_instructions.push('\n');
-                self.base_instructions.push_str(text);
-            }
-        }
-        if self.role.is_empty() {
-            self.role = "default".into();
-        }
-        self.base_pattern()?;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct DailyBriefing {
-    pub recipients: Vec<String>,
-    pub role: String,
-    #[serde(deserialize_with = "read_base")]
-    pub base_instructions: String,
-    #[serde(rename = "instructions")]
-    legacy_instructions: String,
-    pub time: String,
-    pub additional_histories: Vec<PathBuf>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct AiBot {
-    // A v1.1 group destination may not yet have a source row.
-    chat_id: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct Config {
-    pub account: String,
-    #[serde(default)]
-    pub wechat_account: String,
-    #[serde(default)]
-    pub channel_names: BTreeMap<String, String>,
-    pub personal_wechat_send: bool,
-    pub sources: Vec<Source>,
-    #[serde(default = "default_state_dir")]
-    pub state_dir: PathBuf,
-    #[serde(default = "default_working_directory")]
-    pub working_directory: PathBuf,
-    #[serde(default = "default_backend")]
-    pub backend: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub codex_project_id: String,
-    #[serde(default = "default_prefix")]
-    pub group_prefix: String,
-    #[serde(default)]
-    pub group_reply_to: String,
-    #[serde(default)]
-    pub group_notice_to: String,
-    #[serde(default)]
-    pub discover_groups: bool,
-    #[serde(default)]
-    pub prefer_group_sender: bool,
-    #[serde(default)]
-    pub instructions: String,
-    #[serde(default)]
-    pub private_instructions: String,
-    #[serde(default)]
-    pub general_instructions: String,
-    #[serde(default)]
-    pub added_prompts: BTreeMap<String, String>,
-    #[serde(default)]
-    pub daily_briefing: DailyBriefing,
-    #[serde(default)]
-    aibot: AiBot,
-}
 
 fn default_state_dir() -> PathBuf {
     "relay-data".into()
@@ -315,32 +23,59 @@ fn default_working_directory() -> PathBuf {
 fn default_backend() -> String {
     "codex".into()
 }
-fn default_prefix() -> String {
-    "/ai".into()
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    #[serde(default = "default_state_dir")]
+    pub state_dir: PathBuf,
+    #[serde(default = "default_working_directory")]
+    pub working_directory: PathBuf,
+    #[serde(default = "default_backend")]
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning_effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub codex_project_id: String,
+    #[serde(default, skip_serializing_if = "Roles::is_empty")]
+    pub roles: Roles,
+    #[serde(default, skip_serializing_if = "WeChatConfig::is_default")]
+    pub wechat: WeChatConfig,
+    #[serde(default, skip_serializing_if = "WeComConfig::is_default")]
+    pub wecom: WeComConfig,
+    #[serde(default)]
+    pub contacts: Vec<Contact>,
+    #[serde(default = "VirtualChannel::defaults")]
+    pub virtual_channels: Vec<VirtualChannel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_channels: Vec<PendingChannel>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub templates: BTreeMap<String, String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            state_dir: default_state_dir(),
+            working_directory: default_working_directory(),
+            backend: default_backend(),
+            model: String::new(),
+            reasoning_effort: String::new(),
+            codex_project_id: String::new(),
+            roles: Roles::default(),
+            wechat: WeChatConfig::default(),
+            wecom: WeComConfig::default(),
+            contacts: Vec::new(),
+            virtual_channels: VirtualChannel::defaults(),
+            pending_channels: Vec::new(),
+            templates: BTreeMap::new(),
+        }
+    }
 }
 
 impl Config {
-    pub fn channel<'a>(&'a self, source: &'a Source) -> Channel<'a> {
-        let kind = source.kind();
-        let id = match kind {
-            SourceKind::ILink => source.ilink_account.as_str(),
-            SourceKind::Personal | SourceKind::WeChatGroup if !self.wechat_account.is_empty() => {
-                self.wechat_account.as_str()
-            }
-            SourceKind::Personal | SourceKind::WeChatGroup => self.account.as_str(),
-            _ => "",
-        };
-        Channel {
-            r#type: kind.channel_name(),
-            id,
-            name: self
-                .channel_names
-                .get(id)
-                .map(String::as_str)
-                .filter(|s| !id.is_empty() && !s.is_empty()),
-        }
-    }
-
     pub fn backend_name(&self) -> &'static str {
         if self.backend == "codex" {
             "Codex"
@@ -349,20 +84,17 @@ impl Config {
         }
     }
 
-    /// A standalone template file replaces the old dictionary only in memory.
+    /// A standalone template file replaces `templates` and optional `role.*` in memory.
     pub fn load_with_templates(path: impl AsRef<Path>, templates: Option<&Path>) -> Result<Self> {
         let mut cfg = Self::load(path)?;
         if let Some(file) = templates {
             let text = fs::read_to_string(file).context("无法读取模板文件")?;
-            cfg.added_prompts = serde_yaml_ng::from_str(&text).context("模板 YAML 格式错误")?;
-            // Role text is literal. It belongs to the role, never to the template catalog.
-            for (key, role) in [
-                ("role.private", &mut cfg.private_instructions),
-                ("role.group", &mut cfg.instructions),
-                ("role.general", &mut cfg.general_instructions),
-            ] {
-                if let Some(text) = cfg.added_prompts.remove(key) {
-                    *role = text;
+            cfg.templates = serde_yaml_ng::from_str(&text).context("模板 YAML 格式错误")?;
+            for &(_, key) in &Roles::ENTRIES {
+                if let Some(text) = cfg.templates.remove(key)
+                    && let Some(slot) = cfg.roles.get_mut(key)
+                {
+                    *slot = text;
                 }
             }
         }
@@ -375,163 +107,351 @@ impl Config {
         Self::parse(&text, path.parent().context("无配置目录")?)
     }
 
-    pub fn parse(text: &str, dir: &Path) -> Result<Self> {
-        let mut config: Config = serde_yaml_ng::from_str(text).context("配置 YAML 格式错误")?;
-        config.working_directory = dir.join(&config.working_directory);
-        config.state_dir = dir.join(&config.state_dir);
-        for path in &mut config.daily_briefing.additional_histories {
-            *path = dir.join(&*path);
-        }
-        ensure!(
-            !config.personal_wechat_send,
-            "当前个人微信 Bot 仅支持只读接入"
-        );
-        ensure!(!config.account.trim().is_empty(), "账号目录不能为空");
-        ensure!(
-            matches!(config.backend.as_str(), "codex" | "opencode"),
-            "模型后端须为 codex 或 opencode"
-        );
-        ensure!(
-            !config.group_prefix.is_empty() && !config.group_prefix.contains(char::is_whitespace),
-            "群聊触发前缀不能为空或包含空白"
-        );
-        let mut ids = BTreeSet::new();
-        for source in &mut config.sources {
-            ensure!(source.id != BRIEFING, "每日简报由 daily_briefing 配置");
-            source.prepare(&config.group_prefix)?;
-            ensure!(ids.insert(&source.id), "消息入口 ID 重复");
-        }
-        config.validate_routes()?;
-        let daily = &mut config.daily_briefing;
-        if !daily.recipients.is_empty() {
-            let mut source = Source {
-                id: BRIEFING.into(),
-                label: "每日简报".into(),
-                role: daily.role.clone(),
-                base_instructions: daily.base_instructions.clone(),
-                legacy_instructions: std::mem::take(&mut daily.legacy_instructions),
-                ..Source::default()
-            };
-            source.prepare(&config.group_prefix)?;
-            daily.role.clone_from(&source.role);
-            daily
-                .base_instructions
-                .clone_from(&source.base_instructions);
-            config.sources.push(source);
-        }
+    /// Parse and validate while keeping relative paths untouched (used by panel editing).
+    pub fn parse_raw(text: &str) -> Result<Self> {
+        let mut config: Self = serde_yaml_ng::from_str(text).context("配置 YAML 格式错误")?;
+        config.prepare_and_validate()?;
         Ok(config)
     }
 
-    pub fn source(&self, id: &str) -> Option<&Source> {
-        self.sources.iter().find(|source| source.id == id)
+    pub fn parse(text: &str, dir: &Path) -> Result<Self> {
+        let mut config = Self::parse_raw(text)?;
+        config.resolve_paths(dir);
+        Ok(config)
     }
 
-    /// Group replies and copies follow the person, regardless of the material inbox.
-    // Older private WeChat pairs use the linked iLink channel as their contact.
-    // A group's reply destination never determines its identity.
-    pub fn contact_id<'a>(&'a self, source: &'a Source) -> &'a str {
-        let anchor = if source.kind() == SourceKind::Personal && source.person_id.is_empty() {
-            self.source(&source.materials_to).unwrap_or(source)
-        } else {
-            source
-        };
-        if anchor.person_id.is_empty() {
-            &anchor.id
-        } else {
-            &anchor.person_id
-        }
+    pub fn resolve_paths(&mut self, dir: &Path) {
+        self.working_directory = dir.join(&self.working_directory);
+        self.state_dir = dir.join(&self.state_dir);
     }
 
-    pub(crate) fn person_ilink(&self, source: &Source) -> Option<&Source> {
-        if source.kind() != SourceKind::Personal {
-            return None;
-        }
-        let person = if source.person_id.is_empty() {
-            // Historical pairs have no person_id. The paired account may already have one.
-            let anchor = self.source(&source.materials_to)?;
-            if anchor.person_id.is_empty() {
-                return Some(anchor);
-            }
-            &anchor.person_id
-        } else {
-            &source.person_id
-        };
-        self.sources
-            .iter()
-            .find(|s| s.kind() == SourceKind::ILink && &s.person_id == person)
-    }
+    pub fn prepare_and_validate(&mut self) -> Result<()> {
+        ensure!(
+            matches!(self.backend.as_str(), "codex" | "opencode"),
+            "模型后端须为 codex 或 opencode"
+        );
+        ensure!(
+            matches!(
+                self.reasoning_effort.as_str(),
+                "" | "low" | "medium" | "high" | "xhigh"
+            ),
+            "推理强度须为空或 low / medium / high / xhigh"
+        );
+        ensure!(
+            !self.wechat.group_prefix.is_empty()
+                && !self.wechat.group_prefix.contains(char::is_whitespace),
+            "群聊触发前缀不能为空或包含空白"
+        );
 
-    pub fn personal_reply_to(&self, source: &Source) -> Option<&Source> {
-        self.source(&source.reply_to)
-            .or_else(|| self.person_ilink(source))
-    }
-
-    pub(crate) fn owns_session(&self, source: &Source) -> bool {
-        source.uses_codex()
-            && (source.kind() != SourceKind::Personal || self.personal_reply_to(source).is_some())
-    }
-
-    fn validate_routes(&self) -> Result<()> {
-        let ilink = |id| {
-            self.source(id)
-                .is_some_and(|s| s.kind() == SourceKind::ILink)
-        };
-        let outlet = |id: &str| {
-            self.source(id).is_some_and(|s| {
-                matches!(
-                    s.kind(),
-                    SourceKind::ILink | SourceKind::WeComPrivate | SourceKind::WeComGroup
-                )
-            }) || (!self.aibot.chat_id.is_empty()
-                && id.strip_prefix("wecom:") == Some(self.aibot.chat_id.as_str()))
-        };
-        for target in [&self.group_reply_to, &self.group_notice_to] {
-            ensure!(target.is_empty() || outlet(target), "默认消息出口尚未接入");
-        }
-        if self.discover_groups && self.aibot.chat_id.is_empty() {
+        let mut contact_ids = BTreeSet::new();
+        let mut channel_ids = BTreeSet::new();
+        let mut ilink_accounts = BTreeSet::new();
+        for contact in &mut self.contacts {
             ensure!(
-                !self.group_notice_to.is_empty() && !self.group_reply_to.is_empty(),
-                "发现新群时须指定通知和回复出口"
+                !contact.id.is_empty() && !contact.id.contains(char::is_whitespace),
+                "联系人 ID 不能为空或包含空白"
             );
-        }
-        for source in &self.sources {
-            if source.kind() == SourceKind::Personal && !source.materials_to.is_empty() {
+            ensure!(
+                contact_ids.insert(contact.id.clone()),
+                "联系人 ID 重复 · {}",
+                contact.id
+            );
+            ensure!(
+                !contact.name.trim().is_empty() && !contact.name.contains(['\r', '\n']),
+                "联系人名称须为单行非空文本"
+            );
+            let is_group = contact.is_group();
+            for ch in &mut contact.channels {
                 ensure!(
-                    self.source(&source.materials_to)
-                        .is_some_and(|target| source.can_link(target)),
-                    "个微Bot私聊须选择本人的 iLink 聊天"
+                    !ch.id.is_empty() && !ch.id.contains(char::is_whitespace),
+                    "渠道 ID 不能为空或包含空白"
                 );
-            }
-            if source.kind() == SourceKind::WeChatGroup {
+                ensure!(!ch.id.starts_with("virtual:"), "virtual: 前缀保留给系统虚拟会话");
                 ensure!(
-                    outlet(self.group_target(source)),
-                    "个人微信群须指定可用的回复出口"
+                    channel_ids.insert(ch.id.clone()),
+                    "渠道 ID 重复 · {}",
+                    ch.id
                 );
-            } else if !source.reply_to.is_empty() {
-                ensure!(outlet(&source.reply_to), "回复目标须为已接入的可发送渠道");
-                if !source.kind().is_group() {
+                match ch.platform {
+                    Platform::ILink => {
+                        ensure!(!is_group, "iLink 仅支持个人私聊 · {}", ch.id);
+                        let (account, peer) = ch
+                            .id
+                            .strip_prefix("ilink:")
+                            .and_then(|s| s.split_once(':'))
+                            .context("iLink 渠道 ID 格式应为 ilink:<account>:<peer>")?;
+                        ensure!(
+                            !account.is_empty()
+                                && account.len() <= 64
+                                && account
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                                && !peer.is_empty(),
+                            "iLink 渠道 ID 格式无效 · {}",
+                            ch.id
+                        );
+                        ensure!(
+                            ilink_accounts.insert(account.to_owned()),
+                            "同一 iLink 账号仅支持一对一私聊 · {account}"
+                        );
+                    }
+                    Platform::WeCom => {
+                        if is_group {
+                            let chat = ch
+                                .id
+                                .strip_prefix("wecom:group:")
+                                .context("企微群渠道 ID 应以 wecom:group: 开头")?;
+                            ensure!(
+                                !chat.is_empty() && !chat.contains(':'),
+                                "企微群 ID 格式错误"
+                            );
+                        } else {
+                            let peer = ch
+                                .id
+                                .strip_prefix("wecom:")
+                                .filter(|s| !s.starts_with("group:"))
+                                .context("企微私聊渠道 ID 应为 wecom:<userid>")?;
+                            ensure!(
+                                !peer.is_empty() && !peer.contains(':'),
+                                "企微私聊 ID 格式错误"
+                            );
+                        }
+                    }
+                    Platform::WeChat => {
+                        ensure!(
+                            self.wechat.is_configured(),
+                            "存在个人微信渠道但未配置 wechat.account"
+                        );
+                        if is_group {
+                            ensure!(
+                                ch.id.ends_with("@chatroom"),
+                                "个人微信群渠道 ID 应以 @chatroom 结尾 · {}",
+                                ch.id
+                            );
+                        } else {
+                            ensure!(
+                                !ch.id.ends_with("@chatroom") && !ch.id.contains(':'),
+                                "个人微信私聊渠道 ID 格式错误 · {}",
+                                ch.id
+                            );
+                        }
+                    }
+                }
+                if !ch.prefix.is_empty() {
                     ensure!(
-                        self.source(&source.reply_to).is_some_and(|to| {
-                            !to.kind().is_group() && self.contact_id(source) == self.contact_id(to)
-                        }),
-                        "私聊回复须选择同一联系人的渠道"
+                        !ch.prefix.contains(char::is_whitespace),
+                        "群聊触发前缀不能包含空白"
                     );
                 }
             }
         }
-        let mut seen = BTreeSet::new();
-        for recipient in &self.daily_briefing.recipients {
-            ensure!(ilink(recipient), "简报接收组须使用已接入的 iLink 入口");
-            ensure!(seen.insert(recipient), "简报接收组存在重复入口");
+
+        for default_vc in VirtualChannel::defaults() {
+            if !self.virtual_channels.iter().any(|v| v.id == default_vc.id) {
+                self.virtual_channels.push(default_vc);
+            }
+        }
+        let mut virtual_ids = BTreeSet::new();
+        for vc in &self.virtual_channels {
+            ensure!(
+                vc.id.starts_with("virtual:") && !vc.id.contains(char::is_whitespace),
+                "虚拟会话 ID 须以 virtual: 开头且不含空白 · {}",
+                vc.id
+            );
+            ensure!(
+                virtual_ids.insert(vc.id.clone()),
+                "虚拟会话 ID 重复 · {}",
+                vc.id
+            );
+            ensure!(
+                !vc.name.trim().is_empty() && !vc.name.contains(['\r', '\n']),
+                "虚拟会话名称须为单行非空文本"
+            );
+            ensure!(
+                !vc.icon.contains(['\r', '\n']),
+                "虚拟会话图标不能包含换行"
+            );
+            match &vc.trigger {
+                TriggerConfig::Daily { time } if !time.trim().is_empty() => {
+                    let valid = time
+                        .split_once(':')
+                        .and_then(|(h, m)| {
+                            (h.len() == 2 && m.len() == 2)
+                                .then(|| (h.parse::<u32>().ok(), m.parse::<u32>().ok()))
+                        })
+                        .is_some_and(|(h, m)| {
+                            h.is_some_and(|h| h < 24) && m.is_some_and(|m| m < 60)
+                        });
+                    ensure!(valid, "每日执行时间须为 HH:MM（如 21:00）· {time}");
+                }
+                TriggerConfig::Health {
+                    interval_minutes,
+                    cooldown_minutes,
+                } => {
+                    ensure!(*interval_minutes > 0, "巡检间隔须大于 0 分钟");
+                    ensure!(*cooldown_minutes > 0, "冷却时间须大于 0 分钟");
+                }
+                _ => {}
+            }
+        }
+
+        self.validate_routes()?;
+        Ok(())
+    }
+
+    fn validate_routes(&self) -> Result<()> {
+        let is_writable = |id: &str| {
+            self.channel(id)
+                .is_some_and(|(_, ch)| !ch.platform.is_read_only())
+        };
+
+        for target in [&self.wechat.group_reply_to, &self.wechat.group_notice_to] {
+            ensure!(
+                target.is_empty() || is_writable(target),
+                "默认消息出口尚未接入或为只读"
+            );
+        }
+        if self.wechat.discover_groups {
+            ensure!(
+                !self.wechat.group_notice_to.is_empty() && !self.wechat.group_reply_to.is_empty(),
+                "发现新群时须指定通知和回复出口"
+            );
+        }
+
+        for contact in &self.contacts {
+            for ch in &contact.channels {
+                if !ch.merge_into.is_empty() {
+                    ensure!(
+                        ch.platform.can_merge(contact.is_group()),
+                        "只有个人微信私聊可指定资料并入目标"
+                    );
+                    let target = contact
+                        .channel(&ch.merge_into)
+                        .context("资料并入目标须为同一联系人的渠道")?;
+                    ensure!(
+                        target.platform.accepts_materials(),
+                        "个微Bot私聊须选择本人的 iLink 聊天"
+                    );
+                }
+                if !ch.reply_to.is_empty() {
+                    ensure!(is_writable(&ch.reply_to), "回复目标须为已接入的可发送渠道");
+                    if !contact.is_group() {
+                        ensure!(
+                            contact.channel(&ch.reply_to).is_some(),
+                            "私聊回复须选择同一联系人的渠道"
+                        );
+                    }
+                }
+                if contact.is_group() && ch.platform.is_read_only() {
+                    let target = ch.resolve_reply_target(contact, self, None, false);
+                    ensure!(
+                        target.is_some_and(is_writable),
+                        "个人微信群须指定可用的回复出口"
+                    );
+                }
+            }
+        }
+
+        for vc in &self.virtual_channels {
+            if !vc.cc_to.is_empty() {
+                ensure!(
+                    is_writable(&vc.cc_to),
+                    "{} 的抄送目标须为已接入的可发送渠道",
+                    vc.name
+                );
+            }
         }
         Ok(())
     }
 
-    pub(crate) fn group_target<'a>(&'a self, source: &'a Source) -> &'a str {
-        if source.reply_to.is_empty() {
-            &self.group_reply_to
+    /// Account scope identifier used to validate state files (WeChat account if configured).
+    pub fn state_account(&self) -> &str {
+        if self.wechat.is_configured() {
+            self.wechat.account.as_str()
         } else {
-            &source.reply_to
+            "bridge"
         }
+    }
+
+    /// All configured 1-to-1 iLink account IDs (extracted from `ilink:<account>:<peer>` channels).
+    pub fn ilink_accounts(&self) -> impl Iterator<Item = &str> {
+        self.all_channels().filter_map(|(_, ch)| ch.ilink_account())
+    }
+
+    pub fn has_ilink_account(&self, account: &str) -> bool {
+        self.ilink_accounts().any(|a| a == account)
+    }
+
+    pub fn contact(&self, id: &str) -> Option<&Contact> {
+        self.contacts.iter().find(|c| c.id == id)
+    }
+
+    pub fn contact_mut(&mut self, id: &str) -> Option<&mut Contact> {
+        self.contacts.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn channel(&self, channel_id: &str) -> Option<(&Contact, &Channel)> {
+        self.contacts
+            .iter()
+            .find_map(|contact| contact.channel(channel_id).map(|ch| (contact, ch)))
+    }
+
+    pub fn channel_mut(&mut self, channel_id: &str) -> Option<&mut Channel> {
+        self.contacts
+            .iter_mut()
+            .find_map(|contact| contact.channel_mut(channel_id))
+    }
+
+    pub fn route(&self, channel_id: &str, sender_id: &str, explicit: bool) -> Result<Route> {
+        let (contact, channel) = self.channel(channel_id).context("消息入口未登记")?;
+        Ok(channel.route(contact, self, sender_id, explicit))
+    }
+
+    pub fn all_channels(&self) -> impl Iterator<Item = (&Contact, &Channel)> {
+        self.contacts
+            .iter()
+            .flat_map(|contact| contact.channels.iter().map(move |ch| (contact, ch)))
+    }
+
+    pub fn owns_session(&self, contact: &Contact, channel: &Channel) -> bool {
+        matches!(
+            channel.input_target(contact, self),
+            InputTarget::OwnSession(_)
+        )
+    }
+
+    pub fn material_sources_for(&self, channel_id: &str) -> Vec<String> {
+        self.all_channels()
+            .filter(|(contact, ch)| {
+                matches!(
+                    ch.input_target(contact, self),
+                    InputTarget::MergeInto(target) if target == channel_id
+                )
+            })
+            .map(|(_, ch)| ch.id.clone())
+            .collect()
+    }
+
+    pub fn virtual_channel(&self, id: &str) -> Option<&VirtualChannel> {
+        self.virtual_channels.iter().find(|v| v.id == id)
+    }
+
+    pub fn virtual_channel_mut(&mut self, id: &str) -> Option<&mut VirtualChannel> {
+        self.virtual_channels.iter_mut().find(|v| v.id == id)
+    }
+
+    pub fn virtual_cc_recipient_name(&self, vc: &VirtualChannel) -> Option<&str> {
+        (!vc.cc_to.is_empty())
+            .then(|| self.channel(&vc.cc_to).map(|(c, _)| c.name.as_str()))
+            .flatten()
+    }
+
+    /// Contacts bound as personal material contributors for `channel_id` (even if merge is paused).
+    pub fn bound_channels_for<'a>(
+        &'a self,
+        channel_id: &'a str,
+    ) -> impl Iterator<Item = (&'a Contact, &'a Channel)> {
+        self.all_channels()
+            .filter(move |(_, ch)| ch.merge_into == channel_id && !ch.session.enabled)
     }
 }

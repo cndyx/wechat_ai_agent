@@ -1,8 +1,6 @@
 use bridge::config::Config;
-use bridge::delivery::{
-    ImageDedup, Kind, Status, briefing, channel_text, ilink_receipt, plan, split_text,
-};
-use bridge::templates::Templates;
+use bridge::delivery::{ImageDedup, Kind, Status, ilink_receipt, plan, plan_virtual, split_text};
+use bridge::model::{VIRTUAL_BRIEFING, VIRTUAL_SELF_OPS};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -12,15 +10,35 @@ const OTHER: &str = "ilink:other:peer";
 fn config() -> Config {
     Config::parse(
         r#"
-account: demo
-personal_wechat_send: false
-sources:
-  - {id: "ilink:demo:peer", label: 甲 iLink, ilink_account: demo}
-  - {id: "ilink:other:peer", label: 乙 iLink, ilink_account: other}
-  - {id: wxid_2, label: 乙, materials_to: "ilink:other:peer"}
-  - {id: "wecom:group:team", label: 测试群}
-daily_briefing:
-  recipients: ["ilink:demo:peer","ilink:other:peer"]
+wechat:
+  account: wxid_host
+contacts:
+  - id: person-jia
+    name: 甲
+    kind: person
+    channels:
+      - { id: "ilink:demo:peer", platform: ilink }
+  - id: person-yi
+    name: 乙
+    kind: person
+    channels:
+      - { id: "ilink:other:peer", platform: ilink }
+      - { id: "wxid_2", platform: wechat, session: { enabled: false }, merge_enabled: true, merge_into: "ilink:other:peer", notifications: false }
+  - id: group-team
+    name: 测试群
+    kind: group
+    channels:
+      - { id: "wecom:group:team", platform: wecom }
+virtual_channels:
+  - id: virtual:briefing
+    name: 每日简报
+    trigger: { kind: daily, time: "21:00" }
+    cc_to: "ilink:other:peer"
+  - id: virtual:self-ops
+    name: Bridge 自我运维
+    trigger: { kind: health, interval_minutes: 30, cooldown_minutes: 30 }
+    cc_to: "ilink:demo:peer"
+    session: { enabled: true }
 "#,
         Path::new("."),
     )
@@ -59,39 +77,20 @@ fn reply_and_copies_have_separate_targets_and_only_copies_reference_origin() {
 }
 
 #[test]
-fn local_images_and_output_citations_only() {
-    let text = r#":codex-file-citation{path="Z:/a.pdf" purpose="output"} [[FILE:Z:/a.pdf]]
+fn local_images_and_explicit_file_markers_only() {
+    let text = r#"[[FILE:Z:/a.pdf]]
 ![预览](C:/发货%20(1).PNG "图片")
 ![图片](<Z:/其他 图片.webp>)
 ![在线](https://example.invalid/a.png) [文档](Z:/资料.pdf)
-:codex-file-citation{path="Z:/资料/来源.xlsx" purpose="source"}"#;
+:codex-file-citation{path="Z:/ignored.pdf" purpose="output"}"#;
     let result = plan(&config(), ORIGIN, "origin", text);
     assert!(result.errors.is_empty());
     assert_eq!(result.deliveries.len(), 4);
     assert!(result.deliveries[0].content.starts_with("![在线]"));
-    assert!(result.deliveries[0].content.contains("来源.xlsx"));
+    assert!(result.deliveries[0].content.contains(":codex-file-citation{"));
     assert_eq!(result.deliveries[1].content, "Z:/a.pdf");
     assert_eq!(result.deliveries[2].content, "C:/发货 (1).PNG");
     assert_eq!(result.deliveries[3].content, "Z:/其他 图片.webp");
-}
-
-#[test]
-fn channel_citations_use_the_template_and_keep_code_examples_literal() {
-    let mut cfg = config();
-    let marker = r#":codex-file-citation{path="Z:\tmp\清单{新版}.xlsx" purpose="source" sheet="物料" range="B3:C4"}"#;
-    let original = format!("见{marker}，语法 `{marker}`。");
-    let defaults = Templates::from_config(&cfg).unwrap();
-    assert_eq!(
-        channel_text(&original, &defaults).unwrap(),
-        format!("见（来源：清单{{新版}}.xlsx · 物料 · B3:C4），语法 `{marker}`。")
-    );
-    cfg.added_prompts
-        .insert("file_citation".into(), "[<file.reference>]".into());
-    let custom = Templates::from_config(&cfg).unwrap();
-    assert_eq!(
-        channel_text(marker, &custom).unwrap(),
-        "[清单{新版}.xlsx · 物料 · B3:C4]"
-    );
 }
 
 #[test]
@@ -132,20 +131,32 @@ fn no_reply_does_not_create_a_message_or_suppress_an_explicit_copy() {
 }
 
 #[test]
-fn copies_choose_the_first_ilink_only_when_the_person_is_the_same() {
+fn copies_deliver_to_all_enabled_notification_targets_of_contact() {
     let mut cfg = config();
-    cfg.sources[0].label = "乙 iLink".into();
-    cfg.sources[0].person_id = "person-one".into();
-    cfg.sources[1].person_id = "person-one".into();
-    cfg.sources.swap(0, 1);
-    cfg.sources[0].codex_enabled = Some(false);
+    // Add a second writable channel (WeCom) on the same Contact "乙".
+    cfg.contacts[1].channels.push(bridge::model::Channel {
+        id: "wecom:yi".into(),
+        platform: bridge::model::Platform::WeCom,
+        ..Default::default()
+    });
     let copy = |cfg: &Config| plan(cfg, ORIGIN, "thread", "[[CC:乙]]正文[[/CC]]");
-    let sent = copy(&cfg);
-    assert_eq!(sent.deliveries.len(), 1);
-    assert_eq!(sent.deliveries[0].target, OTHER);
-    cfg.sources[0].notifications_enabled = Some(false);
-    assert_eq!(copy(&cfg).deliveries[0].target, ORIGIN);
-    cfg.sources[1].person_id = "person-two".into();
+    let both = copy(&cfg);
+    assert!(both.errors.is_empty());
+    assert_eq!(
+        both.deliveries
+            .iter()
+            .map(|d| d.target.as_str())
+            .collect::<Vec<_>>(),
+        [OTHER, "wecom:yi"]
+    );
+    // Muting the first channel still delivers to the remaining enabled notification channel.
+    cfg.channel_mut(OTHER).unwrap().notifications = false;
+    let remaining = copy(&cfg);
+    assert_eq!(remaining.deliveries.len(), 1);
+    assert_eq!(remaining.deliveries[0].target, "wecom:yi");
+
+    // Duplicate contact names must error rather than guessing.
+    cfg.contacts[0].name = "乙".into();
     let conflict = copy(&cfg);
     assert_eq!(conflict.errors.len(), 1);
     assert!(conflict.deliveries.is_empty());
@@ -154,7 +165,7 @@ fn copies_choose_the_first_ilink_only_when_the_person_is_the_same() {
 #[test]
 fn muted_outlet_keeps_normal_replies_but_receives_no_copies_or_briefings() {
     let mut cfg = config();
-    cfg.sources[1].notifications_enabled = Some(false);
+    cfg.channel_mut(OTHER).unwrap().notifications = false;
     let reply = plan(
         &cfg,
         OTHER,
@@ -167,28 +178,21 @@ fn muted_outlet_keeps_normal_replies_but_receives_no_copies_or_briefings() {
     assert_eq!(reply.deliveries[1].target, ORIGIN);
     assert_eq!(reply.errors, ["乙 已关闭通知和抄送"]);
     assert!(!serde_json::to_string(&reply).unwrap().contains("私密"));
-    let report = briefing(&cfg, "thread", "简报");
-    assert_eq!(report.deliveries.len(), 1);
-    assert_eq!(report.deliveries[0].target, ORIGIN);
+    let vc = cfg.virtual_channel(VIRTUAL_BRIEFING).unwrap();
+    let report = plan_virtual(&cfg, vc, "thread", "简报");
+    assert!(report.deliveries.is_empty());
     assert_eq!(report.errors, reply.errors);
 }
 
 #[test]
-fn exact_unique_name_with_aliases_but_no_guessing() {
+fn exact_unique_contact_name_no_partial_or_duplicate_guessing() {
     let mut cfg = config();
-    let recipient = cfg.sources.iter_mut().find(|s| s.id == OTHER).unwrap();
-    recipient.label = "姓名乙 iLink".into();
-    let output = "[[CC:乙]]仅个人微信名称[[/CC]][[CC:姓名乙]]iLink 名称[[/CC]]";
-    let copies = plan(&cfg, ORIGIN, "origin", output);
-    assert!(copies.errors.is_empty());
-    assert_eq!(copies.deliveries.len(), 2);
-    assert!(copies.deliveries.iter().all(|d| d.target == OTHER));
-    cfg.sources[0].label = "乙 iLink".into();
+    cfg.contacts[0].name = "乙".into();
     let failed = plan(
         &cfg,
         ORIGIN,
         "origin",
-        "正文[[CC:乙]]同名内容[[/CC]][[CC:姓名]]禁止部分匹配[[/CC]]",
+        "正文[[CC:乙]]同名内容[[/CC]][[CC:测]]禁止部分匹配[[/CC]]",
     );
     assert_eq!(failed.deliveries.len(), 1);
     assert_eq!(failed.deliveries[0].content, "正文");
@@ -243,22 +247,37 @@ fn invalid_or_nested_copies_do_not_leak_content() {
 }
 
 #[test]
-fn briefing_only_copies_once_to_each_configured_target() {
-    let report = briefing(
-        &config(),
-        "daily-thread",
-        "今日简报\n[[CC:甲]]额外动作[[/CC]]",
+fn virtual_channels_have_no_reply_target_and_deliver_only_single_cc_or_explicit_cc() {
+    let cfg = config();
+    let briefing = cfg.virtual_channel(VIRTUAL_BRIEFING).unwrap();
+    let single = plan_virtual(&cfg, briefing, "daily-thread", "今日简报");
+    assert_eq!(single.deliveries.len(), 1);
+    assert_eq!(single.deliveries[0].kind, Kind::Copy);
+    assert_eq!(single.deliveries[0].target, OTHER);
+    assert_eq!(single.deliveries[0].recipient, "乙");
+    assert_eq!(
+        single.deliveries[0].source_session_id.as_deref(),
+        Some("daily-thread")
     );
-    assert_eq!(report.deliveries.len(), 2);
-    for (delivery, target) in report.deliveries.iter().zip([ORIGIN, OTHER]) {
-        assert_eq!(delivery.kind, Kind::Briefing);
-        assert_eq!(delivery.target, target);
-        assert_eq!(delivery.source_session_id.as_deref(), Some("daily-thread"));
-        assert_eq!(delivery.content, "今日简报");
-    }
-    let empty = briefing(&config(), "daily-thread", "[[NO_REPLY]]");
-    assert!(empty.deliveries.is_empty());
-    assert!(!empty.errors.is_empty());
+    assert_eq!(single.deliveries[0].content, "今日简报");
+
+    // Explicit [[CC:...]] overrides auto-CC and leaves main text unsent (no reply peer).
+    let ops = cfg.virtual_channel(VIRTUAL_SELF_OPS).unwrap();
+    let explicit = plan_virtual(
+        &cfg,
+        ops,
+        "ops-thread",
+        "内部排查笔记（不发给用户）\n[[CC:甲]]iLink 连续异常[[/CC]]",
+    );
+    assert_eq!(explicit.deliveries.len(), 1);
+    assert_eq!(explicit.deliveries[0].kind, Kind::Copy);
+    assert_eq!(explicit.deliveries[0].target, ORIGIN);
+    assert_eq!(explicit.deliveries[0].content, "iLink 连续异常");
+
+    // Healthy patrol with [[NO_REPLY]] produces zero deliveries and zero errors.
+    let quiet = plan_virtual(&cfg, ops, "ops-thread", "[[NO_REPLY]]");
+    assert!(quiet.deliveries.is_empty());
+    assert!(quiet.errors.is_empty());
 }
 
 #[test]

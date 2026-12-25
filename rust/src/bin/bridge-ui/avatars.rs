@@ -1,27 +1,24 @@
-//! Match configured WeChat sources to the existing local avatar cache.
-use bridge::config::{Config, SourceKind};
+//! Match configured WeChat channels to the existing local avatar cache.
+use bridge::{config::Config, model::Platform};
 use std::{
     collections::HashMap, fs, os::windows::process::CommandExt, path::Path, process::Command,
 };
 use windows_reactor::EncodedImage;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-pub(super) fn load(python: &Path, cfg: &Config) -> HashMap<usize, EncodedImage> {
-    let contacts = cfg
-        .sources
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| matches!(s.kind(), SourceKind::Personal | SourceKind::WeChatGroup))
-        .map(|(i, s)| (s.id.as_str(), i))
-        .collect::<HashMap<_, _>>();
-    if contacts.is_empty() || !cfg.state_dir.join("avatars").is_dir() {
+pub(super) fn load(python: &Path, cfg: &Config) -> HashMap<String, EncodedImage> {
+    let ids: Vec<&str> = cfg
+        .all_channels()
+        .filter(|(_, ch)| ch.platform == Platform::WeChat)
+        .map(|(_, ch)| ch.id.as_str())
+        .collect();
+    if ids.is_empty() || !cfg.state_dir.join("avatars").is_dir() {
         return HashMap::new();
     }
 
-    let keys = keys(python, &cfg.state_dir, "cached", contacts.keys().copied());
-    contacts
-        .into_iter()
-        .filter_map(|(id, index)| Some((index, image(&cfg.state_dir, keys.get(id)?)?)))
+    let keys = keys(python, &cfg.state_dir, "cached", ids.iter().copied());
+    ids.into_iter()
+        .filter_map(|id| Some((id.to_owned(), image(&cfg.state_dir, keys.get(id)?)?)))
         .collect()
 }
 

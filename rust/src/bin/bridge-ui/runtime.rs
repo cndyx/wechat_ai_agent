@@ -168,7 +168,7 @@ impl Runtime {
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .arg("--config")
-            .arg(self.dir.join("bridge2.yaml"))
+            .arg(self.dir.join("bridge.yaml"))
             .arg("--templates")
             .arg(self.dir.join("templates.yaml"))
             .arg(action);
@@ -238,8 +238,8 @@ impl Runtime {
         Ok(report)
     }
 
-    pub fn models(&self) -> Result<Vec<String>> {
-        bridge::codex_client::probe(&self.cli, Duration::from_secs(15))
+    pub fn probe(&self) -> Result<bridge::codex_client::ProbeInfo> {
+        bridge::codex_client::probe_info(&self.cli, Duration::from_secs(15))
     }
 }
 

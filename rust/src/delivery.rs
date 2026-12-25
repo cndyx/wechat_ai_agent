@@ -1,12 +1,14 @@
 //! Build delivery plans from final model output. No filesystem or network I/O.
-use crate::config::{Config, SourceKind};
-use crate::templates::Templates;
+use crate::config::Config;
+use crate::model::{Platform, VirtualChannel};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+
+pub const ACTIONS: &str = "[[FILE:文件的完整绝对路径]]\n[[CC:收件人姓名]]抄送内容[[/CC]]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,7 +17,6 @@ pub enum Kind {
     File,
     Image,
     Copy,
-    Briefing,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -28,10 +29,18 @@ pub struct Delivery {
     pub source_session_id: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CopyFailure {
+    pub recipient: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Plan {
     pub deliveries: Vec<Delivery>,
     pub errors: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub copy_failures: Vec<CopyFailure>,
 }
 
 // Keep offsets into the original UTF-8 string. Code examples must never
@@ -95,54 +104,6 @@ struct Reply {
     errors: Vec<String>,
 }
 
-const CITATION: &str = r#":codex-file-citation\{((?:[^"{}]|"(?:\\.|[^"\\])*")*)\}"#;
-
-fn citation_fields(fields: &str) -> BTreeMap<&str, &str> {
-    static FIELD: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"(\w+)="((?:\\.|[^"\\])*)""#).unwrap());
-    FIELD
-        .captures_iter(fields)
-        .map(|field| {
-            let (_, [key, value]) = field.extract();
-            (key, value)
-        })
-        .collect()
-}
-
-/// Render references for text-only chat before computing the byte limit.
-pub fn channel_text(text: &str, templates: &Templates) -> anyhow::Result<String> {
-    static MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(CITATION).unwrap());
-    if !text.contains(":codex-file-citation{") {
-        return Ok(text.into());
-    }
-    let visible = outside_code(text);
-    let mut output = String::new();
-    let mut pos = 0;
-    for marker in MARKER.captures_iter(&visible) {
-        let (whole, [raw]) = marker.extract();
-        let start = marker.get(0).unwrap().start();
-        output.push_str(&text[pos..start]);
-        pos = start + whole.len();
-        let fields = citation_fields(raw);
-        let get = |key: &str| fields.get(key).copied().unwrap_or_default();
-        let name = get("path")
-            .trim_end_matches(['/', '\\'])
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default();
-        if !name.is_empty() {
-            let reference = [name, get("sheet"), get("range")]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            output.push_str(&templates.render("file_citation", &[("file.reference", &reference)])?);
-        }
-    }
-    output.push_str(&text[pos..]);
-    Ok(output)
-}
-
 /// A single Unicode scalar is always kept intact.
 pub fn split_text(mut text: &str, max_bytes: usize) -> Vec<String> {
     let mut parts = Vec::new();
@@ -179,8 +140,7 @@ fn parse(output: &str) -> Reply {
     static ACTIONS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(&[
             r"\[\[CC:(?:([^\]\r\n]*)\]\])?|\[\[/CC\]\]|\[\[FILE:([^\r\n]*?)\]\]",
-            CITATION,
-            r#"!\[(?:\\.|[^\]\r\n])*\]\(\s*(<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))*?)\s*(?:\s+"[^"\r\n]*")?\)"#
+            r#"!\[(?:\\.|[^\]\r\n])*\]\(\s*(<[^>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))*?)\s*(?:\s+"[^"\r\n]*")?\)"#,
         ].join("|")).unwrap()
     });
     let visible = outside_code(output);
@@ -199,14 +159,7 @@ fn parse(output: &str) -> Reply {
                 let path = captures
                     .get(2)
                     .map(|m| m.as_str().trim().to_owned())
-                    .or_else(|| {
-                        let fields = citation_fields(captures.get(3)?.as_str());
-                        fields
-                            .get("path")
-                            .filter(|_| fields.get("purpose") == Some(&"output"))
-                            .map(|s| s.to_string())
-                    })
-                    .or_else(|| markdown_image(captures.get(4)?.as_str()));
+                    .or_else(|| markdown_image(captures.get(3)?.as_str()));
                 if let Some(path) = path {
                     if !path.is_empty() && !reply.files.contains(&path) {
                         reply.files.push(path);
@@ -256,35 +209,25 @@ fn parse(output: &str) -> Reply {
     reply
 }
 
-fn copy_target<'a>(config: &'a Config, name: &str) -> Result<&'a str, String> {
-    let targets: BTreeSet<_> = config
-        .sources
+fn copy_targets<'a>(config: &'a Config, name: &str) -> Result<Vec<&'a str>, &'static str> {
+    let mut people = config
+        .contacts
         .iter()
-        .filter_map(|source| match source.kind() {
-            SourceKind::ILink if source.label.strip_suffix(" iLink") == Some(name) => {
-                Some(source.id.as_str())
-            }
-            SourceKind::Personal if source.label == name => {
-                config.person_ilink(source).map(|link| link.id.as_str())
-            }
-            _ => None,
-        })
-        .collect();
-    // Resolve identity before filtering. Muting one namesake cannot identify the other.
-    let mut matches = config
-        .sources
-        .iter()
-        .filter(|s| targets.contains(s.id.as_str()));
-    let mut people = matches.clone();
-    let missing = || format!("{name} 未找到唯一对应的 iLink 联系人");
-    let first = people.next().ok_or_else(missing)?;
-    if people.any(|s| first.person_id.is_empty() || s.person_id != first.person_id) {
-        return Err(missing());
+        .filter(|contact| !contact.is_group() && contact.name == name);
+    let missing = "未找到唯一对应的联系人";
+    let contact = people.next().ok_or(missing)?;
+    if people.next().is_some() {
+        return Err(missing);
     }
-    matches
-        .find(|s| s.allows_notifications())
-        .map(|s| s.id.as_str())
-        .ok_or_else(|| format!("{name} 已关闭通知和抄送"))
+    let targets: Vec<_> = contact
+        .notification_targets()
+        .into_iter()
+        .map(|ch| ch.id.as_str())
+        .collect();
+    if targets.is_empty() {
+        return Err("已关闭通知和抄送");
+    }
+    Ok(targets)
 }
 
 pub(crate) fn file_kind(path: &str) -> Kind {
@@ -317,56 +260,110 @@ pub fn plan(config: &Config, reply_to: &str, source_session_id: &str, output: &s
         plan.deliveries.push(main(Kind::Reply, reply.body));
     }
     for file in reply.files {
-        if reply_to.starts_with("ilink:") {
+        let supports_file = config
+            .channel(reply_to)
+            .map_or_else(|| reply_to.starts_with("ilink:"), |(_, ch)| ch.platform == Platform::ILink);
+        if supports_file {
             plan.deliveries.push(main(file_kind(&file), file));
         } else {
             plan.errors.push("当前出口不支持文件发送".into());
         }
     }
     for (recipient, content) in reply.copies {
-        match copy_target(config, &recipient) {
-            Ok(target) => plan.deliveries.push(Delivery {
-                kind: Kind::Copy,
-                target: target.into(),
-                recipient,
-                content,
-                source_session_id: Some(source_session_id.into()),
-            }),
-            Err(error) => plan.errors.push(error),
+        match copy_targets(config, &recipient) {
+            Ok(targets) => {
+                for target in targets {
+                    plan.deliveries.push(Delivery {
+                        kind: Kind::Copy,
+                        target: target.into(),
+                        recipient: recipient.clone(),
+                        content: content.clone(),
+                        source_session_id: Some(source_session_id.into()),
+                    });
+                }
+            }
+            Err(reason) => {
+                plan.errors.push(format!("{recipient} {reason}"));
+                plan.copy_failures.push(CopyFailure {
+                    recipient,
+                    reason: reason.into(),
+                });
+            }
         }
     }
     plan
 }
 
-/// The recipient list is a configuration choice, never a model instruction.
-pub fn briefing(config: &Config, source_session_id: &str, output: &str) -> Plan {
+/// Virtual channels have no inbound chat peer (`reply_to = ""`).
+/// Meaningful output is delivered only via CC:
+/// - Explicit `[[CC:姓名]]...[[/CC]]` blocks in model output always route to their recipients;
+/// - Otherwise, if the model produced non-empty text (not `[[NO_REPLY]]`) and this virtual
+///   channel has a single configured `cc_to` target, send it as a single CC to that target.
+pub fn plan_virtual(
+    config: &Config,
+    virtual_channel: &VirtualChannel,
+    source_session_id: &str,
+    output: &str,
+) -> Plan {
     let reply = parse(output);
     let mut plan = Plan {
         errors: reply.errors,
         ..Default::default()
     };
-    if reply.body.is_empty() {
-        plan.errors.push("每日简报正文为空".into());
+    if !reply.copies.is_empty() {
+        for (recipient, content) in reply.copies {
+            match copy_targets(config, &recipient) {
+                Ok(targets) => {
+                    for target in targets {
+                        plan.deliveries.push(Delivery {
+                            kind: Kind::Copy,
+                            target: target.into(),
+                            recipient: recipient.clone(),
+                            content: content.clone(),
+                            source_session_id: Some(source_session_id.into()),
+                        });
+                    }
+                }
+                Err(reason) => {
+                    plan.errors.push(format!("{recipient} {reason}"));
+                    plan.copy_failures.push(CopyFailure {
+                        recipient,
+                        reason: reason.into(),
+                    });
+                }
+            }
+        }
         return plan;
     }
-    for target in &config.daily_briefing.recipients {
-        let Some(source) = config.source(target) else {
-            plan.errors.push(format!("简报出口未登记 {target}"));
-            continue;
-        };
-        let name = source.label.strip_suffix(" iLink").unwrap_or(&source.label);
-        if !source.allows_notifications() {
-            plan.errors.push(format!("{name} 已关闭通知和抄送"));
-            continue;
-        }
-        plan.deliveries.push(Delivery {
-            kind: Kind::Briefing,
-            target: target.clone(),
-            content: reply.body.clone(),
-            recipient: name.into(),
-            source_session_id: Some(source_session_id.into()),
-        });
+    if reply.body.is_empty() || virtual_channel.cc_to.is_empty() {
+        return plan;
     }
+    let target = &virtual_channel.cc_to;
+    let Some((contact, ch)) = config.channel(target) else {
+        let reason = "抄送出口未登记";
+        plan.errors.push(format!("{target} {reason}"));
+        plan.copy_failures.push(CopyFailure {
+            recipient: target.clone(),
+            reason: reason.into(),
+        });
+        return plan;
+    };
+    if !ch.allows_notifications() {
+        let reason = "已关闭通知和抄送";
+        plan.errors.push(format!("{} {reason}", contact.name));
+        plan.copy_failures.push(CopyFailure {
+            recipient: contact.name.clone(),
+            reason: reason.into(),
+        });
+        return plan;
+    }
+    plan.deliveries.push(Delivery {
+        kind: Kind::Copy,
+        target: target.clone(),
+        content: reply.body,
+        recipient: contact.name.clone(),
+        source_session_id: Some(source_session_id.into()),
+    });
     plan
 }
 

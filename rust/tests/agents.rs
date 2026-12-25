@@ -44,10 +44,17 @@ fn codex_start_and_steer_keep_rendered_image_order_and_target_the_exact_turn() {
         {"type":"localImage","path":r"C:\图\A.png"},
     ]);
     assert_eq!(
-        codex::turn_start(3, "thread", "demo", &input),
+        codex::turn_start(3, "thread", "demo", "medium", &input),
         json!({
             "id":3,"method":"turn/start",
             "params":{"threadId":"thread","input":items,"model":"demo","effort":"medium"}
+        })
+    );
+    assert_eq!(
+        codex::turn_start(3, "thread", "", "", &input),
+        json!({
+            "id":3,"method":"turn/start",
+            "params":{"threadId":"thread","input":items}
         })
     );
     assert_eq!(

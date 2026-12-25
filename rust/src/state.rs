@@ -1,5 +1,5 @@
 //! Offline inspection. This reader never advances a cursor or consumes a QR welcome.
-use crate::config::{BRIEFING, Config, SourceKind};
+use crate::config::Config;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::Value;
@@ -15,6 +15,7 @@ pub struct State {
 
 #[derive(Deserialize)]
 struct Bindings {
+    #[serde(default)]
     account: String,
     backend: Option<String>,
     sessions: BTreeMap<String, String>,
@@ -24,11 +25,6 @@ struct Bindings {
 struct Cursor {
     bot_id: String,
     cursor: String,
-}
-
-#[derive(Deserialize)]
-struct ReportState {
-    session_id: Option<String>,
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
@@ -55,36 +51,49 @@ impl State {
         let saved = read::<Bindings>(&dir.join("sessions.json"))?;
         let mut same_backend = true;
         if let Some(saved) = saved {
-            ensure!(saved.account == config.account, "状态目录属于其他微信账号");
+            if config.wechat.is_configured() && !saved.account.is_empty() {
+                ensure!(
+                    saved.account == config.wechat.account,
+                    "状态目录属于其他微信账号"
+                );
+            }
             same_backend = saved.backend.as_deref().unwrap_or("codex") == config.backend;
             if same_backend {
                 (state.bindings, state.inactive) =
                     saved.sessions.into_iter().partition(|(id, _)| {
-                        config.source(id).is_some_and(|s| {
-                            s.kind() != SourceKind::Briefing && config.owns_session(s)
-                        })
+                        config
+                            .channel(id)
+                            .is_some_and(|(contact, ch)| config.owns_session(contact, ch))
+                            || config
+                                .virtual_channel(id)
+                                .is_some_and(|vc| vc.session.enabled)
                     });
             }
         }
 
-        for source in &config.sources {
-            if same_backend && config.owns_session(source) {
-                if let Some(id) = &source.native_id {
-                    state.bindings.insert(source.id.clone(), id.clone());
-                }
-                if source.kind() == SourceKind::Briefing
-                    && let Some(id) = read::<ReportState>(&dir.join("briefings/state.json"))?
-                        .and_then(|s| s.session_id)
+        if same_backend {
+            for (contact, ch) in config.all_channels() {
+                if config.owns_session(contact, ch)
+                    && let Some(id) = &ch.session.native_id
                 {
-                    state.bindings.insert(BRIEFING.into(), id);
+                    state.bindings.insert(ch.id.clone(), id.clone());
                 }
             }
-            let account = &source.ilink_account;
-            if source.kind() == SourceKind::ILink && !state.cursors.contains_key(account) {
+            for vc in &config.virtual_channels {
+                if vc.session.enabled
+                    && let Some(id) = &vc.session.native_id
+                {
+                    state.bindings.insert(vc.id.clone(), id.clone());
+                }
+            }
+        }
+
+        for account in config.ilink_accounts() {
+            if !state.cursors.contains_key(account) {
                 let path = dir.join("ilink/accounts").join(account).join("cursor.json");
                 if let Some(cursor) = read::<Cursor>(&path)? {
-                    state.bot_ids.insert(account.clone(), cursor.bot_id);
-                    state.cursors.insert(account.clone(), cursor.cursor);
+                    state.bot_ids.insert(account.to_owned(), cursor.bot_id);
+                    state.cursors.insert(account.to_owned(), cursor.cursor);
                 }
             }
         }
@@ -92,12 +101,9 @@ impl State {
     }
 }
 
-/// Load only the configured account's quote cache, not its login data.
+/// Load only the configured iLink account's quote cache, not its login data.
 pub fn references(config: &Config, account: &str) -> Result<Value> {
-    ensure!(
-        !account.is_empty() && config.sources.iter().any(|s| s.ilink_account == account),
-        "iLink 账号未登记"
-    );
+    ensure!(config.has_ilink_account(account), "iLink 账号未登记");
     let path = config
         .state_dir
         .join("ilink/accounts")

@@ -29,18 +29,20 @@ fn provision(root: &Path, login: &Login) -> Result<PathBuf> {
     fs::write(
         &path,
         format!(
-            r#"account: trial
-personal_wechat_send: false
-state_dir: state
+            r#"state_dir: state
 working_directory: workspace
-private_instructions: trial-role
-added_prompts:
+roles:
+  private: trial-role
+templates:
   welcome: greet
   usage_ilink: guide
-sources:
-  - id: ilink:{account}:peer-a
-    ilink_account: "{account}"
-    label: Test iLink
+contacts:
+  - id: person-test
+    name: Test
+    kind: person
+    channels:
+      - id: ilink:{account}:peer-a
+        platform: ilink
 "#
         ),
     )?;
@@ -73,7 +75,6 @@ fn rejects_shared_state_foreign_login_pinned_thread_and_second_listener() -> Res
     fs::write(&other, &text)?;
     assert!(Trial::open(&other, None).is_err());
     for (key, invalid) in [
-        ("account: trial", "account: elsewhere"),
         ("state_dir: state", "state_dir: ../state"),
         (
             "working_directory: workspace",
@@ -81,15 +82,16 @@ fn rejects_shared_state_foreign_login_pinned_thread_and_second_listener() -> Res
         ),
         ("peer-a", "peer-b"),
         (
-            "label: Test iLink",
-            "label: Test iLink\n    session_id: existing",
+            "peer-a",
+            "peer-a\n        session:\n          native_id: existing",
         ),
         (
-            "sources:",
-            "sources:\n  - {id: wecom:someone, label: Second}",
+            "platform: ilink",
+            "platform: ilink\n  - id: person-wecom\n    name: Second\n    kind: person\n    channels:\n      - { id: wecom:someone, platform: wecom }",
         ),
     ] {
-        fs::write(&path, text.replace(key, invalid))?;
+        let modified = text.replace(key, invalid);
+        fs::write(&path, modified)?;
         assert!(Trial::open(&path, None).is_err(), "{invalid}");
     }
     fs::write(&path, text)?;
@@ -263,8 +265,10 @@ fn bind_sends_only_the_bot_card_without_changing_bindings_or_starting_codex() ->
         ]
     });
     let path = provision(dir.path(), &login)?;
-    let config =
-        fs::read_to_string(&path)? + "    codex_enabled: false\n    notifications_enabled: false\n";
+    let mut cfg = bridge::config::Config::parse_raw(&fs::read_to_string(&path)?)?;
+    cfg.contacts[0].channels[0].session.enabled = false;
+    cfg.contacts[0].channels[0].notifications = false;
+    let config = serde_yaml_ng::to_string(&cfg)?;
     fs::write(&path, &config)?;
     fs::write(dir.path().join("state/wechat-contact-qr.jpg"), b"test-card")?;
     Trial::open(&path, None)?.run(fake_codex("")?, true)?;
@@ -383,7 +387,7 @@ fn staged_file_and_photo_reach_one_voice_turn_and_return_to_its_context() -> Res
         $body=$turn.input[0].text
         if (!$body.Contains('return-both') -or $turn.input.Count -ne 2 -or $turn.input[1].type -ne 'localImage') { throw 'bad batch' }
         $items=($body.Split([char]10)[-1] | ConvertFrom-Json).用户预先发送的资料
-        $path=$items[0].Split('|')[1].TrimEnd(']')
+        $path=$items[0].路径
         $picture=$turn.input[1].path
         if ($items.Count -ne 2 -or ![IO.File]::Exists($path) -or ![IO.File]::Exists($picture)) { throw 'missing attachment' }
         $result='[[FILE:'+$path.Replace('\','/')+']][[FILE:'+$picture.Replace('\','/')+']]'
@@ -451,19 +455,22 @@ fn independent_wechat_uses_its_own_thread_and_disabled_ilinks_context() -> Resul
     });
     let path = provision(dir.path(), &login)?;
     let id = format!("ilink:{}:peer-a", account_id(&login.ilink_bot_id));
-    let mut cfg: Value = serde_yaml_ng::from_str(&fs::read_to_string(&path)?)?;
-    cfg["wechat_account"] = json!("wxid_self");
-    cfg["sources"][0]["codex_enabled"] = json!(false);
-    cfg["sources"][0]["person_id"] = json!("owner");
-    cfg["sources"].as_array_mut().unwrap().push(json!({
-        "id":"wxid_peer", "label":"甲", "person_id":"owner", "codex_enabled":true
-    }));
+    let mut cfg: bridge::config::Config =
+        bridge::config::Config::parse_raw(&fs::read_to_string(&path)?)?;
+    cfg.wechat.account = "wxid_self".into();
+    cfg.channel_mut(&id).unwrap().session.enabled = false;
+    cfg.contacts[0].channels.push(bridge::model::Channel {
+        id: "wxid_peer".into(),
+        platform: bridge::model::Platform::WeChat,
+        notifications: false,
+        ..Default::default()
+    });
     fs::write(&path, serde_yaml_ng::to_string(&cfg)?)?;
     let sessions = dir.path().join("state/sessions.json");
     fs::write(
         &sessions,
         serde_json::to_vec(&json!({
-            "account":"trial", "backend":"codex", "sessions":{id.clone():"on-hold","removed":"old"}
+            "account":"wxid_self", "backend":"codex", "sessions":{id.clone():"on-hold","removed":"old"}
         }))?,
     )?;
     let script = dir.path().join("mock.py");

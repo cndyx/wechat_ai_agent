@@ -1,7 +1,7 @@
 use bridge::{
     config::Config,
     editor::Editor,
-    templates::{DEFAULTS, Templates},
+    templates::{Catalog, Templates},
 };
 use std::fs;
 use tempfile::tempdir;
@@ -10,16 +10,16 @@ use tempfile::tempdir;
 fn full_catalog_and_roles_round_trip_through_bridge() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("第五版.yaml");
+    let catalog = Catalog::global();
+    let defaults_yaml = catalog.export_flat_yaml();
     let original = format!(
-        "{DEFAULTS}\n# 角色\nrole.private: 私聊\nrole.group: |-\n  群聊\nrole.general: '通用'\n"
+        "{defaults_yaml}\n# 角色\nrole.private: 私聊\nrole.group: |-\n  群聊\nrole.general: '通用'\n"
     );
     fs::write(&path, &original).unwrap();
     let mut editor = Editor::load(&path).unwrap();
-    let defaults = Templates::new(&Default::default()).unwrap();
-    let catalog = defaults.catalog();
-    assert_eq!(catalog.len(), 85);
-    for (_, _, key, text) in catalog {
-        assert_eq!(editor.body(key), Some(text), "{key}");
+    assert_eq!(catalog.templates.len(), 39);
+    for spec in &catalog.templates {
+        assert_eq!(editor.body(&spec.key), Some(spec.body.as_str()), "{}", spec.key);
     }
     editor.validate("role.private", "<literal.text>").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -27,16 +27,15 @@ fn full_catalog_and_roles_round_trip_through_bridge() {
     editor.save("role.private", "<literal.text>").unwrap();
     editor.save("role.group", "群聊\r\n第二行").unwrap();
     editor.save("role.general", "").unwrap();
-    editor.save("ilink_reply", "💬 <reply.content>").unwrap();
+    editor.save("private_reply", "💬 <content>").unwrap();
 
-    let cfg =
-        Config::load_with_templates("../tests/fixtures/v1.1/sample.yaml", Some(&path)).unwrap();
-    assert_eq!(cfg.added_prompts.len(), 85);
-    assert_eq!(cfg.private_instructions, "<literal.text>");
-    assert_eq!(cfg.instructions, "群聊\n第二行");
-    assert_eq!(cfg.general_instructions, "");
-    assert_eq!(cfg.added_prompts["ilink_reply"], "💬 <reply.content>");
-    Templates::from_config(&cfg).unwrap();
+    let cfg = Config::load_with_templates("tests/fixtures/demo.yaml", Some(&path)).unwrap();
+    assert_eq!(cfg.templates.len(), 39);
+    assert_eq!(cfg.roles.private, "<literal.text>");
+    assert_eq!(cfg.roles.group, "群聊\n第二行");
+    assert_eq!(cfg.roles.general, "");
+    assert_eq!(cfg.templates["private_reply"], "💬 <content>");
+    Templates::new(&cfg.templates).unwrap();
 }
 
 #[test]
@@ -44,21 +43,19 @@ fn preserve_bytes_around_changed_body_even_with_bom_and_crlf() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("测试.yaml");
     let before =
-        "\u{feff}# 中文注释\r\nrole.group: '不改 # 💬'\r\n\r\n# 模板\r\nilink_reply: |-  # 保留";
+        "\u{feff}# 中文注释\r\nrole.group: '不改 # 💬'\r\n\r\n# 模板\r\nprivate_reply: |-  # 保留";
     let after = "\r\n\r\n# 顺序不变\r\nrole.general: 原样保留";
-    let raw = format!("{before}\r\n  旧\r\n\r\n  <reply.content>{after}");
+    let raw = format!("{before}\r\n  旧\r\n\r\n  <content>{after}");
     fs::write(&path, &raw).unwrap();
     let mut editor = Editor::load(&path).unwrap();
-    editor
-        .save("ilink_reply", "旧\r\n\r\n<reply.content>")
-        .unwrap();
+    editor.save("private_reply", "旧\r\n\r\n<content>").unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), raw);
     editor
-        .save("ilink_reply", "新\n\n# 正文\n<reply.content>")
+        .save("private_reply", "新\n\n# 正文\n<content>")
         .unwrap();
     assert_eq!(
         fs::read_to_string(&path).unwrap(),
-        format!("{before}\r\n  新\r\n\r\n  # 正文\r\n  <reply.content>{after}")
+        format!("{before}\r\n  新\r\n\r\n  # 正文\r\n  <content>{after}")
     );
 }
 
@@ -120,7 +117,7 @@ fn invalid_edits_keep_both_memory_and_file_unchanged() {
         ("unknown", "值", "未知模板"),
         ("file", "缺少路径", "file.path"),
         ("file", "<file.path> <file.unsupported>", "不支持"),
-        ("ilink_reply", "<reply.content><reply.content>", "恰好"),
+        ("private_reply", "<content><content>", "恰好"),
     ] {
         assert!(
             editor

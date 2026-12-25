@@ -85,10 +85,19 @@ pub mod codex {
         items
     }
 
-    pub fn turn_start(id: u64, native_id: &str, model: &str, request: &AgentRequest) -> Value {
-        let mut params = json!({"threadId":native_id,"input":input(request),"effort":"medium"});
+    pub fn turn_start(
+        id: u64,
+        native_id: &str,
+        model: &str,
+        effort: &str,
+        request: &AgentRequest,
+    ) -> Value {
+        let mut params = json!({"threadId":native_id,"input":input(request)});
         if !model.is_empty() {
             params["model"] = model.into();
+        }
+        if !effort.is_empty() {
+            params["effort"] = effort.into();
         }
         rpc(id, "turn/start", params)
     }

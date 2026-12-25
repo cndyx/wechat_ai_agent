@@ -3,15 +3,17 @@
 use crate::{
     agents::{AgentEvent, AgentRequest, codex::Turn},
     codex_client::CodexClient,
-    config::{Config, Source, SourceKind},
+    config::Config,
     delivery::{ImageDedup, Kind, Receipt, Status},
     ilink::{self, Client},
     message::{Message, MessageItem},
+    model::{Channel, Contact, Platform},
     pair::lock_trial,
-    routing::resolve,
+    prompt,
     service::{Effect, Service},
     session::{Action, SteerResult},
     state::State,
+    templates::OutboundPart,
     wechat::Listener,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -94,8 +96,7 @@ impl Trial {
         let lock = lock_trial(root)?;
         let cfg = Config::load_with_templates(&path, templates)?;
         ensure!(
-            cfg.account == "trial"
-                && cfg.backend == "codex"
+            cfg.backend == "codex"
                 && cfg.state_dir == root.join("state")
                 && cfg.working_directory == root.join("workspace")
                 && cfg.working_directory.canonicalize()? == canonical.join("workspace"),
@@ -112,9 +113,8 @@ impl Trial {
             relay
                 .service
                 .config
-                .sources
-                .iter()
-                .filter(|s| relay.listens_to_wechat(s))
+                .all_channels()
+                .filter(|(c, ch)| relay.listens_to_wechat(c, ch))
                 .count(),
             relay.service.state.bindings.len()
         );
@@ -140,9 +140,9 @@ impl Trial {
         } else {
             None
         };
-        cfg.wechat_account.clone_from(&cfg.account);
-        cfg.sources.retain(|s| s.kind() != SourceKind::Briefing);
-        cfg.daily_briefing = Default::default();
+        for vc in &mut cfg.virtual_channels {
+            vc.session.enabled = false;
+        }
         Self::build(cfg, lock, None)
     }
 
@@ -161,12 +161,13 @@ impl Trial {
         }
         let mut clients = BTreeMap::new();
         let mut chats = BTreeMap::new();
-        for source in &cfg.sources {
-            ensure!(source.native_id.is_none(), "试验不能指定已有模型会话 ID");
-            let folder = match source.kind() {
-                SourceKind::ILink => {
-                    let account = &source.ilink_account;
-                    let relative = Path::new("ilink/accounts").join(account);
+        for (contact, ch) in cfg.all_channels() {
+            ensure!(ch.session.native_id.is_none(), "试验不能指定已有模型会话 ID");
+            let platform = ch.platform;
+            let folder = match platform {
+                Platform::ILink => {
+                    let account = ch.ilink_account().context("iLink 入口格式错误")?.to_owned();
+                    let relative = Path::new("ilink/accounts").join(&account);
                     let dir = cfg.state_dir.join(&relative);
                     if let Some(root) = trial_root {
                         ensure!(
@@ -179,29 +180,35 @@ impl Trial {
                     if live {
                         login.validate_remote()?;
                         ensure!(
-                            state.bot_ids.get(account) == Some(&login.ilink_bot_id)
-                                && state.cursors.get(account).is_some_and(|s| !s.is_empty()),
+                            state.bot_ids.get(&account) == Some(&login.ilink_bot_id)
+                                && state.cursors.get(&account).is_some_and(|s| !s.is_empty()),
                             "iLink 读取进度缺失或账号不匹配"
                         );
                     }
-                    let client = Client::new(account, login, &dir)?;
-                    ensure!(client.source_id() == source.id, "入口与扫码账号不符");
-                    clients.insert(source.id.clone(), client);
-                    if !source.uses_codex() {
+                    let client = Client::new(&account, login, &dir)?;
+                    ensure!(client.source_id() == ch.id, "入口与扫码账号不符");
+                    clients.insert(ch.id.clone(), client);
+                    if !ch.session.enabled {
                         continue;
                     }
-                    account.clone()
+                    account
                 }
-                _ if !cfg.owns_session(source) => continue,
-                SourceKind::Personal => format!("wechat-{}", ilink::account_id(&source.id)),
-                SourceKind::WeChatGroup => {
+                _ if !cfg.owns_session(contact, ch) => continue,
+                Platform::WeChat if !contact.is_group() => {
+                    format!("wechat-{}", ilink::account_id(&ch.id))
+                }
+                Platform::WeChat => {
+                    let target = ch
+                        .resolve_reply_target(contact, &cfg, None, false)
+                        .unwrap_or_default();
                     ensure!(
-                        cfg.group_target(source).starts_with("ilink:"),
+                        cfg.channel(target)
+                            .is_some_and(|(_, t)| t.platform == Platform::ILink),
                         "试验群聊需指定 iLink 出口"
                     );
-                    format!("group-{}", ilink::account_id(&source.id))
+                    format!("group-{}", ilink::account_id(&ch.id))
                 }
-                _ => bail!("试验仅接入 iLink 和只读个人微信"),
+                Platform::WeCom => bail!("试验仅接入 iLink 和只读个人微信"),
             };
             let workspace = if let Some(root) = trial_root {
                 let path = cfg.working_directory.join(&folder);
@@ -216,7 +223,7 @@ impl Trial {
                 cfg.working_directory.canonicalize()?
             };
             chats.insert(
-                source.id.clone(),
+                ch.id.clone(),
                 Conversation {
                     workspace,
                     ..Default::default()
@@ -224,8 +231,7 @@ impl Trial {
             );
         }
         ensure!(!clients.is_empty(), "请先接入独立 iLink 测试账号");
-        cfg.added_prompts
-            .insert("status_unbound".into(), String::new());
+        cfg.templates.insert("status_unbound".into(), String::new());
         for (key, body) in [
             ("usage_ilink", HELP),
             ("usage_ilink_bound", HELP),
@@ -233,7 +239,7 @@ impl Trial {
             ("clear_ilink", "已清空待交资料，保留当前对话。"),
             ("protocol", PROTOCOL),
         ] {
-            cfg.added_prompts
+            cfg.templates
                 .entry(key.into())
                 .or_insert_with(|| body.into());
         }
@@ -251,22 +257,27 @@ impl Trial {
         })
     }
 
-    fn listens_to_wechat(&self, source: &Source) -> bool {
-        matches!(
-            source.kind(),
-            SourceKind::Personal | SourceKind::WeChatGroup
-        ) && resolve(&self.service.config, &source.id, "", false)
-            .is_ok_and(|r| !r.source_id.is_empty())
+    fn listens_to_wechat(&self, contact: &Contact, ch: &Channel) -> bool {
+        ch.platform == Platform::WeChat
+            && !ch.route(contact, &self.service.config, "", false).session_id.is_empty()
     }
 
     pub fn enable_wechat(&mut self, python: &Path, script: &Path) -> Result<()> {
         ensure!(
-            !self.service.config.wechat_account.is_empty(),
+            self.service.config.wechat.is_configured(),
             "请先登记个人微信小号和来源"
         );
         // Keep non-listening contacts available for group senders and copy lookup.
         let mut listener = self.service.config.clone();
-        listener.sources.retain(|s| self.listens_to_wechat(s));
+        for contact in &mut listener.contacts {
+            let mut kept = Vec::new();
+            for ch in &contact.channels {
+                if self.listens_to_wechat(contact, ch) {
+                    kept.push(ch.clone());
+                }
+            }
+            contact.channels = kept;
+        }
         self.wechat = Listener::start(python, script, &listener)?;
         ensure!(self.live || self.wechat.is_some(), "没有个人微信来源");
         Ok(())
@@ -301,7 +312,7 @@ impl Trial {
             let ready = ready.clone();
             let key = id.clone();
             let live = self.live;
-            let label = self.service.config.source(id).unwrap().label.clone();
+            let label = self.service.config.channel(id).unwrap().0.name.clone();
             std::thread::spawn(move || {
                 for mut receiver in jobs {
                     let started = Instant::now();
@@ -380,7 +391,7 @@ impl Trial {
                     Err(err) => {
                         eprintln!(
                             "{} 监听已停止 · {err}",
-                            self.service.config.source(&id).unwrap().label
+                            self.service.config.channel(&id).unwrap().0.name
                         );
                         polling.remove(&id);
                         poll_error = Some(err);
@@ -437,7 +448,8 @@ impl Trial {
             return;
         };
         let mut bound = self.service.material_sources(id);
-        if self.service.config.source(id).unwrap().kind() == SourceKind::Personal {
+        let (contact, ch) = self.service.config.channel(id).unwrap();
+        if !contact.is_group() && ch.platform == Platform::WeChat {
             bound.push(id.to_owned());
         }
         let mut pending = self.service.sessions.pending_wechat(id, &bound);
@@ -489,20 +501,30 @@ impl Trial {
         now: u64,
     ) -> Result<()> {
         let id = msg.source_id.clone();
-        let source = self.service.config.source(&id).context("试验来源未登记")?;
-        let kind = source.kind();
-        let route = resolve(&self.service.config, &id, &msg.sender.id, true)?;
+        let (contact, ch) = self.service.config.channel(&id).context("试验来源未登记")?;
+        let is_group = contact.is_group();
+        let platform = ch.platform;
+        let prefix = ch.effective_prefix(&self.service.config).to_owned();
+        let route = ch.route(contact, &self.service.config, &msg.sender.id, true);
         let command = match &msg.items[..] {
             [MessageItem::Text { text }] => text.trim(),
             _ => "",
         };
-        if kind == SourceKind::ILink {
+        if platform == Platform::ILink {
             self.contexts.insert(id.clone(), token.into());
             // Binding is managed in the panel. The user can request the card even
             // when this iLink has no independent Codex session.
             if command == "/bind" {
-                if let Some(image) = self.service.contact_image(&id) {
-                    return self.execute(codex, &id, vec![image], token);
+                if let Some(path) = self.service.wechat_qr_path() {
+                    return self.execute(
+                        codex,
+                        &id,
+                        vec![Effect::Attachment {
+                            target: id.clone(),
+                            path,
+                        }],
+                        token,
+                    );
                 }
                 self.send(
                     &id,
@@ -512,12 +534,12 @@ impl Trial {
                 return Ok(());
             }
         }
-        let owner = &route.source_id;
+        let owner = &route.session_id;
         if owner.is_empty() {
             return Ok(());
         }
-        let private = !kind.is_group() && owner == &id;
-        let context = if kind == SourceKind::Personal && private {
+        let private = !is_group && owner == &id;
+        let context = if !is_group && platform == Platform::WeChat && private {
             self.contexts
                 .get(&route.reply_to)
                 .cloned()
@@ -546,7 +568,7 @@ impl Trial {
         }
         chat.remember(&msg);
         if (private && msg.has_instruction() && !command.starts_with('/'))
-            || (kind == SourceKind::WeChatGroup && command.starts_with(&source.prefix))
+            || (is_group && platform == Platform::WeChat && command.starts_with(&prefix))
         {
             self.refresh(&id);
         }
@@ -563,12 +585,13 @@ impl Trial {
                 .collect::<Vec<_>>()
                 .join("，");
             self.send(&route.reply_to, &details, token);
-            if kind == SourceKind::ILink && !msg.has_instruction() && msg.attachment_count() == 0 {
+            if platform == Platform::ILink && !msg.has_instruction() && msg.attachment_count() == 0
+            {
                 return Ok(());
             }
         }
         // Trial bindings are configured locally. A forwarded /bind is just material.
-        if kind == SourceKind::Personal && command.starts_with("/bind ") {
+        if !is_group && platform == Platform::WeChat && command.starts_with("/bind ") {
             self.service.sessions.stage_material(msg, now, false);
             return Ok(());
         }
@@ -596,7 +619,7 @@ impl Trial {
             AgentEvent::Delta(_) => return Ok(()),
             AgentEvent::Progress(text) => self.service.progress(id, run, &text)?,
             AgentEvent::Completed(ref text) if text.trim().is_empty() => {
-                self.service.failed(id, run, "Codex 未返回文字")?
+                self.service.empty_reply(id, run)?
             }
             AgentEvent::Completed(text) => {
                 let effects = self
@@ -625,8 +648,8 @@ impl Trial {
         if chat.thread.is_none() {
             let native = self.service.state.bindings.get(id).map(String::as_str);
             let cfg = &self.service.config;
-            let source = cfg.source(id).unwrap();
-            let base = self.service.templates.base(cfg, source)?;
+            let (contact, _) = cfg.channel(id).unwrap();
+            let base = prompt::build_base_instructions(cfg, id, &self.service.templates)?;
             let mut cwd = cfg.working_directory.clone();
             if !self.live {
                 cwd.push(chat.workspace.file_name().unwrap());
@@ -640,7 +663,7 @@ impl Trial {
             )?);
             eprintln!(
                 "{} · Codex 已{}会话",
-                source.label,
+                contact.name,
                 if native.is_some() { "恢复" } else { "新建" }
             );
         }
@@ -657,6 +680,7 @@ impl Trial {
         codex.start_turn(
             self.chats[id].thread.as_deref().unwrap(),
             &self.service.config.model,
+            &self.service.config.reasoning_effort,
             input,
         )
     }
@@ -779,9 +803,27 @@ impl Trial {
                                 );
                                 if !accepted(&receipt) {
                                     incomplete = true;
+                                    let reason = if receipt.error.is_empty() {
+                                        "发送未确认"
+                                    } else {
+                                        &receipt.error
+                                    };
+                                    if let Ok(parts) =
+                                        self.service.copy_failed(&item.recipient, reason)
+                                    {
+                                        for part in parts {
+                                            match part {
+                                                OutboundPart::Text(text) => {
+                                                    self.send(target, &text, token)
+                                                }
+                                                OutboundPart::Attachment(path) => {
+                                                    self.send_files(target, token, vec![path.into()])
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
-                            Kind::Briefing => unreachable!(),
                         }
                     }
                     if !files.is_empty() {
@@ -793,7 +835,7 @@ impl Trial {
                     }
                 }
                 Effect::Notice { target, content } => self.send(&target, &content, token),
-                Effect::ContactImage { target, path } => {
+                Effect::Attachment { target, path } => {
                     self.send_files(&target, token, vec![path.into()])
                 }
                 Effect::Failed { .. } => {
@@ -812,7 +854,6 @@ impl Trial {
                     self.send(target, "追加结果未确认，未重复提交。", &next);
                 }
                 Effect::Queued => {}
-                _ => self.send(target, HELP, token),
             }
         }
         Ok(())
@@ -841,7 +882,7 @@ impl Trial {
     fn save_sessions(&self) -> Result<()> {
         let path = self.service.config.state_dir.join("sessions.json");
         let temp = path.with_extension("tmp");
-        let state = json!({"account":self.service.config.account,"backend":"codex","sessions":self.service.state.all_bindings()});
+        let state = json!({"account":self.service.config.state_account(),"backend":"codex","sessions":self.service.state.all_bindings()});
         fs::write(&temp, serde_json::to_vec(&state)?)?;
         fs::rename(temp, path)?;
         Ok(())
@@ -855,7 +896,7 @@ impl Trial {
         if accepted(&receipt) {
             eprintln!(
                 "{} · iLink 已受理文字 · {} 毫秒",
-                self.service.config.source(target).unwrap().label,
+                self.service.config.channel(target).unwrap().0.name,
                 sent.elapsed().as_millis()
             );
         } else {

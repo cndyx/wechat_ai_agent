@@ -149,11 +149,9 @@ fn relay_through_a_mock_turn_preserves_native_images_and_copied_thread() -> anyh
     let Effect::Start { run, input } = &start[0] else {
         panic!()
     };
-    let base = svc
-        .templates
-        .base(&svc.config, svc.config.source(id).unwrap())?;
+    let base = bridge::prompt::build_base_instructions(&svc.config, id, &svc.templates)?;
     let native = client.open_thread(None, "C:/demo", "demo", &base, "demo-project")?;
-    let mut turn = client.start_turn(&native, "demo", input)?;
+    let mut turn = client.start_turn(&native, "demo", "medium", input)?;
     let early = client.read_event(Duration::ZERO)?.unwrap();
     let Some(AgentEvent::Progress(text)) = turn.event(&early) else {
         panic!()
@@ -207,9 +205,29 @@ fn resumed_turn_can_be_interrupted_and_archived() -> anyhow::Result<()> {
     );
     let mut client = CodexClient::spawn(command, Duration::from_secs(8))?;
     let thread = client.open_thread(Some("old"), "C:/demo", "", "", "")?;
-    let turn = client.start_turn(&thread, "", &Default::default())?;
+    let turn = client.start_turn(&thread, "", "", &Default::default())?;
     client.interrupt(&turn)?;
     client.archive(&thread)
+}
+
+#[test]
+fn rate_limits_reads_primary_and_secondary_windows() -> anyhow::Result<()> {
+    let command = mock(
+        r#"
+        $req = Receive-Method account/rateLimits/read
+        [Console]::WriteLine('{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1788800000},"secondary":{"usedPercent":35,"windowDurationMins":10080}}}}')
+    "#,
+    );
+    let mut client = CodexClient::spawn(command, Duration::from_secs(8))?;
+    let limits = client.rate_limits().expect("rate limits");
+    let primary = limits.primary.unwrap();
+    assert_eq!(primary.used_percent, 12.0);
+    assert_eq!(primary.window_duration_mins, 300);
+    assert_eq!(primary.resets_at, Some(1788800000));
+    let secondary = limits.secondary.unwrap();
+    assert_eq!(secondary.used_percent, 35.0);
+    assert_eq!(secondary.window_duration_mins, 10080);
+    Ok(())
 }
 
 #[test]
